@@ -38,7 +38,11 @@ Deno.test({
     };
     const wa = new WhatsAppWebProvider(app.store, {
       reconnectMs: 60_000,
-      socket: { waWebSocketUrl: `ws://127.0.0.1:${server.addr.port}/ws/chat`, connectTimeoutMs: 5_000 },
+      socket: {
+        waWebSocketUrl: `ws://127.0.0.1:${server.addr.port}/ws/chat`,
+        connectTimeoutMs: 5_000,
+        version: [2, 3000, 1],
+      },
     });
     try {
       await wa.start(events);
