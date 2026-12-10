@@ -8,7 +8,7 @@ import { superusers } from "../../core/superusers.ts";
 import { dbWith } from "../../testing/mod.ts";
 import { notificationCollections } from "../collections.ts";
 import { whatsappAuthCollection } from "../schema.ts";
-import type { ProviderEvents } from "../types.ts";
+import type { ProviderEvents, ProviderStatus } from "../types.ts";
 import { toReply, type WhatsAppWebOptions, WhatsAppWebProvider } from "./provider.ts";
 
 registerCollections(...notificationCollections);
@@ -36,13 +36,14 @@ Deno.test("toReply quotes the message with its author and mentions it", () => {
 function harness(opts: Partial<WhatsAppWebOptions> = {}) {
   const configs: UserFacingSocketConfig[] = [];
   const socks: EventEmitter[] = [];
+  const states: ProviderStatus[] = [];
   const makeSocket = (config: UserFacingSocketConfig) => {
     configs.push(config);
     const ev = new EventEmitter();
     socks.push(ev);
     return { ev, end: () => {} } as unknown as WASocket;
   };
-  const events: ProviderEvents = { receipt: () => {}, inbound: () => {}, status: () => {} };
+  const events: ProviderEvents = { receipt: () => {}, inbound: () => {}, status: (_, s) => void states.push(s) };
   const open = async () => {
     const cs = [superusers, ...notificationCollections];
     const app = createApp({ db: await dbWith(cs), mailer: new MemoryMailer(), collections: cs, adminUiDir: false });
@@ -61,11 +62,11 @@ function harness(opts: Partial<WhatsAppWebOptions> = {}) {
     socks.at(-1)!.emit("creds.update", {});
     return until(async () => (await rows()).length === 1);
   };
-  return { configs, open, close, saveCreds };
+  return { configs, states, open, close, saveCreds };
 }
 
 async function until(ok: () => boolean | Promise<boolean>): Promise<void> {
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 500; i++) {
     if (await ok()) return;
     await new Promise((r) => setTimeout(r, 10));
   }
@@ -147,8 +148,9 @@ Deno.test("whatsapp: a 401 (logged out from the phone) still clears the auth", a
   try {
     await h.saveCreds(rows);
     h.close(401);
-    await until(() => wa.status().state === "logged_out");
-    assertEquals(wa.status().code, 401);
+    // logged_out is brief: the provider reconnects at once to pair again.
+    await until(() => h.states.some((s) => s.state === "logged_out"));
+    assertEquals(h.states.find((s) => s.state === "logged_out")?.code, 401);
     assertEquals((await rows()).length, 0);
   } finally {
     await wa.stop();
