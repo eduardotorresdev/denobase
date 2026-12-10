@@ -74,6 +74,8 @@ export interface ProviderStatus {
   /** The paired account's display name (WhatsApp pushName), when the provider knows it. */
   accountName?: string;
   error?: string;
+  /** Status code of the drop (WhatsApp's statusCode), in disconnected and logged_out. */
+  code?: number;
 }
 
 export type ReceiptStatus = "delivered" | "read" | "failed";

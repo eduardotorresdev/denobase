@@ -4,6 +4,7 @@ import {
   Browsers,
   DisconnectReason,
   downloadMediaMessage,
+  fetchLatestBaileysVersion,
   isJidGroup,
   jidNormalizedUser,
   makeCacheableSignalKeyStore,
@@ -13,6 +14,7 @@ import {
   type WAMessage,
   type WAPresence,
   type WASocket,
+  type WAVersion,
 } from "baileys";
 import type { Store } from "../../store/mod.ts";
 import { badRequest } from "../../core/errors.ts";
@@ -43,6 +45,42 @@ export interface WhatsAppWebOptions {
   socket?: Partial<UserFacingSocketConfig>;
   /** Delay before reconnecting after a drop that was not a logout. */
   reconnectMs?: number;
+  /** Socket factory (tests stand in a fake socket). */
+  makeSocket?: (config: UserFacingSocketConfig) => WASocket;
+  /** WhatsApp Web version lookup, used when socket.version is not given (tests stand in a fake). */
+  fetchVersion?: () => Promise<{ version: WAVersion; error?: unknown }>;
+}
+
+type VersionLookup = NonNullable<WhatsAppWebOptions["fetchVersion"]>;
+
+const VERSION_TIMEOUT_MS = 5000;
+const versions = new WeakMap<VersionLookup, Promise<WAVersion>>();
+
+/**
+ * The WhatsApp Web version Baileys publishes, fetched once per process: the version bundled in Baileys goes stale and
+ * WhatsApp answers it with 405. A failed fetch is not cached (the next connect retries) and gives undefined, which
+ * leaves Baileys' bundled default.
+ */
+async function latestVersion(lookup: VersionLookup): Promise<WAVersion | undefined> {
+  let p = versions.get(lookup);
+  if (!p) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, no) => {
+      timer = setTimeout(() => no(new Error(`timed out after ${VERSION_TIMEOUT_MS} ms`)), VERSION_TIMEOUT_MS);
+    });
+    p = Promise.race([lookup(), timeout]).then((r) => {
+      if (r.error) throw r.error;
+      return r.version;
+    }).finally(() => clearTimeout(timer));
+    versions.set(lookup, p);
+  }
+  try {
+    return await p;
+  } catch (err) {
+    if (versions.get(lookup) === p) versions.delete(lookup);
+    console.warn("whatsapp: latest WhatsApp Web version unavailable, using Baileys' default:", err);
+    return undefined;
+  }
 }
 
 /** A reply that quotes an inbound message and mentions its author (the group answer of a bot). */
@@ -352,12 +390,16 @@ export class WhatsAppWebProvider implements Provider {
     this.#auth ??= await useStoreAuthState(this.store, this.#session);
     const auth = this.#auth;
     this.#set({ state: "connecting" });
-    const sock = makeWASocket({
+    const version = this.opts.socket?.version ??
+      await latestVersion(this.opts.fetchVersion ?? fetchLatestBaileysVersion);
+    if (this.#stopped) return;
+    const sock = (this.opts.makeSocket ?? makeWASocket)({
       auth: { creds: auth.state.creds, keys: makeCacheableSignalKeyStore(auth.state.keys, silentLogger) },
       logger: silentLogger,
       browser: Browsers.ubuntu("Denobase"),
       markOnlineOnConnect: false,
       syncFullHistory: false,
+      ...(version ? { version } : {}),
       ...this.opts.socket,
     });
     this.#sock = sock;
@@ -382,12 +424,17 @@ export class WhatsAppWebProvider implements Provider {
           void auth.clear().then(() => {
             this.#auth = null;
             this.#contacts = null;
-            this.#set({ state: "logged_out", error: "logged out from the phone" });
+            this.#set({ state: "logged_out", code, error: "logged out from the phone" });
             this.#schedule(0);
           });
           return;
         }
-        this.#set({ state: "disconnected", error: u.lastDisconnect?.error?.message });
+        // Another client took the session: reconnecting would take it back and loop; the session stays paired.
+        if (code === DisconnectReason.connectionReplaced) {
+          this.#set({ state: "disconnected", code, error: "session opened elsewhere" });
+          return;
+        }
+        this.#set({ state: "disconnected", code, error: u.lastDisconnect?.error?.message });
         // restartRequired comes right after pairing: reconnect at once.
         this.#schedule(code === DisconnectReason.restartRequired ? 0 : this.opts.reconnectMs ?? 5000);
       }

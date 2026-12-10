@@ -1,5 +1,17 @@
+import { EventEmitter } from "node:events";
 import { assertEquals } from "@std/assert";
-import { toReply } from "./provider.ts";
+import type { UserFacingSocketConfig, WASocket, WAVersion } from "baileys";
+import { createApp } from "../../app.ts";
+import { MemoryMailer } from "../../auth/mailer.ts";
+import { registerCollections } from "../../core/registry.ts";
+import { superusers } from "../../core/superusers.ts";
+import { dbWith } from "../../testing/mod.ts";
+import { notificationCollections } from "../collections.ts";
+import { whatsappAuthCollection } from "../schema.ts";
+import type { ProviderEvents, ProviderStatus } from "../types.ts";
+import { toReply, type WhatsAppWebOptions, WhatsAppWebProvider } from "./provider.ts";
+
+registerCollections(...notificationCollections);
 
 Deno.test("toReply quotes the message with its author and mentions it", () => {
   const { content, quoted } = toReply({
@@ -18,4 +30,129 @@ Deno.test("toReply quotes the message with its author and mentions it", () => {
     participant: "123456@lid",
   });
   assertEquals(quoted.message?.conversation, "quantas peças?");
+});
+
+// A fake socket: the provider only needs ev, end and user from it until "open".
+function harness(opts: Partial<WhatsAppWebOptions> = {}) {
+  const configs: UserFacingSocketConfig[] = [];
+  const socks: EventEmitter[] = [];
+  const states: ProviderStatus[] = [];
+  const makeSocket = (config: UserFacingSocketConfig) => {
+    configs.push(config);
+    const ev = new EventEmitter();
+    socks.push(ev);
+    return { ev, end: () => {} } as unknown as WASocket;
+  };
+  const events: ProviderEvents = { receipt: () => {}, inbound: () => {}, status: (_, s) => void states.push(s) };
+  const open = async () => {
+    const cs = [superusers, ...notificationCollections];
+    const app = createApp({ db: await dbWith(cs), mailer: new MemoryMailer(), collections: cs, adminUiDir: false });
+    const wa = new WhatsAppWebProvider(app.store, { reconnectMs: 10, makeSocket, ...opts });
+    await wa.start(events);
+    const rows = () => app.store.collection(whatsappAuthCollection).query().all();
+    return { wa, rows };
+  };
+  const close = (statusCode: number) =>
+    socks.at(-1)!.emit("connection.update", {
+      connection: "close",
+      lastDisconnect: { error: Object.assign(new Error("Connection Failure"), { output: { statusCode } }) },
+    });
+  // creds.update makes the provider write the session's creds row.
+  const saveCreds = (rows: () => Promise<unknown[]>) => {
+    socks.at(-1)!.emit("creds.update", {});
+    return until(async () => (await rows()).length === 1);
+  };
+  return { configs, states, open, close, saveCreds };
+}
+
+async function until(ok: () => boolean | Promise<boolean>): Promise<void> {
+  for (let i = 0; i < 500; i++) {
+    if (await ok()) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  throw new Error("condition not reached");
+}
+
+const fetched = (version: WAVersion) => () => Promise.resolve({ version });
+
+Deno.test("whatsapp: the fetched WhatsApp Web version goes to the socket, fetched once across reconnects", async () => {
+  let calls = 0;
+  const fetchVersion = () => (calls++, Promise.resolve({ version: [2, 3000, 1058029178] as WAVersion }));
+  const h = harness({ fetchVersion });
+  const { wa } = await h.open();
+  try {
+    assertEquals(h.configs[0].version, [2, 3000, 1058029178]);
+    h.close(405);
+    await until(() => h.configs.length === 2);
+    assertEquals(h.configs[1].version, [2, 3000, 1058029178]);
+    assertEquals(calls, 1);
+  } finally {
+    await wa.stop();
+  }
+});
+
+Deno.test("whatsapp: a failed version fetch falls back to Baileys' default", async () => {
+  const warn = console.warn;
+  console.warn = () => {};
+  const h = harness({ fetchVersion: () => Promise.resolve({ version: [2, 3000, 1], error: new Error("offline") }) });
+  const { wa } = await h.open();
+  try {
+    assertEquals(h.configs[0].version, undefined);
+  } finally {
+    console.warn = warn;
+    await wa.stop();
+  }
+});
+
+Deno.test("whatsapp: an explicit socket.version wins over the fetched one", async () => {
+  const h = harness({ fetchVersion: fetched([2, 3000, 9]), socket: { version: [2, 3000, 7] } });
+  const { wa } = await h.open();
+  try {
+    assertEquals(h.configs[0].version, [2, 3000, 7]);
+  } finally {
+    await wa.stop();
+  }
+});
+
+Deno.test("whatsapp: a 405 records the code and reconnects", async () => {
+  const h = harness({ fetchVersion: fetched([2, 3000, 1]) });
+  const { wa } = await h.open();
+  try {
+    h.close(405);
+    assertEquals(wa.status().state, "disconnected");
+    assertEquals(wa.status().code, 405);
+    await until(() => h.configs.length === 2);
+  } finally {
+    await wa.stop();
+  }
+});
+
+Deno.test("whatsapp: a 440 (session opened elsewhere) does not reconnect nor clear the auth", async () => {
+  const h = harness({ fetchVersion: fetched([2, 3000, 1]) });
+  const { wa, rows } = await h.open();
+  try {
+    await h.saveCreds(rows);
+    h.close(440);
+    assertEquals(wa.status(), { state: "disconnected", code: 440, error: "session opened elsewhere" });
+    await new Promise((r) => setTimeout(r, 100));
+    assertEquals(h.configs.length, 1);
+    assertEquals((await rows()).length, 1);
+  } finally {
+    await wa.stop();
+  }
+});
+
+Deno.test("whatsapp: a 401 (logged out from the phone) still clears the auth", async () => {
+  const h = harness({ fetchVersion: fetched([2, 3000, 1]) });
+  const { wa, rows } = await h.open();
+  try {
+    await h.saveCreds(rows);
+    h.close(401);
+    // logged_out is brief: the provider reconnects at once to pair again.
+    await until(() => h.states.some((s) => s.state === "logged_out"));
+    assertEquals(h.states.find((s) => s.state === "logged_out")?.code, 401);
+    assertEquals((await rows()).length, 0);
+  } finally {
+    await wa.stop();
+  }
 });
