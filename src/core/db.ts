@@ -6,6 +6,9 @@ import { SpanKind } from "../telemetry/span.ts";
 import { currentSpan } from "../telemetry/context.ts";
 import { syncExternalCommits } from "./coherence.ts";
 
+/** How long a write waits for another connection's lock before "database is locked". */
+export const BUSY_TIMEOUT_MS = 5000;
+
 /**
  * The pragmas every connection the app opens gets, so the HTTP thread, the job worker, the backup copy and the
  * maintenance connections behave alike. PB's tuning: a 32 MB page cache and temp tables in
@@ -13,7 +16,7 @@ import { syncExternalCommits } from "./coherence.ts";
  * loss may undo the last commits but never corrupts the file. A read-only one only gets the cache and temp settings.
  */
 export function tuneConnection(db: DatabaseSync, opts: { file: boolean; readOnly?: boolean }): void {
-  db.exec("PRAGMA busy_timeout = 5000; PRAGMA cache_size = -32000; PRAGMA temp_store = MEMORY;");
+  db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}; PRAGMA cache_size = -32000; PRAGMA temp_store = MEMORY;`);
   if (opts.readOnly) return;
   db.exec("PRAGMA foreign_keys = ON;");
   if (opts.file) db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
