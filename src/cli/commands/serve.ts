@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { FsStorage } from "../../files/storage.ts";
-import { offRequestCheckpoints, openDb } from "../../core/db.ts";
+import { BUSY_TIMEOUT_MS, offRequestCheckpoints, openDb } from "../../core/db.ts";
 import * as migrations from "../../migrations/mod.ts";
 import { ensureAuthOriginsTable, ensureOtpTable } from "../../auth/mod.ts";
 import { type Command } from "../engine.ts";
@@ -55,42 +55,46 @@ export async function serve(
   // A restore in progress (another serve swapping pb_data): open nothing until it ends; an orphan is cleared.
   await awaitRestoreMarker(dataDirOf(dbPath), dbPath, true);
   const db = openFileDb(dbPath);
-  await migrations.up(db, await migrations.loadMigrations());
-  ensureOtpTable(db);
-  offRequestCheckpoints(db);
-  ensureAuthOriginsTable(db);
-  analisarSeSemEstatisticas(db);
-  // The composition root: the one App of this process, handed to the consumer before it serves.
   // PB keeps uploads next to the db: pb_data/storage.
   const own = dataDirOf(dbPath);
   const dataDir = own ?? ".";
-  const served: { app?: App } = {};
-  const appRef = (): App => {
-    if (!served.app) throw new Error("app not created yet");
-    return served.app;
-  };
-  const app = createApp({
-    db,
-    mailer: opts.mailer?.(appRef),
-    settings: opts.settings,
-    mcp: opts.mcp,
-    storage: new FsStorage(`${dataDir}/storage`),
-    auxDb: offRequestCheckpoints(openDb(`${dataDir}/auxiliary.db`)),
-    // Backups zip the whole data dir, so only a real pb_data-style dir enables them (never the cwd).
-    dataDir: own ?? undefined,
-    adminUiDir: Deno.env.get("DENOBASE_UI") === "off" ? false : undefined,
-    setup: opts.setup,
-    role: "serve",
-    // The open db handles still point at the replaced files: exit non-zero so an on-failure restart
-    // policy (Dokku's default) brings the process back on the restored data, PB's app.Restart().
-    onRestored: () => {
-      console.log("backup restored, restarting");
-      Deno.exit(1);
-    },
+  const auxDb = offRequestCheckpoints(openDb(`${dataDir}/auxiliary.db`));
+  const app = await withBootBusyTimeout([db, auxDb], async () => {
+    await migrations.up(db, await migrations.loadMigrations());
+    ensureOtpTable(db);
+    offRequestCheckpoints(db);
+    ensureAuthOriginsTable(db);
+    analisarSeSemEstatisticas(db);
+    // The composition root: the one App of this process, handed to the consumer before it serves.
+    const served: { app?: App } = {};
+    const appRef = (): App => {
+      if (!served.app) throw new Error("app not created yet");
+      return served.app;
+    };
+    const app = createApp({
+      db,
+      mailer: opts.mailer?.(appRef),
+      settings: opts.settings,
+      mcp: opts.mcp,
+      storage: new FsStorage(`${dataDir}/storage`),
+      auxDb,
+      // Backups zip the whole data dir, so only a real pb_data-style dir enables them (never the cwd).
+      dataDir: own ?? undefined,
+      adminUiDir: Deno.env.get("DENOBASE_UI") === "off" ? false : undefined,
+      setup: opts.setup,
+      role: "serve",
+      // The open db handles still point at the replaced files: exit non-zero so an on-failure restart
+      // policy (Dokku's default) brings the process back on the restored data, PB's app.Restart().
+      onRestored: () => {
+        console.log("backup restored, restarting");
+        Deno.exit(1);
+      },
+    });
+    served.app = app;
+    await loadSetup(app);
+    await opts.beforeServe?.(app);
+    return app;
   });
-  served.app = app;
-  await loadSetup(app);
-  await opts.beforeServe?.(app);
   const port = opts.port ?? Number(Deno.env.get("PORT") ?? 8090);
   const server = Deno.serve({ port }, app.fetch);
   let leaving = false;
@@ -136,6 +140,23 @@ export async function serve(
   await server.finished;
   // Leaving for a restore: the exit (75) is on its way; returning would let the caller exit 0 first.
   if (leaving) await new Promise(() => {});
+}
+
+/**
+ * On a deploy the new process boots while the old one still writes to the same file, often past the usual busy_timeout:
+ * a write of the boot (migrations, setup, beforeServe) waits up to BOOT_BUSY_TIMEOUT_MS for the lock instead of
+ * killing the process. No request waits on it yet, so blocking the thread is harmless; the usual timeout comes back
+ * before it listens.
+ */
+export const BOOT_BUSY_TIMEOUT_MS = 60_000;
+
+export async function withBootBusyTimeout<T>(dbs: DatabaseSync[], fn: () => Promise<T>): Promise<T> {
+  for (const db of dbs) db.exec(`PRAGMA busy_timeout = ${BOOT_BUSY_TIMEOUT_MS}`);
+  try {
+    return await fn();
+  } finally {
+    for (const db of dbs) db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+  }
 }
 
 /** DENOBASE_WORKER=0 (or "false") turns the embedded worker off, like --no-worker. */
