@@ -95,6 +95,22 @@ Deno.test({
   },
 });
 
+Deno.test("two serves with the same pid on one pb_data (containers in a swap) get their own sockets: one closing never cuts the other", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const old = socketPath(dir), next = socketPath(dir);
+    assert(old !== next, old);
+    const a = serveCalls(old, () => Promise.resolve("old"));
+    const b = serveCalls(next, () => Promise.resolve("next"));
+    await a.close();
+    assertEquals(await callOver(next, req, opts), "next");
+    await b.close();
+  } finally {
+    closeClients();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
 Deno.test("the sweep removes dead sockets and orphan private dirs, and keeps a live one", async () => {
   const dir = await Deno.makeTempDir();
   const deep = `${dir}/${"d".repeat(60)}/${"e".repeat(60)}`;
