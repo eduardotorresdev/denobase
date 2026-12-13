@@ -646,6 +646,29 @@ Deno.test(
   },
 );
 
+Deno.test("a heavy executor killed from outside names the signal in the job's error", {
+  ...opts,
+  ignore: Deno.build.os === "windows",
+}, async () => {
+  const e = await env();
+  try {
+    worker(e, "w1");
+    await until("w1 up", live(e, "w1"));
+    const j = await e.app.queue.enqueue("t_heavy_wait", {});
+    await until("started", () => runs(e).some((x) => x.job === `${j.id}:start`));
+    Deno.kill(runs(e).find((x) => x.job === `${j.id}:start`)!.pid, "SIGKILL");
+    await until("failed", done(e, j.id), 20_000);
+    const r = e.app.queue.get(j.id)!;
+    assertEquals([r.status, r.errorCode, r.error], [
+      "failed",
+      "crashed",
+      "The process running it died (signal SIGKILL).",
+    ]);
+  } finally {
+    await e.close();
+  }
+});
+
 Deno.test("an executor orphaned by its supervisor's death dies too, even stuck in synchronous code (R7)", {
   ...opts,
   ignore: Deno.build.os === "windows",
