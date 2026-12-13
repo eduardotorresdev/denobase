@@ -191,3 +191,22 @@ Deno.test("stopping a singleton is the cluster's: the standby does not take it o
     await b.close();
   }
 });
+
+Deno.test("a serve whose socket file was removed under it listens again at the next beat", async () => {
+  const aux = shared();
+  const dir = await Deno.makeTempDir();
+  const m = node(aux, "a");
+  const addr = () => m.list().find((s) => s.name === "svc")?.addr ?? null;
+  try {
+    await m.provide("svc", counted().impl, { startSecs: 0 });
+    m.listen(dir);
+    await until("running", () => state(m, "svc") === "running" && !!addr());
+    const first = addr()!;
+    Deno.removeSync(first);
+    await until("listening again", () => addr() !== first);
+    (await Deno.connect({ transport: "unix", path: addr()! })).close();
+  } finally {
+    await m.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});

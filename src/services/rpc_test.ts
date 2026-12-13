@@ -122,16 +122,27 @@ Deno.test("the sweep removes dead sockets and orphan private dirs, and keeps a l
     // An orphan private dir: a socket file with nobody behind it.
     const orphan = socketPath(deep);
     Deno.writeTextFileSync(orphan, "");
+    // A dead one of this very pid in the old format (another container's), and a live one of this pid in pb_data.
+    Deno.listen({ transport: "unix", path: `${dir}/.svc-${Deno.pid}.sock` }).close();
+    Deno.writeTextFileSync(`${dir}/.svc-${Deno.pid}.sock`, "");
+    const samePid = socketPath(dir);
+    const t = serveCalls(samePid, () => Promise.resolve(2));
     // A live one.
     const live = socketPath(deep);
     const s = serveCalls(live, () => Promise.resolve(1));
     await sweepSockets(dir);
-    assertEquals([exists(`${dir}/.svc-1.sock`), exists(orphan.slice(0, orphan.lastIndexOf("/"))), exists(live)], [
-      false,
-      false,
-      true,
-    ]);
+    assertEquals(
+      [
+        exists(`${dir}/.svc-1.sock`),
+        exists(`${dir}/.svc-${Deno.pid}.sock`),
+        exists(orphan.slice(0, orphan.lastIndexOf("/"))),
+        exists(live),
+        exists(samePid),
+      ],
+      [false, false, false, true, true],
+    );
     await s.close();
+    await t.close();
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
