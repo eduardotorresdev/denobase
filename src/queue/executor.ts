@@ -159,6 +159,7 @@ export async function runExecutor(a: ExecutorArgs, setup?: URL | string): Promis
   else await reader;
   if (eof) {
     // EOF: the supervisor is gone. Nothing is acked from here; the leases lapse and another node takes over.
+    if (running.size) console.error(`executor: stdin closed with ${running.size} job(s) running; stopping them`);
     for (const r of running.values()) r.ac.abort(new Error("shutdown"));
     await Promise.race([
       Promise.allSettled([...running.values()].map((r) => r.done)),
