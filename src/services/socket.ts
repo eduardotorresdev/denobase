@@ -7,18 +7,24 @@ const SUN_MAX = 100;
 /** The private temp dirs a too-deep pb_data falls back to. */
 const TMP_PREFIX = "dnb-";
 
+/** A socket of ours, by name (the older `.svc-<pid>.sock` too): only its liveness decides, never its pid. */
+const SOCKET_NAME = /^\.svc-\d+(-[0-9a-f]+)?\.sock$/;
+
 const enc = new TextEncoder();
 
 /**
- * Where this process listens: `<pb_data>/.svc-<pid>.sock`; when that path does not fit a socket address, a private
+ * Where this process listens: `<pb_data>/.svc-<pid>-<random>.sock`; when that path does not fit a socket address, a private
  * (0700) dir of its own under the system temp dir. The real path goes in `_services.addr` either way.
  */
 export function socketPath(dir: string): string {
-  const inData = `${dir}/${SOCKET_PREFIX}${Deno.pid}.sock`;
+  // The pid alone repeats across containers (every serve is pid 7 in its own): in a swap on a shared pb_data, the old
+  // serve's close removed the new one's socket of the same name, leaving it unreachable for its whole life.
+  const name = `${SOCKET_PREFIX}${Deno.pid}-${crypto.randomUUID().slice(0, 8)}.sock`;
+  const inData = `${dir}/${name}`;
   if (enc.encode(inData).length <= SUN_MAX) return inData;
   const tmp = Deno.makeTempDirSync({ prefix: TMP_PREFIX });
   Deno.chmodSync(tmp, 0o700);
-  return `${tmp}/${SOCKET_PREFIX}${Deno.pid}.sock`;
+  return `${tmp}/${name}`;
 }
 
 /** Whether a process still listens on `path`: a connect is answered by any OS; refused or missing means dead. */
@@ -39,9 +45,8 @@ export async function sweepSockets(dir: string): Promise<void> {
   const dead = async (path: string) => !(await listening(path));
   try {
     for (const e of Deno.readDirSync(dir)) {
-      const m = e.name.match(/^\.svc-(\d+)\.sock$/);
       const path = `${dir}/${e.name}`;
-      if (m && Number(m[1]) !== Deno.pid && (await dead(path))) {
+      if (SOCKET_NAME.test(e.name) && (await dead(path))) {
         await Deno.remove(path).catch(() => {});
       }
     }
@@ -64,7 +69,7 @@ export async function sweepSockets(dir: string): Promise<void> {
       } catch {
         continue; // another user's: not ours to judge
       }
-      if (socks.some((n) => !/^\.svc-\d+\.sock$/.test(n))) continue; // not a socket dir of ours
+      if (socks.some((n) => !SOCKET_NAME.test(n))) continue; // not a socket dir of ours
       // An empty one may be a serve between making it and binding: only once it is old.
       if (!socks.length && Date.now() - (Deno.statSync(d).mtime?.getTime() ?? 0) < 60_000) continue;
       const live = await Promise.all(socks.map((n) => listening(`${d}/${n}`)));

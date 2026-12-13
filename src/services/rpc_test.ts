@@ -95,6 +95,22 @@ Deno.test({
   },
 });
 
+Deno.test("two serves with the same pid on one pb_data (containers in a swap) get their own sockets: one closing never cuts the other", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const old = socketPath(dir), next = socketPath(dir);
+    assert(old !== next, old);
+    const a = serveCalls(old, () => Promise.resolve("old"));
+    const b = serveCalls(next, () => Promise.resolve("next"));
+    await a.close();
+    assertEquals(await callOver(next, req, opts), "next");
+    await b.close();
+  } finally {
+    closeClients();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
 Deno.test("the sweep removes dead sockets and orphan private dirs, and keeps a live one", async () => {
   const dir = await Deno.makeTempDir();
   const deep = `${dir}/${"d".repeat(60)}/${"e".repeat(60)}`;
@@ -106,16 +122,27 @@ Deno.test("the sweep removes dead sockets and orphan private dirs, and keeps a l
     // An orphan private dir: a socket file with nobody behind it.
     const orphan = socketPath(deep);
     Deno.writeTextFileSync(orphan, "");
+    // A dead one of this very pid in the old format (another container's), and a live one of this pid in pb_data.
+    Deno.listen({ transport: "unix", path: `${dir}/.svc-${Deno.pid}.sock` }).close();
+    Deno.writeTextFileSync(`${dir}/.svc-${Deno.pid}.sock`, "");
+    const samePid = socketPath(dir);
+    const t = serveCalls(samePid, () => Promise.resolve(2));
     // A live one.
     const live = socketPath(deep);
     const s = serveCalls(live, () => Promise.resolve(1));
     await sweepSockets(dir);
-    assertEquals([exists(`${dir}/.svc-1.sock`), exists(orphan.slice(0, orphan.lastIndexOf("/"))), exists(live)], [
-      false,
-      false,
-      true,
-    ]);
+    assertEquals(
+      [
+        exists(`${dir}/.svc-1.sock`),
+        exists(`${dir}/.svc-${Deno.pid}.sock`),
+        exists(orphan.slice(0, orphan.lastIndexOf("/"))),
+        exists(live),
+        exists(samePid),
+      ],
+      [false, false, false, true, true],
+    );
     await s.close();
+    await t.close();
   } finally {
     await Deno.remove(dir, { recursive: true });
   }

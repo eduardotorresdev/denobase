@@ -108,6 +108,7 @@ export class ServiceManager {
   #closed = false;
   #rpc?: { close(): Promise<void> };
   #addr: string | null = null;
+  #rpcDir: string | null = null;
 
   constructor(readonly deps: ManagerDeps) {}
 
@@ -440,7 +441,31 @@ export class ServiceManager {
         void this.#run(e);
       }
     }
+    this.#healSocket();
     this.#write();
+  }
+
+  /**
+   * Its socket file removed under it (a restore, a cleanup, a bug), or a listen that failed: calls from other processes
+   * stop reaching it. Listens again; a failure is logged and the next beat tries again.
+   */
+  #healSocket(): void {
+    if (!this.#rpcDir) return;
+    if (this.#rpc && this.#addr) {
+      try {
+        Deno.lstatSync(this.#addr);
+        return;
+      } catch { /* gone */ }
+      console.error(`services: the socket ${this.#addr} is gone; listening again`);
+      const old = this.#rpc;
+      this.#rpc = undefined;
+      void old.close();
+    }
+    try {
+      this.listen(this.#rpcDir);
+    } catch (e) {
+      console.error(`services: cannot listen again: ${(e as Error).message}`);
+    }
   }
 
   #write(): void {
@@ -466,6 +491,7 @@ export class ServiceManager {
   /** Listens for calls from other processes on a Unix socket in `dir` (pb_data): a serve does, once. */
   listen(dir: string): void {
     if (this.#rpc || !this.runsServices) return;
+    this.#rpcDir = dir;
     void sweepSockets(dir); // leftovers of dead processes; never in the way of this listen
     const path = socketPath(dir);
     try {
