@@ -360,7 +360,7 @@ export class Supervisor {
     const p = new Proc(l, argvFor(l, this.#args("heavy")), (m) => this.#onDone(m));
     f.proc = p;
     p.ready.then(() => p.send({ t: "run", job: row })).catch(() => {});
-    void p.exited.then(() => {
+    void p.exited.then((status) => {
       // A process of its own that ended without reporting: it crashed, and it was the only job in it.
       if (f.settled) return;
       if (f.lost) {
@@ -382,7 +382,9 @@ export class Supervisor {
         });
       }
       const code: JobErrorCode = f.aborted?.reason === "timeout" ? "timeout" : "crashed";
-      const msg = code === "timeout" ? "Timed out and was killed." : "The process running it died.";
+      // The exit says which death it was (a signal: killed from outside, OOM; a code: it stopped by itself).
+      const how = status.signal ? `signal ${status.signal}` : `exit code ${status.code}`;
+      const msg = code === "timeout" ? "Timed out and was killed." : `The process running it died (${how}).`;
       this.#finalize(f, () => {
         if (f.aborted?.reason === "canceled") {
           nack(

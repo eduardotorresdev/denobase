@@ -582,6 +582,8 @@ Deno.test(
       // The shared executor's death gave it back without a try (it might have been another job's fault); in quarantine,
       // in a process of its own, the crash is the job's: the try is spent.
       assertEquals([r.status, r.errorCode, r.requeues, r.attempts], ["failed", "crashed", 1, 1]);
+      // The death names its exit: t_exit stops the process with Deno.exit(3).
+      assertEquals(r.error, "The process running it died (exit code 3).");
       const pids = runs(e).filter((x) => x.job === j.id).map((x) => x.pid);
       assertEquals([pids.length, new Set(pids).size], [2, 2]);
       const n = await e.app.queue.enqueue("t_sleep", { ms: 10 });
