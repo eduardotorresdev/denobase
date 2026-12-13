@@ -445,18 +445,27 @@ export class ServiceManager {
     this.#write();
   }
 
-  /** Its socket file removed under it (a restore, a cleanup, a bug): calls from other processes stop reaching it. */
+  /**
+   * Its socket file removed under it (a restore, a cleanup, a bug), or a listen that failed: calls from other processes
+   * stop reaching it. Listens again; a failure is logged and the next beat tries again.
+   */
   #healSocket(): void {
-    if (!this.#rpc || !this.#addr || !this.#rpcDir) return;
+    if (!this.#rpcDir) return;
+    if (this.#rpc && this.#addr) {
+      try {
+        Deno.lstatSync(this.#addr);
+        return;
+      } catch { /* gone */ }
+      console.error(`services: the socket ${this.#addr} is gone; listening again`);
+      const old = this.#rpc;
+      this.#rpc = undefined;
+      void old.close();
+    }
     try {
-      Deno.lstatSync(this.#addr);
-      return;
-    } catch { /* gone */ }
-    console.error(`services: the socket ${this.#addr} is gone; listening again`);
-    const old = this.#rpc;
-    this.#rpc = undefined;
-    void old.close();
-    this.listen(this.#rpcDir);
+      this.listen(this.#rpcDir);
+    } catch (e) {
+      console.error(`services: cannot listen again: ${(e as Error).message}`);
+    }
   }
 
   #write(): void {
