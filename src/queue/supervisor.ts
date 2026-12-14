@@ -70,12 +70,14 @@ interface Inflight {
 }
 
 const KILL_GRACE_MS = 5_000;
+/** How long an exited executor's stdout may still drain before its exit is handled. */
+const DRAIN_MS = 2_000;
 const IDLE_MS = 1_000;
 const OUTBOX_POLL_MS = 50;
 const NODE_BEAT_MS = 5_000;
 
 /** A running executor subprocess. */
-class Proc {
+export class Proc {
   readonly child: Deno.ChildProcess;
   readonly #writer: WritableStreamDefaultWriter<Uint8Array>;
   readonly ready: Promise<CatalogEntry[]>;
@@ -96,19 +98,35 @@ class Proc {
     this.#writer = child.stdin.getWriter();
     let ready!: (c: CatalogEntry[]) => void, fail!: (e: Error) => void;
     this.ready = new Promise((res, rej) => ((ready = res), (fail = rej)));
-    this.exited = child.status;
-    (async () => {
+    const read = (async () => {
       for await (const line of lines(child.stdout)) {
-        if (!line.startsWith(MARK)) {
+        // A job's own write to stdout without a newline glues itself in front of the next report: the report still counts.
+        const at = line.indexOf(MARK);
+        if (at < 0) {
           if (line.trim()) console.error(line);
           continue;
         }
-        const m = JSON.parse(line.slice(MARK.length)) as FromExecutor;
+        if (at > 0) console.error(line.slice(0, at));
+        let m: FromExecutor;
+        try {
+          m = JSON.parse(line.slice(at + MARK.length)) as FromExecutor;
+        } catch {
+          console.error("queue: unreadable executor line:", line.slice(0, 200));
+          continue;
+        }
         if (m.t === "ready") (this.up = true, ready(m.catalog));
         else if (m.t === "fatal") fail(new Error(m.error));
         else onMessage(m);
       }
     })().catch(() => {}).finally(() => fail(new Error("executor exited before it was ready")));
+    // The exit counts once its last reports are read: a job that reported and exited is done, not crashed. A grandchild
+    // holding the pipe open must not hold the exit back, hence the cap.
+    this.exited = child.status.then(async (s) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([read, new Promise((r) => (timer = setTimeout(r, DRAIN_MS)))]);
+      clearTimeout(timer);
+      return s;
+    });
     this.ready.catch(() => {});
   }
 
