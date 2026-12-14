@@ -170,7 +170,10 @@ export class Tracer implements TraceSink {
       this.dropped += trace.spans.length;
       return;
     }
-    let spans = c.minDurationMs > 0 ? trace.spans.filter((s) => s.root || s.duration >= c.minDurationMs) : trace.spans;
+    // A failed trace is kept whole: the child that failed is often the fast one.
+    let spans = c.minDurationMs > 0 && !trace.hasError
+      ? trace.spans.filter((s) => s.root || s.duration >= c.minDurationMs)
+      : trace.spans;
     spans = trace.connect(spans);
     // A head-dropped trace kept by the tail skipped the SQL normalization while it ran (see traceQuery).
     if (!trace.sampled) spans = spans.map(normalizeDeferred);

@@ -70,6 +70,17 @@ Deno.test("buffer: minDurationMs drops fast children but never the root", async 
   assertEquals(batches[0].map((s) => s.name), ["slow", "root"]);
 });
 
+Deno.test("buffer: minDurationMs keeps a failed trace whole, the fast child that failed included", async () => {
+  const { t, batches } = setup({ minDurationMs: 5 });
+  await t.span("root", undefined, async () => {
+    await t.span("fast", undefined, () => {});
+    await t.span("slow", undefined, () => new Promise((r) => setTimeout(r, 10)));
+    await t.span("failed", undefined, () => Promise.reject(new Error("x"))).catch(() => {});
+  });
+  t.flush();
+  assertEquals(batches[0].map((s) => s.name), ["fast", "slow", "failed", "root"]);
+});
+
 Deno.test("buffer: sampled out traces are dropped unless they failed", async () => {
   const { t, batches } = setup({ sampleRatio: 0 });
   await t.span("ok", undefined, () => {});
