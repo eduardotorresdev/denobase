@@ -26,6 +26,8 @@ export class Backups {
   readonly #store: BackupStore;
   /** PB carries pb_data/storage only while files are local; with settings.s3 on it is not the files. */
   #filesLocal = true;
+  /** settings.backups.includeAuxiliary: logs and traces only, so off by default; a restore without it starts empty. */
+  #withAux = false;
 
   constructor(
     readonly dataDir: string,
@@ -41,10 +43,14 @@ export class Backups {
     return this.#store.dir;
   }
 
-  /** Applies settings: settings.backups.s3 picks the store, settings.s3 whether storage/ goes in the zip. */
-  use(backupsS3: S3Config, filesS3: S3Config): void {
+  /**
+   * Applies settings: settings.backups.s3 picks the store, settings.s3 whether storage/ goes in the zip,
+   * settings.backups.includeAuxiliary whether auxiliary.db does.
+   */
+  use(backupsS3: S3Config, filesS3: S3Config, includeAuxiliary = false): void {
     this.#store.use(backupsS3);
     this.#filesLocal = !filesS3.enabled;
+    this.#withAux = includeAuxiliary;
   }
 
   list(): Promise<BackupInfo[]> {
@@ -77,7 +83,9 @@ export class Backups {
     prune?: { prefix: string; maxKeep: number },
     ctx?: Pick<JobCtx, "span" | "record">,
   ): Promise<void> {
-    const dbs = { "data.db": this.db, "auxiliary.db": this.auxDb };
+    const dbs: Record<string, DatabaseSync> = this.#withAux
+      ? { "data.db": this.db, "auxiliary.db": this.auxDb }
+      : { "data.db": this.db };
     const paths = Object.entries(dbs).map(([name, db]) => [name, dbPath(db)] as const);
     if (paths.some(([, p]) => !p)) {
       // An in-memory db only exists on this connection, so it is snapshotted here.

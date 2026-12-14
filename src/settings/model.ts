@@ -56,7 +56,13 @@ export interface Settings {
     tls: boolean;
     localName: string;
   };
-  backups: { cron: string; cronMaxKeep: number; s3: S3Config };
+  backups: {
+    cron: string;
+    cronMaxKeep: number;
+    /** The auxiliary db (logs and traces) goes in the zip too; off, a restore starts it empty (ADR-0224 A2). */
+    includeAuxiliary: boolean;
+    s3: S3Config;
+  };
   s3: S3Config;
   meta: {
     accentColor: string;

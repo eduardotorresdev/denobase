@@ -5,6 +5,9 @@ import { Backups } from "./mod.ts";
 import { extract } from "./archive.ts";
 import { startFakeS3 } from "../testing/mod.ts";
 import type { S3Config } from "../settings/model.ts";
+import { createApp } from "../app.ts";
+import { openDb } from "../core/db.ts";
+import { MemoryMailer } from "../auth/mailer.ts";
 
 const OFF = { enabled: false } as S3Config;
 
@@ -31,7 +34,7 @@ Deno.test("settings.backups.s3 sends zips to the bucket, prunes there, and resto
   try {
     const backups = new Backups(d.dir, d.db, d.aux, () => restored++);
     // Files on S3 too: pb_data/storage is a leftover, not the files, so the zip leaves it out (PB).
-    backups.use(s3.config, s3.config);
+    backups.use(s3.config, s3.config, true);
     await backups.create("@auto_a.zip", { prefix: "@auto_", maxKeep: 1 });
     await new Promise((r) => setTimeout(r, 5));
     await backups.create("@auto_b.zip", { prefix: "@auto_", maxKeep: 1 });
@@ -71,7 +74,7 @@ Deno.test("local files go in the zip with local backups", async () => {
     backups.use(OFF, OFF);
     await backups.create("l.zip");
     const zip = unzipSync(await Deno.readFile(`${d.dir}/backups/l.zip`));
-    assertEquals(Object.keys(zip).sort(), ["auxiliary.db", "data.db", "extra.txt", "storage/f.txt"]);
+    assertEquals(Object.keys(zip).sort(), ["data.db", "extra.txt", "storage/f.txt"]);
     assertEquals((await backups.list()).map((b) => b.key), ["l.zip"]);
   } finally {
     await d.close();
@@ -94,5 +97,42 @@ Deno.test("streaming extract refuses paths outside the dir and zips without data
     assert((await Deno.stat(`${dir}/out3/data.db`)).isFile);
   } finally {
     await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("auxiliary.db goes in the zip only with includeAuxiliary; a restore without it starts an empty one that logs", async () => {
+  const d = await dataDir();
+  try {
+    d.aux.exec(`CREATE TABLE old_logs (v TEXT); INSERT INTO old_logs VALUES ('before')`);
+    const backups = new Backups(d.dir, d.db, d.aux, () => {});
+    backups.use(OFF, OFF, true);
+    await backups.create("with.zip");
+    assert("auxiliary.db" in unzipSync(await Deno.readFile(`${d.dir}/backups/with.zip`)));
+    backups.use(OFF, OFF);
+    await backups.create("without.zip");
+    assertEquals(Object.keys(unzipSync(await Deno.readFile(`${d.dir}/backups/without.zip`))).sort(), [
+      "data.db",
+      "extra.txt",
+      "storage/f.txt",
+    ]);
+
+    await backups.restore("without.zip");
+    await assertRejects(() => Deno.stat(`${d.dir}/auxiliary.db`));
+    // What the restarted process does: open pb_data's dbs, the auxiliary one created empty.
+    const app = createApp({
+      db: openDb(`${d.dir}/data.db`),
+      auxDb: openDb(`${d.dir}/auxiliary.db`),
+      mailer: new MemoryMailer(),
+      adminUiDir: false,
+    });
+    try {
+      app.logs.add(0, "after restore", {});
+      assertEquals(app.logs.list({}).items.map((l) => l.message), ["after restore"]);
+      assertEquals(app.logs.db.prepare(`SELECT name FROM sqlite_master WHERE name = 'old_logs'`).get(), undefined);
+    } finally {
+      await app.terminate();
+    }
+  } finally {
+    await d.close();
   }
 });

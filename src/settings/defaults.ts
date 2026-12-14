@@ -24,7 +24,7 @@ export function defaultSettings(): Settings {
       tls: false,
       localName: "",
     },
-    backups: { cron: "", cronMaxKeep: 3, s3: s3() },
+    backups: { cron: "", cronMaxKeep: 3, includeAuxiliary: false, s3: s3() },
     s3: s3(),
     meta: {
       accentColor: "#1055c9",
