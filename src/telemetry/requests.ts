@@ -76,8 +76,14 @@ export class RequestStats {
       }
       if (own) this.db.exec("COMMIT");
     } catch (e) {
-      if (own) this.db.exec("ROLLBACK");
-      // Counts are best effort: losing one flush must never fail the request that triggered it.
+      // Counts are best effort: a failed flush must never fail the request that triggered it. Rolled back (a busy db),
+      // they go back to the pending ones and the next flush writes them; inside a caller's transaction nothing is
+      // known about what stays, so they are dropped rather than counted twice.
+      if (own) {
+        this.db.exec("ROLLBACK");
+        this.#pending = pending;
+        this.#minutes = minutes;
+      }
       console.error("request stats flush failed", e);
     }
   }

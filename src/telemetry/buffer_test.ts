@@ -1,6 +1,6 @@
 import { assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
-import { MAX_PENDING, Tracer } from "./tracer.ts";
+import { MAX_PENDING, RETRY_MS, Tracer, WRITE_TRIES } from "./tracer.ts";
 import type { TraceSettings } from "./buffer.ts";
 import type { SpanRecord } from "./span.ts";
 import { NOOP_SPAN } from "./span.ts";
@@ -197,4 +197,30 @@ Deno.test("tracer.root: a new trace even inside another, linked to the span it s
   assertEquals([turno.root, turno.parentId], [true, ""]);
   assertEquals([turno.attributes["link.trace_id"], turno.attributes["link.span_id"]], [req.traceId, req.id]);
   assertEquals(out.find((s) => s.name === "passo")!.parentId, turno.id, "outlives the request and keeps its children");
+});
+
+Deno.test("buffer: a batch the busy db refused is written again later; past WRITE_TRIES it is dropped and counted", async () => {
+  const written: string[] = [];
+  let refuse = 1;
+  const cfg = { ...defaultSettings().traces };
+  const t = new Tracer({
+    insertMany: (s) => {
+      if (refuse-- > 0) throw new Error("database is locked");
+      written.push(...s.map((x) => x.name));
+    },
+  }, () => cfg);
+  const warn = console.warn, error = console.error;
+  console.warn = console.error = () => {};
+  try {
+    t.startRoot("once").end();
+    await new Promise((r) => setTimeout(r, RETRY_MS + 200));
+    assertEquals([written, t.dropped], [["once"], 0]);
+    refuse = Infinity;
+    t.startRoot("never").end();
+    await new Promise((r) => setTimeout(r, RETRY_MS * (WRITE_TRIES - 1) + 300));
+    assertEquals([written, t.dropped, t.pending], [["once"], 1, 0]);
+  } finally {
+    console.warn = warn;
+    console.error = error;
+  }
 });
