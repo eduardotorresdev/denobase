@@ -9,6 +9,11 @@ import { syncExternalCommits } from "./coherence.ts";
 /** How long a write waits for another connection's lock before "database is locked". */
 export const BUSY_TIMEOUT_MS = 5000;
 
+/** A write transaction holding the lock longer than this is logged with its request or job: it makes others wait. */
+export const LONG_HOLD_MS = 1000;
+
+const ms = (t: number) => Math.round(t * 1000) / 1000;
+
 /**
  * The pragmas every connection the app opens gets, so the HTTP thread, the job worker, the backup copy and the
  * maintenance connections behave alike. PB's tuning: a 32 MB page cache and temp tables in
@@ -191,7 +196,24 @@ async function run<T>(
     beforeCommit: new Map(),
   };
   const sp = `sp_${crypto.randomUUID().replaceAll("-", "")}`;
-  db.exec(nested ? `SAVEPOINT ${sp}` : "BEGIN IMMEDIATE");
+  // Lock wait (BEGIN IMMEDIATE's busy wait on another connection) and lock hold, per transaction: what tells who made
+  // a "database is locked" wait, since SQLite never says who holds the lock.
+  const asked = performance.now();
+  try {
+    db.exec(nested ? `SAVEPOINT ${sp}` : "BEGIN IMMEDIATE");
+  } finally {
+    if (!nested) span?.setAttribute("db.tx.lock_wait_ms", ms(performance.now() - asked));
+  }
+  const locked = performance.now();
+  const released = () => {
+    if (nested) return;
+    const hold = performance.now() - locked;
+    span?.setAttribute("db.tx.hold_ms", ms(hold));
+    if (hold > LONG_HOLD_MS) {
+      const who = span?.trace?.rootSpan?.name ?? "outside a trace";
+      console.warn(`db: a write transaction held the lock for ${Math.round(hold)} ms (${who})`);
+    }
+  };
   // A transaction is an entry point: what another thread committed before it began invalidates this thread's caches.
   if (!nested) syncExternalCommits(db);
   let out: T;
@@ -207,10 +229,12 @@ async function run<T>(
         return r;
       }));
     db.exec(nested ? `RELEASE ${sp}` : "COMMIT");
+    released();
   } catch (e) {
     try {
       db.exec(nested ? `ROLLBACK TO ${sp}; RELEASE ${sp}` : "ROLLBACK");
     } finally {
+      released();
       for (const f of frame.afterRollback) f();
     }
     throw e;

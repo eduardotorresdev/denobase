@@ -54,7 +54,9 @@ export class RequestStats {
     const own = !this.db.isTransaction;
     if (own) this.db.exec("BEGIN");
     try {
-      for (const [hour, h] of pending) {
+      for (const [hour, pend] of pending) {
+        // Merged on a copy: a failed flush hands `pending` back, and it must hold only what was never written.
+        const h = { ...pend, hist: new Map(pend.hist) };
         const old = get.get(hour) as Record<string, unknown> | undefined;
         if (old) merge(h, old);
         put.run(hour, h.total, h.e4xx, h.e5xx, h.authFailed, JSON.stringify(Object.fromEntries(h.hist)));
@@ -76,8 +78,14 @@ export class RequestStats {
       }
       if (own) this.db.exec("COMMIT");
     } catch (e) {
-      if (own) this.db.exec("ROLLBACK");
-      // Counts are best effort: losing one flush must never fail the request that triggered it.
+      // Counts are best effort: a failed flush must never fail the request that triggered it. Rolled back (a busy db),
+      // they go back to the pending ones and the next flush writes them; inside a caller's transaction nothing is
+      // known about what stays, so they are dropped rather than counted twice.
+      if (own) {
+        this.db.exec("ROLLBACK");
+        this.#pending = pending;
+        this.#minutes = minutes;
+      }
       console.error("request stats flush failed", e);
     }
   }

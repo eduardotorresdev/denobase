@@ -16,6 +16,9 @@ export interface SpanStore {
 export const MAX_PENDING = 10_000;
 /** At most this many spans per scheduled write; the rest wait for the next timer turn, so no write is unbounded. */
 export const FLUSH_BATCH = 500;
+/** A batch the busy auxiliary db refused is written again this much later, up to WRITE_TRIES times in all. */
+export const RETRY_MS = 1_000;
+export const WRITE_TRIES = 3;
 /** How long terminate() waits for roots still open (requests, jobs in flight) before the last flush. */
 export const DRAIN_MS = 2000;
 
@@ -89,6 +92,8 @@ export class Tracer implements TraceSink {
   dropped = 0;
   readonly #pending: SpanRecord[] = [];
   #timer: ReturnType<typeof setTimeout> | undefined;
+  /** Busy refusals of the batch now at the head of the pending ones. */
+  #tries = 0;
   /** Roots started and not finished yet. */
   #inflight = 0;
   #closed = false;
@@ -185,23 +190,32 @@ export class Tracer implements TraceSink {
     this.#schedule();
   }
 
-  #schedule(): void {
+  #schedule(delay = 0): void {
     if (this.#timer !== undefined || !this.#pending.length) return;
     this.#timer = setTimeout(() => {
       this.#timer = undefined;
-      this.#write(FLUSH_BATCH);
-      this.#schedule();
-    }, 0);
+      this.#schedule(this.#write(FLUSH_BATCH, true) ? 0 : RETRY_MS);
+    }, delay);
   }
 
-  #write(max: number): void {
-    if (!this.#pending.length) return;
+  /** Writes up to max pending spans; false when a busy db refused them and they wait for a retry. */
+  #write(max: number, retry: boolean): boolean {
+    if (!this.#pending.length) return true;
     const batch = this.#pending.splice(0, max);
     try {
       this.store.insertMany(batch);
+      this.#tries = 0;
+      return true;
     } catch (e) {
+      if (retry && !this.#closed && /locked|busy/i.test(String((e as Error)?.message)) && ++this.#tries < WRITE_TRIES) {
+        this.#pending.unshift(...batch);
+        console.warn(`traces flush: the auxiliary db is busy, ${batch.length} spans wait ${RETRY_MS} ms`);
+        return false;
+      }
+      this.#tries = 0;
       this.dropped += batch.length;
       console.error("traces flush failed", e);
+      return true;
     }
   }
 
@@ -209,7 +223,7 @@ export class Tracer implements TraceSink {
   flush(): void {
     if (this.#timer !== undefined) clearTimeout(this.#timer);
     this.#timer = undefined;
-    this.#write(Infinity);
+    this.#write(Infinity, false);
   }
 
   /**

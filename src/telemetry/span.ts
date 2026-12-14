@@ -76,6 +76,7 @@ export class Span {
     opts: SpanOptions = {},
   ) {
     this.id = trace ? spanId() : "0".repeat(16);
+    if (root && trace) trace.rootSpan ??= this;
     this.#rec = {
       id: this.id,
       traceId: trace?.traceId ?? "0".repeat(32),
