@@ -54,7 +54,9 @@ export class RequestStats {
     const own = !this.db.isTransaction;
     if (own) this.db.exec("BEGIN");
     try {
-      for (const [hour, h] of pending) {
+      for (const [hour, pend] of pending) {
+        // Merged on a copy: a failed flush hands `pending` back, and it must hold only what was never written.
+        const h = { ...pend, hist: new Map(pend.hist) };
         const old = get.get(hour) as Record<string, unknown> | undefined;
         if (old) merge(h, old);
         put.run(hour, h.total, h.e4xx, h.e5xx, h.authFailed, JSON.stringify(Object.fromEntries(h.hist)));
