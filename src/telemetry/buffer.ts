@@ -43,6 +43,9 @@ export class Trace {
   /** Spans started and not ended yet. */
   readonly #open = new Map<string, Span>();
 
+  /** The local root span (its name says which request or job the trace is). */
+  rootSpan?: { readonly name: string };
+
   /** The span cap of this trace when its root asked for one above settings.maxSpansPerTrace (a long agent turn). */
   maxSpans?: number;
 
