@@ -32,7 +32,7 @@ Deno.test("create on file dbs streams the zip: the loop keeps ticking while it r
     assert(ticks > 0, "the event loop was blocked for the whole backup");
 
     const zip = unzipSync(await readAll((await backups.get("b.zip"))!.body));
-    assertEquals(Object.keys(zip).sort(), ["auxiliary.db", "data.db", "storage/f.txt"]);
+    assertEquals(Object.keys(zip).sort(), ["data.db", "storage/f.txt"]);
   } finally {
     db.close();
     aux.close();

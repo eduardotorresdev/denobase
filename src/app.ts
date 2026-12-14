@@ -203,9 +203,9 @@ export function createApp(opts: AppOptions): App {
   filesMigrationJob(queue);
   systemJobs(queue, settings);
   // settings.backups.s3 picks where zips go, swapped on every settings change like the files storage.
-  backups?.use(settings.backups.s3, settings.s3);
+  backups?.use(settings.backups.s3, settings.s3, settings.backups.includeAuxiliary);
   if (backups) {
-    onSettingsChange.push((s) => backups.use(s.backups.s3, s.s3));
+    onSettingsChange.push((s) => backups.use(s.backups.s3, s.s3, s.backups.includeAuxiliary));
     backupJobs(queue, backups);
   }
   const reloadAutoBackups = autoBackups(queue, backups, settings);
