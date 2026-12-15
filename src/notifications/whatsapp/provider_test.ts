@@ -37,11 +37,21 @@ function harness(opts: Partial<WhatsAppWebOptions> = {}) {
   const configs: UserFacingSocketConfig[] = [];
   const socks: EventEmitter[] = [];
   const states: ProviderStatus[] = [];
+  /** What the provider asked of the socket once connected: [method, ...args]. */
+  const calls: unknown[][] = [];
   const makeSocket = (config: UserFacingSocketConfig) => {
     configs.push(config);
     const ev = new EventEmitter();
     socks.push(ev);
-    return { ev, end: () => {} } as unknown as WASocket;
+    return {
+      ev,
+      end: () => {},
+      user: { id: "5511000000000:1@s.whatsapp.net" },
+      readMessages: (keys: unknown) => (calls.push(["readMessages", keys]), Promise.resolve()),
+      sendMessage: (jid: string, content: unknown) => (
+        calls.push(["sendMessage", jid, content]), Promise.resolve({ key: { id: "SENT1" } })
+      ),
+    } as unknown as WASocket;
   };
   const events: ProviderEvents = { receipt: () => {}, inbound: () => {}, status: (_, s) => void states.push(s) };
   const open = async () => {
@@ -62,7 +72,8 @@ function harness(opts: Partial<WhatsAppWebOptions> = {}) {
     socks.at(-1)!.emit("creds.update", {});
     return until(async () => (await rows()).length === 1);
   };
-  return { configs, states, open, close, saveCreds };
+  const connect = () => socks.at(-1)!.emit("connection.update", { connection: "open" });
+  return { configs, states, calls, open, close, saveCreds, connect };
 }
 
 async function until(ok: () => boolean | Promise<boolean>): Promise<void> {
@@ -155,4 +166,26 @@ Deno.test("whatsapp: a 401 (logged out from the phone) still clears the auth", a
   } finally {
     await wa.stop();
   }
+});
+
+Deno.test("whatsapp: read marks the messages read and react sends the emoji, both on the received keys", async () => {
+  const h = harness();
+  const { wa } = await h.open();
+  await until(() => h.configs.length === 1);
+  h.connect();
+  await until(() => h.states.at(-1)?.state === "connected");
+  await wa.read("5511988887777", ["A1", "A2"]);
+  await wa.read("120363000000000000@g.us", ["G1"], "99@lid");
+  await wa.read("5511988887777", []);
+  const r = await wa.react("5511988887777@s.whatsapp.net", "A1", "👀");
+  await wa.react("5511988887777", "A1", "");
+  const pv = { remoteJid: "5511988887777@s.whatsapp.net", fromMe: false, participant: undefined };
+  assertEquals(h.calls, [
+    ["readMessages", [{ ...pv, id: "A1" }, { ...pv, id: "A2" }]],
+    ["readMessages", [{ remoteJid: "120363000000000000@g.us", id: "G1", fromMe: false, participant: "99@lid" }]],
+    ["sendMessage", pv.remoteJid, { react: { text: "👀", key: { ...pv, id: "A1" } } }],
+    ["sendMessage", pv.remoteJid, { react: { text: "", key: { ...pv, id: "A1" } } }],
+  ]);
+  assertEquals(r.externalId, "SENT1");
+  await wa.stop();
 });

@@ -338,6 +338,24 @@ export class WhatsAppWebProvider implements Provider {
     await this.#ready().sendPresenceUpdate(type, toJid(to));
   }
 
+  /**
+   * Marks received messages as read (the blue ticks). In a group each key needs the author: `participant`.
+   */
+  async read(chatId: string, ids: string[], participant?: string): Promise<void> {
+    if (!ids.length) return;
+    const remoteJid = toJid(chatId);
+    await this.#ready().readMessages(ids.map((id) => ({ remoteJid, id, fromMe: false, participant })));
+  }
+
+  /** Reacts to a received message with an emoji; "" takes the reaction back. */
+  async react(chatId: string, id: string, emoji: string, participant?: string): Promise<SendResult> {
+    const remoteJid = toJid(chatId);
+    const sent = await this.#ready().sendMessage(remoteJid, {
+      react: { text: emoji, key: { remoteJid, id, fromMe: false, participant } },
+    });
+    return { externalId: sent?.key.id ?? undefined };
+  }
+
   /** Bytes of an inbound media message (InboundMessage.raw). */
   async download(raw: unknown): Promise<Uint8Array> {
     const sock = this.#ready();
