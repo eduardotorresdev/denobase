@@ -95,12 +95,14 @@ export default defineSetup((app) => {
   const cron = Deno.env.get("T_CRON");
   if (cron) app.queue.schedule("t_cron", cron, "t_sleep", { ms: 1 });
   // One transaction longer than its lease (S1): renewed at its BEGIN and its COMMIT, it commits on the first try.
+  // The lease is 3 s: the supervisor renews it on a 1 s tick once a third of it passed, so 1.5 s left only 0.5 s of
+  // slack before the transaction began, and a loaded run lapsed it there and took the job over (a flake, not S1).
   app.queue.define("t_longtx", async (ctx) => {
     await tx(app.db, async () => {
-      await new Promise((r) => setTimeout(r, 3_000));
+      await new Promise((r) => setTimeout(r, 6_000));
       note(`${ctx.job.id}:${ctx.attempt}`);
     });
-  }, { leaseMs: 1_500, maxAttempts: 2, backoffMs: 50 });
+  }, { leaseMs: 3_000, maxAttempts: 2, backoffMs: 50 });
   // Returns after a pause, writing nothing: its ack is the only write (R1).
   app.queue.define<{ ms: number }>("t_ok", async (ctx) => {
     await new Promise((r) => setTimeout(r, ctx.payload.ms));
