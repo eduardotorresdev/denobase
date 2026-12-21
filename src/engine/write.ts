@@ -9,7 +9,7 @@ import { authInput } from "./auth.ts";
 import { notifyChanged, notifyDeleting } from "./events.ts";
 import { type FileChanges, fileNames, prepareFiles, recordDir } from "./files.ts";
 import { applyModifiers } from "./modifiers.ts";
-import { access, bypass, canManage, coll, guarded, loadRaw, locked, writable } from "./access.ts";
+import { access, bypass, canManage, coll, guarded, locked, writable } from "./access.ts";
 import type { WriteArgs } from "./args.ts";
 import { runCollHooks, runFieldHooks, traceHook } from "./hooks.ts";
 import { traced } from "../telemetry/instrument/child.ts";
@@ -54,8 +54,7 @@ async function createRecord(a: WriteArgs): Promise<Doc> {
     data = known(c, await runCollHooks(req, c, "beforeChange", data, "create"));
     // PB's FileField uploads before the row is written and deletes the new files if the save or commit fails.
     await storeFiles(req, c, id, files);
-    sql.insert(req.db, c, id, data);
-    let doc = loadRaw(req, c, id)!;
+    let doc = sql.insert(req.db, c, id, data);
     const after = c.hooks?.afterChange ?? [];
     doc = await traceHook(c, "afterChange", after.length, async () => {
       for (const h of after) doc = (await h({ req, collection: c, operation: "create", data, doc })) ?? doc;
@@ -115,8 +114,7 @@ async function applyUpdate(c: CollectionConfig, req: Req, a: WriteArgs & { id: s
   await runFieldHooks(req, c, "beforeChange", data, "update", original);
   data = known(c, await runCollHooks(req, c, "beforeChange", data, "update", original));
   await storeFiles(req, c, a.id, files);
-  sql.update(req.db, c, a.id, data);
-  let doc = loadRaw(req, c, a.id)!;
+  let doc = sql.update(req.db, c, a.id, data)!;
   const after = c.hooks?.afterChange ?? [];
   doc = await traceHook(c, "afterChange", after.length, async () => {
     for (const h of after) {

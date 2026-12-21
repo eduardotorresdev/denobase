@@ -104,10 +104,9 @@ Deno.test("updateMany reads the originals once instead of once per item", async 
   const juntos = await statements(() =>
     c.updateMany([{ id: a.id, data: { nota: 5 } }, { id: b.id, data: { nota: 6 } }])
   );
-  // One by one: the original and the presented record per item; together: one read of the originals, then each
-  // item's re-read after its write.
-  assertEquals(leituras(umAUm), 4);
-  assertEquals(leituras(juntos), 3);
+  // One by one: the original per item (the write returns the record); together: one read of the originals.
+  assertEquals(leituras(umAUm), 2);
+  assertEquals(leituras(juntos), 1);
 });
 
 /** What the afterChangeMany hook saw, one entry per call. */
