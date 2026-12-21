@@ -6,8 +6,11 @@ import { SpanKind } from "../telemetry/span.ts";
 import { currentSpan } from "../telemetry/context.ts";
 import { syncExternalCommits } from "./coherence.ts";
 
-/** How long a write waits for another connection's lock before "database is locked". */
-export const BUSY_TIMEOUT_MS = 5000;
+/**
+ * How long a write waits for another connection's lock before "database is locked". 15 s: one big business transaction
+ * (an app's Concluir moving ~1,000 rows took 5.2 s on a cold cache) must make a rare writer wait, never lose its write.
+ */
+export const BUSY_TIMEOUT_MS = 15_000;
 
 /** A write transaction holding the lock longer than this is logged with its request or job: it makes others wait. */
 export const LONG_HOLD_MS = 1000;
