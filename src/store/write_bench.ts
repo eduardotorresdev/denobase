@@ -1,10 +1,12 @@
 /**
  * Cost of the record write path, on a file db inside a trace, as a request runs it in production:
- * `deno run -A src/store/write_bench.ts [A [n]|B]`. One warm-up round (which also counts the SQL statements) and five
+ * `deno run -A src/store/write_bench.ts [A [n] [aoFalhar]|B]`. One warm-up round (which also counts the SQL statements) and five
  * measured rounds; the median is reported.
  *
  * A: a batch move as pbS's transitionMany does it: one transaction, the rows read in one statement per 400 ids, then
- *    per row a nested transaction that updates one field (with a field hook) and inserts one event.
+ *    per row a nested level with no savepoint that updates one field (with a field hook) and inserts one event.
+ *    `A <n> aoFalhar`: transitionMany with aoFalhar, a savepoint per row around that level. (Before tx took the
+ *    savepoint option every nested level was a savepoint: running this file there measures that.)
  * B: the common path, saving one task: one update of one row outside any batch, 500 times; p50 and p95 per call.
  * Besides wall time each run reports the process CPU time (user + system): on a loaded machine it moves far less.
  */
@@ -119,10 +121,13 @@ async function scenarioA(n: number): Promise<void> {
           for (const d of await pecas.query().where("id", "in", ids.slice(i, i + 400)).all()) lidas.set(d.id, d);
         }
         for (const id of ids) {
-          await tx(db, async () => {
-            await pecas.update(id, { etapa, entrou_em: "2026-12-21 12:00:00.000Z", evento_chapa: "" });
-            await eventos.create({ tipo: "stage_transitioned", dono: id, autor: "u1", dados: { to: etapa } });
-          });
+          const mover = () =>
+            tx(db, async () => {
+              await pecas.update(id, { etapa, entrou_em: "2026-12-21 12:00:00.000Z", evento_chapa: "" });
+              await eventos.create({ tipo: "stage_transitioned", dono: id, autor: "u1", dados: { to: etapa } });
+            }, { savepoint: false });
+          // With aoFalhar each row is a savepoint the caller may catch; without it nothing per row is.
+          await (aoFalhar ? tx(db, mover) : mover());
         }
       });
       return { wall: performance.now() - t0, cpu: cpuMs(c0) };
@@ -131,7 +136,9 @@ async function scenarioA(n: number): Promise<void> {
   const ms = median(runs.map((r) => r.wall));
   const cpu = median(runs.map((r) => r.cpu));
   console.log(
-    `A n=${n}: total ${ms.toFixed(1)} ms, ${(ms / n).toFixed(3)} ms/linha, CPU ${(cpu / n).toFixed(3)} ms/linha, ` +
+    `A n=${n}${aoFalhar ? " aoFalhar" : ""}: total ${ms.toFixed(1)} ms, ${(ms / n).toFixed(3)} ms/linha, CPU ${
+      (cpu / n).toFixed(3)
+    } ms/linha, ` +
       `${(sql / n).toFixed(2)} SQL/linha (${sql} SQL) | rodadas ${runs.map((r) => r.wall.toFixed(0)).join(" ")}`,
   );
 }
@@ -171,6 +178,7 @@ async function scenarioB(): Promise<void> {
 }
 
 const only = Deno.args[0]?.toUpperCase();
+const aoFalhar = Deno.args[2] === "aoFalhar";
 if (!only || only === "A") {
   for (const n of Deno.args[1] ? [Number(Deno.args[1])] : [1000, 10000]) {
     await scenarioA(n);

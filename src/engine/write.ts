@@ -1,7 +1,7 @@
 import { thumbsDir, thumbsFor } from "../files/thumbs.ts";
 import { type ChangedItem, type CollectionConfig, type Doc, LOCKED, type Req } from "../core/types.ts";
 import { badRequest, notFound } from "../core/errors.ts";
-import { afterCommit, afterRollback, tx } from "../core/db.ts";
+import { afterCommit, afterRollback, writeTx } from "../core/db.ts";
 import * as sql from "../store/sqlite.ts";
 import { allFields } from "./fields.ts";
 import { validate } from "./validate.ts";
@@ -32,7 +32,7 @@ async function createRecord(a: WriteArgs): Promise<Doc> {
   const c = coll(a.collection);
   writable(c);
   const req = a.req;
-  return await tx(req.db, async () => {
+  return await writeTx(req.db, async () => {
     const manage = !!c.auth && await canManage(c, { req, user: req.user, data: a.data }, a.overrideAccess);
     const input = applyModifiers(c, await authInput(c, a.data, "create", !!a.overrideAccess, undefined, manage));
     let data = withDefaults(c, known(c, input));
@@ -80,7 +80,7 @@ async function updateRecord(a: WriteArgs & { id: string }): Promise<Doc> {
   const c = coll(a.collection);
   writable(c);
   const req = a.req;
-  return await tx(req.db, async () => {
+  return await writeTx(req.db, async () => {
     const original = await guarded(req, c, "update", a.id, a.overrideAccess, known(c, a.data));
     const doc = await applyUpdate(c, req, a, original);
     return present(req, c, doc, {
@@ -201,7 +201,7 @@ export function updateMany(
     const c = coll(a.collection);
     writable(c);
     const req = a.req;
-    await tx(req.db, async () => {
+    await writeTx(req.db, async () => {
       if (!bypass(req, a.overrideAccess)) {
         for (const it of a.items) await updateRecord({ ...a, id: it.id, data: it.data });
         return;
@@ -231,7 +231,7 @@ async function removeRecord(a: Omit<WriteArgs, "data"> & { id: string }): Promis
   const c = coll(a.collection);
   writable(c);
   const req = a.req;
-  return await tx(req.db, async () => {
+  return await writeTx(req.db, async () => {
     const doc = await guarded(req, c, "delete", a.id, a.overrideAccess);
     const before = c.hooks?.beforeDelete ?? [];
     await traceHook(c, "beforeDelete", before.length, async () => {

@@ -1,4 +1,4 @@
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { traceTx } from "../telemetry/instrument/tx.ts";
 import { traced } from "../telemetry/instrument/child.ts";
@@ -94,6 +94,15 @@ interface Frame {
   beforeCommit: Map<string, () => void | Promise<void>>;
   /** Root only: per-transaction state of txState, gone with the frame on commit or rollback. */
   state?: Map<string, unknown>;
+  /** A level run without a savepoint (tx with savepoint: false): it shares owner's callbacks and rollback. */
+  inline?: boolean;
+  /** Inline levels only: the closest level with a BEGIN or SAVEPOINT of its own. */
+  owner?: Frame;
+  /**
+   * The error of an inline level that failed after writing: nothing can undo just that level, so this level refuses
+   * to commit (or release) unless it rolls back anyway.
+   */
+  failed?: unknown;
 }
 
 /** The tx frame the current async context runs inside; nested tx() calls see it here. */
@@ -103,19 +112,73 @@ const held = new AsyncLocalStorage<ReadonlySet<DatabaseSync>>();
 /** Tail of the queue of top-level txs per connection: one shared DatabaseSync can hold only one transaction. */
 const queues = new WeakMap<DatabaseSync, Promise<unknown>>();
 
+export interface TxOptions {
+  /**
+   * Nested calls only. true (the default) opens a SAVEPOINT: a failure undoes this level alone, and a caller may
+   * catch it and go on. false runs fn inside the level around it, with no SAVEPOINT, span or frame of its own, for
+   * hot paths that never catch a failure of this level: a failure that wrote something can then only roll back the
+   * level around, which refuses to commit if someone caught it. Store writes inside such a level skip theirs too.
+   */
+  savepoint?: boolean;
+}
+
 /**
- * Runs fn in a transaction; nested calls (same async context) use savepoints so hooks can call engine ops.
- * fn is async, so concurrent top-level calls are queued: otherwise a second request would open a savepoint
- * inside the first one's transaction and share its commit or rollback.
+ * Runs fn in a transaction; nested calls (same async context) use savepoints so hooks can call engine ops, unless
+ * the caller asks for none (TxOptions.savepoint). fn is async, so concurrent top-level calls are queued: otherwise a
+ * second request would open a savepoint inside the first one's transaction and share its commit or rollback.
  */
-export function tx<T>(db: DatabaseSync, fn: (db: DatabaseSync) => T | Promise<T>): Promise<T> {
+export function tx<T>(db: DatabaseSync, fn: (db: DatabaseSync) => T | Promise<T>, opts: TxOptions = {}): Promise<T> {
   const parent = inTx.getStore();
-  if (parent?.db === db) return traceTx(true, (began) => run(db, fn, parent, true, began));
+  if (parent?.db === db) {
+    if (opts.savepoint === false) return inline(db, fn, parent);
+    return traceTx(true, (began) => run(db, fn, parent, true, began));
+  }
   const prev = queues.get(db) ?? Promise.resolve();
   // A transaction opened by hand outside tx() (raw BEGIN) still nests as a savepoint.
   const out = traceTx(false, (began) => prev.then(() => run(db, fn, undefined, db.isTransaction, began)));
   queues.set(db, out.catch(() => {}));
   return out;
+}
+
+/**
+ * The transaction of a store write: a savepoint inside a transaction, none inside a level that asked for none (so the
+ * hooks of a hot path's writes skip theirs too). A level the caller opens with tx() keeps its own default.
+ */
+export function writeTx<T>(db: DatabaseSync, fn: (db: DatabaseSync) => T | Promise<T>): Promise<T> {
+  const parent = inTx.getStore();
+  return tx(db, fn, { savepoint: !(parent?.db === db && parent.inline) });
+}
+
+const totalChanges = new WeakMap<DatabaseSync, StatementSync>();
+
+/** Rows written on db since it opened (SQLite total_changes()): whether a failed inline level left a write behind. */
+function changes(db: DatabaseSync): number {
+  let stmt = totalChanges.get(db);
+  if (!stmt) totalChanges.set(db, stmt = db.prepare("SELECT total_changes() AS n"));
+  return Number((stmt.get() as { n: number }).n);
+}
+
+async function inline<T>(db: DatabaseSync, fn: (db: DatabaseSync) => T | Promise<T>, parent: Frame): Promise<T> {
+  const owner = parent.inline ? parent.owner! : parent;
+  const before = changes(db);
+  try {
+    if (parent.inline) return await fn(db);
+    // Shares the owner's callbacks: they run, or are dropped, with the owner. Only the marker is new.
+    const frame: Frame = {
+      db,
+      afterCommit: owner.afterCommit,
+      afterRollback: owner.afterRollback,
+      root: owner.root ?? owner,
+      beforeCommit: owner.beforeCommit,
+      inline: true,
+      owner,
+    };
+    return await inTx.run(frame, () => fn(db));
+  } catch (e) {
+    // A failed statement writes nothing (SQLite undoes it): only a level that wrote before failing is unsafe.
+    if (changes(db) !== before) owner.failed ??= e;
+    throw e;
+  }
 }
 
 /**
@@ -231,6 +294,13 @@ async function run<T>(
         if (!nested && commitGuard) await commitGuard(db);
         return r;
       }));
+    if (frame.failed !== undefined) {
+      throw new Error(
+        "tx: a level run without a savepoint failed after writing and its error was caught; it cannot be undone alone, " +
+          "so the transaction rolls back (open that level with a savepoint to catch its failures)",
+        { cause: frame.failed },
+      );
+    }
     db.exec(nested ? `RELEASE ${sp}` : "COMMIT");
     released();
   } catch (e) {
