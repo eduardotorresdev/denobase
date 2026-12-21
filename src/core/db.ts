@@ -118,6 +118,8 @@ export interface TxOptions {
    * catch it and go on. false runs fn inside the level around it, with no SAVEPOINT, span or frame of its own, for
    * hot paths that never catch a failure of this level: a failure that wrote something can then only roll back the
    * level around, which refuses to commit if someone caught it. Store writes inside such a level skip theirs too.
+   * When such a level fails without writing and its error is caught, the afterCommit callbacks it registered stay
+   * queued and run when the owning transaction commits (a savepoint's are dropped with it).
    */
   savepoint?: boolean;
 }
