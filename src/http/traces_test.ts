@@ -154,15 +154,15 @@ Deno.test("View logs: the trace's x-trace-id filters GET /api/logs and its stats
   const stats = await t.call("GET", `/api/logs/stats?filter=${filter}`);
   assertEquals(stats.json.map((s: { total: number }) => s.total), [1]);
 
-  // An authenticated request shows where its time goes: the token check and its user lookup are spans.
+  // An authenticated request shows where its time goes: the token check is a span, its user lookup counts on it.
   const view = await t.call("GET", `/api/traces/${traceId}`);
-  const names: string[] = [];
+  const spans: { name: string; attributes: Record<string, unknown> }[] = [];
   const walk = (s: { name: string; attributes: Record<string, unknown>; children: unknown[] }) => {
-    names.push(s.name === "db.query" ? `db.query ${s.attributes["db.collection.name"]}` : s.name);
+    spans.push(s);
     s.children.forEach((c) => walk(c as typeof s));
   };
   walk(view.json.root);
-  assertEquals(names.includes("auth.verify"), true, names.join(", "));
-  assertEquals(names.includes("db.query tt_users"), true, names.join(", "));
+  const verify = spans.find((s) => s.name === "auth.verify");
+  assertEquals(verify?.attributes["db.statements"], 1, spans.map((s) => s.name).join(", "));
   assertEquals(view.json.logs.length, 1);
 });

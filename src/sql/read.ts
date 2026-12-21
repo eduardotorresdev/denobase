@@ -62,8 +62,8 @@ function prepareRead(db: DatabaseSync, sql: string): StatementSync {
  * json_each over a hasMany/json column, GROUP BY): runs one SELECT/WITH on the app's db, synchronously, with an
  * authorizer that refuses at compile time any write, PRAGMA, ATTACH or DDL. Values go only as params; identifiers
  * through quoteIdent/tableName. It skips access rules and hooks, so only server code that already checked access
- * calls it, and it returns raw columns (json/hasMany as JSON text). Each call is one `db.query` span, and the
- * statement is prepared once per connection and SQL text.
+ * calls it, and it returns raw columns (json/hasMany as JSON text). Each call counts on the span around it (a
+ * `db.query` span of its own when slow or failed), and the statement is prepared once per connection and SQL text.
  */
 export function selectRows<T = Record<string, unknown>>(
   db: DatabaseSync,
