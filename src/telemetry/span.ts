@@ -41,6 +41,8 @@ export interface SpanRecord {
 export interface SpanOptions {
   kind?: SpanKind;
   attributes?: Attrs;
+  /** performance.now() of when the work began, for a span opened after it (a slow or failed SQL statement). */
+  startedAt?: number;
 }
 
 const EMAIL = /[^\s@<>"'(),;:]+@[^\s@<>"'(),;:]+\.[a-z]{2,}/gi;
@@ -64,7 +66,7 @@ export const nowMicros = (): number => Math.round((performance.timeOrigin + perf
  */
 export class Span {
   readonly id: string;
-  readonly #t0 = performance.now();
+  readonly #t0: number;
   #rec: SpanRecord;
   #ended = false;
 
@@ -76,6 +78,7 @@ export class Span {
     opts: SpanOptions = {},
   ) {
     this.id = trace ? spanId() : "0".repeat(16);
+    this.#t0 = opts.startedAt ?? performance.now();
     if (root && trace) trace.rootSpan ??= this;
     this.#rec = {
       id: this.id,
@@ -84,7 +87,7 @@ export class Span {
       name,
       kind: opts.kind ?? SpanKind.internal,
       status: SpanStatus.unset,
-      start: nowMicros(),
+      start: opts.startedAt === undefined ? nowMicros() : Math.round((performance.timeOrigin + this.#t0) * 1000),
       duration: 0,
       root,
       attributes: { ...opts.attributes },
@@ -126,6 +129,12 @@ export class Span {
 
   setAttributes(attrs: Attrs): this {
     for (const [k, v] of Object.entries(attrs)) this.setAttribute(k, v);
+    return this;
+  }
+
+  /** Adds by to a numeric attribute (a counter kept on the span, like db.statements). */
+  increment(key: string, by: number): this {
+    if (this.trace) this.#rec.attributes[key] = (Number(this.#rec.attributes[key]) || 0) + by;
     return this;
   }
 

@@ -51,8 +51,9 @@ with `createCli()`, adding or replacing commands with `cli.add`.
   process tests are in `src/queue/process_test.ts`.
 - Tracing is native (`src/telemetry/`): `app.tracer.span(name, attrs, fn)` for consumer work; requests, job runs
   (`cron
-  <id>` / `job <name>`), SQL, tx, hooks, CRUD, batch, realtime, mail, notifications and `app.tracer.fetch` are
-  traced on their own. Spans go to `_spans` in the auxiliary db; read them in tests with `collectSpans(app)`.
+  <id>` / `job <name>`), SQL (counted on the span around it; a `db.query` span only when over 50 ms or failed),
+  tx, hooks, CRUD, batch, realtime, mail, notifications and `app.tracer.fetch` are traced on their own. Spans go to
+  `_spans` in the auxiliary db; read them in tests with `collectSpans(app)`.
 - REST and realtime must stay 1:1 with PocketBase; check behaviour in the upstream source
   (github.com/pocketbase/pocketbase, pinned at v0.39.10).
 - Public API is `mod.ts`; test helpers are `@denobase/denobase/testing` (consumers import the package under the bare key

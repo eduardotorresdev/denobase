@@ -161,19 +161,23 @@ function columns(c: CollectionConfig, data: Record<string, unknown>): [Field, SQ
   return storedFields(c).filter((f) => f.name in data).map((f) => [f, deps.toDb(f, data[f.name]) as SQLInputValue]);
 }
 
-export function insert(db: DatabaseSync, c: CollectionConfig, id: string, data: Record<string, unknown>): void {
+/** Inserts the row and returns it as stored (RETURNING *: no read after the write). */
+export function insert(db: DatabaseSync, c: CollectionConfig, id: string, data: Record<string, unknown>): Doc {
   const now = nowStamp();
   const cols = columns(c, data);
   const names = ['"id"', '"created"', '"updated"', ...cols.map(([f]) => quoteIdent(f.name))];
-  const sql = `INSERT INTO ${table(c)} (${names.join(", ")}) VALUES (${names.map(() => "?").join(", ")})`;
-  traceQuery("INSERT", c.slug, sql, () => prepare(db, sql).run(id, now, now, ...cols.map(([, v]) => v)));
+  const sql = `INSERT INTO ${table(c)} (${names.join(", ")}) VALUES (${names.map(() => "?").join(", ")}) RETURNING *`;
+  const row = traceQuery("INSERT", c.slug, sql, () => prepare(db, sql).get(id, now, now, ...cols.map(([, v]) => v)));
+  return decode(c, row as Record<string, unknown>);
 }
 
-export function update(db: DatabaseSync, c: CollectionConfig, id: string, data: Record<string, unknown>): void {
+/** Updates the row and returns it as stored, or null when no row has that id (RETURNING *: no read after the write). */
+export function update(db: DatabaseSync, c: CollectionConfig, id: string, data: Record<string, unknown>): Doc | null {
   const cols = columns(c, data);
   const sets = ['"updated" = ?', ...cols.map(([f]) => `${quoteIdent(f.name)} = ?`)];
-  const sql = `UPDATE ${table(c)} SET ${sets.join(", ")} WHERE "id" = ?`;
-  traceQuery("UPDATE", c.slug, sql, () => prepare(db, sql).run(nowStamp(), ...cols.map(([, v]) => v), id));
+  const sql = `UPDATE ${table(c)} SET ${sets.join(", ")} WHERE "id" = ? RETURNING *`;
+  const row = traceQuery("UPDATE", c.slug, sql, () => prepare(db, sql).get(nowStamp(), ...cols.map(([, v]) => v), id));
+  return row ? decode(c, row as Record<string, unknown>) : null;
 }
 
 /** Bound values per statement, under SQLite's default cap of 32766. */

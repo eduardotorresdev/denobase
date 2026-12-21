@@ -1,7 +1,7 @@
 import { thumbsDir, thumbsFor } from "../files/thumbs.ts";
 import { type ChangedItem, type CollectionConfig, type Doc, LOCKED, type Req } from "../core/types.ts";
 import { badRequest, notFound } from "../core/errors.ts";
-import { afterCommit, afterRollback, tx } from "../core/db.ts";
+import { afterCommit, afterRollback, writeTx } from "../core/db.ts";
 import * as sql from "../store/sqlite.ts";
 import { allFields } from "./fields.ts";
 import { validate } from "./validate.ts";
@@ -9,7 +9,7 @@ import { authInput } from "./auth.ts";
 import { notifyChanged, notifyDeleting } from "./events.ts";
 import { type FileChanges, fileNames, prepareFiles, recordDir } from "./files.ts";
 import { applyModifiers } from "./modifiers.ts";
-import { access, bypass, canManage, coll, guarded, loadRaw, locked, writable } from "./access.ts";
+import { access, bypass, canManage, coll, guarded, locked, writable } from "./access.ts";
 import type { WriteArgs } from "./args.ts";
 import { runCollHooks, runFieldHooks, traceHook } from "./hooks.ts";
 import { traced } from "../telemetry/instrument/child.ts";
@@ -32,7 +32,7 @@ async function createRecord(a: WriteArgs): Promise<Doc> {
   const c = coll(a.collection);
   writable(c);
   const req = a.req;
-  return await tx(req.db, async () => {
+  return await writeTx(req.db, async () => {
     const manage = !!c.auth && await canManage(c, { req, user: req.user, data: a.data }, a.overrideAccess);
     const input = applyModifiers(c, await authInput(c, a.data, "create", !!a.overrideAccess, undefined, manage));
     let data = withDefaults(c, known(c, input));
@@ -54,8 +54,7 @@ async function createRecord(a: WriteArgs): Promise<Doc> {
     data = known(c, await runCollHooks(req, c, "beforeChange", data, "create"));
     // PB's FileField uploads before the row is written and deletes the new files if the save or commit fails.
     await storeFiles(req, c, id, files);
-    sql.insert(req.db, c, id, data);
-    let doc = loadRaw(req, c, id)!;
+    let doc = sql.insert(req.db, c, id, data);
     const after = c.hooks?.afterChange ?? [];
     doc = await traceHook(c, "afterChange", after.length, async () => {
       for (const h of after) doc = (await h({ req, collection: c, operation: "create", data, doc })) ?? doc;
@@ -81,7 +80,7 @@ async function updateRecord(a: WriteArgs & { id: string }): Promise<Doc> {
   const c = coll(a.collection);
   writable(c);
   const req = a.req;
-  return await tx(req.db, async () => {
+  return await writeTx(req.db, async () => {
     const original = await guarded(req, c, "update", a.id, a.overrideAccess, known(c, a.data));
     const doc = await applyUpdate(c, req, a, original);
     return present(req, c, doc, {
@@ -115,8 +114,7 @@ async function applyUpdate(c: CollectionConfig, req: Req, a: WriteArgs & { id: s
   await runFieldHooks(req, c, "beforeChange", data, "update", original);
   data = known(c, await runCollHooks(req, c, "beforeChange", data, "update", original));
   await storeFiles(req, c, a.id, files);
-  sql.update(req.db, c, a.id, data);
-  let doc = loadRaw(req, c, a.id)!;
+  let doc = sql.update(req.db, c, a.id, data)!;
   const after = c.hooks?.afterChange ?? [];
   doc = await traceHook(c, "afterChange", after.length, async () => {
     for (const h of after) {
@@ -203,7 +201,7 @@ export function updateMany(
     const c = coll(a.collection);
     writable(c);
     const req = a.req;
-    await tx(req.db, async () => {
+    await writeTx(req.db, async () => {
       if (!bypass(req, a.overrideAccess)) {
         for (const it of a.items) await updateRecord({ ...a, id: it.id, data: it.data });
         return;
@@ -233,7 +231,7 @@ async function removeRecord(a: Omit<WriteArgs, "data"> & { id: string }): Promis
   const c = coll(a.collection);
   writable(c);
   const req = a.req;
-  return await tx(req.db, async () => {
+  return await writeTx(req.db, async () => {
     const doc = await guarded(req, c, "delete", a.id, a.overrideAccess);
     const before = c.hooks?.beforeDelete ?? [];
     await traceHook(c, "beforeDelete", before.length, async () => {

@@ -4,6 +4,8 @@ import { MemoryMailer } from "../auth/mailer.ts";
 import { defineCollection } from "../core/define.ts";
 import { registerCollections } from "../core/registry.ts";
 import { collectSpans, dbWith } from "../testing/mod.ts";
+import { selectRows } from "../sql/read.ts";
+import { SLOW_QUERY_MS } from "../telemetry/instrument/store.ts";
 import { authed } from "./guard.ts";
 import type { StoredSpan } from "../telemetry/store.ts";
 
@@ -49,7 +51,7 @@ const one = (spans: StoredSpan[], name: string) => {
   return found[0];
 };
 
-Deno.test("tracing: a record POST is a server root with record, tx, hook and db.query children", async () => {
+Deno.test("tracing: a record POST is a server root with record, tx and hook children; its SQL counts on the tx", async () => {
   const { app, collected } = await setup();
   const res = await post(app, { nome: "  mesa " });
   assertEquals(res.status, 200);
@@ -67,19 +69,63 @@ Deno.test("tracing: a record POST is a server root with record, tx, hook and db.
   const fieldHook = one(spans, "hook tr_pedidos.nome.beforeChange");
   const afterHook = one(spans, "hook tr_pedidos.afterChange");
   assertEquals([fieldHook.parentId, afterHook.parentId], [txSpan.id, txSpan.id]);
-  const insert = named(spans, "db.query").find((s) => s.attributes["db.operation.name"] === "INSERT")!;
-  assertEquals(insert.parentId, txSpan.id);
-  assertEquals(insert.kind, 2);
-  assertEquals(insert.attributes["db.collection.name"], "tr_pedidos");
-  assertEquals(insert.attributes["db.system.name"], "sqlite");
-  assert(String(insert.attributes["db.query.text"]).startsWith(`INSERT INTO "tr_pedidos"`));
+  // A fast statement has no span of its own: the INSERT ... RETURNING counts on the transaction.
+  assertEquals(named(spans, "db.query"), []);
+  assertEquals(txSpan.attributes["db.statements"], 1);
+  assert(Number(txSpan.attributes["db.statements_ms"]) > 0);
   assert(spans.every((s) => s.traceId === root.traceId && s.rootName === root.name));
   const r = await app.http.request(URL);
   await r.body?.cancel();
   const list = collected.spans().find((s) => s.name === "record.list tr_pedidos")!;
-  const selects = collected.spans().filter((s) => s.parentId === list.id && s.name === "db.query");
   // COUNT, then the page itself.
-  assertEquals(selects.map((s) => s.attributes["db.response.returned_rows"]), [undefined, 1]);
+  assertEquals(list.attributes["db.statements"], 2);
+});
+
+/** A SELECT that takes well over SLOW_QUERY_MS: it counts to some millions. */
+const SLOW = `WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3000000) SELECT count(*) AS n
+  FROM c WHERE x != 'segredo'`;
+
+Deno.test("tracing: a slow statement keeps a db.query span with its SQL, timed from when it began", async () => {
+  const { app, collected } = await setup();
+  await app.tracer.span("relatorio", undefined, () => selectRows(app.store.db, SLOW));
+  const spans = collected.spans();
+  const root = one(spans, "relatorio");
+  const q = one(spans, "db.query");
+  assertEquals([q.parentId, q.kind, q.status], [root.id, 2, 0]);
+  assert(q.duration > SLOW_QUERY_MS, `${q.duration} ms`);
+  assert(q.start >= root.start && q.start + q.duration * 1000 <= root.start + root.duration * 1000 + 1000);
+  assertEquals(q.attributes["db.system.name"], "sqlite");
+  assertEquals(q.attributes["db.operation.name"], "SELECT");
+  assertEquals(q.attributes["db.response.returned_rows"], 1);
+  // Normalized: the literal is gone, the statement is there.
+  assert(String(q.attributes["db.query.text"]).startsWith("WITH RECURSIVE c(x) AS (SELECT ? UNION ALL"));
+  assert(!String(q.attributes["db.query.text"]).includes("segredo"));
+  assertEquals(root.attributes["db.statements"], 1);
+});
+
+Deno.test("tracing: a failed statement keeps a failed db.query span with its SQL and the error", async () => {
+  const { app, collected } = await setup();
+  const err = await app.tracer.span(
+    "relatorio",
+    undefined,
+    () => selectRows(app.store.db, `SELECT json_extract(?, '$.a') AS v`, ["{x"]),
+  )
+    .catch((e) => e);
+  assert(err instanceof Error);
+  const spans = collected.spans();
+  const q = one(spans, "db.query");
+  assertEquals([q.parentId, q.status], [one(spans, "relatorio").id, 2]);
+  assertEquals(q.attributes["db.query.text"], "SELECT json_extract(?, ?) AS v");
+  assertEquals(q.attributes["status.message"], err.message);
+  assertEquals(q.events.map((e) => [e.name, e.attributes?.["exception.message"]]), [["exception", err.message]]);
+});
+
+Deno.test("tracing: a failed statement of a head-dropped trace is kept by the tail, its SQL normalized", async () => {
+  const { app, collected } = await setup({ traces: { sampleRatio: 0 } });
+  await app.tracer.span("relatorio", undefined, () => selectRows(app.store.db, `SELECT json_extract('{x', '$.a') AS v`))
+    .catch(() => {});
+  const q = one(collected.spans(), "db.query");
+  assertEquals([q.status, q.attributes["db.query.text"]], [2, "SELECT json_extract(?, ?) AS v"]);
 });
 
 Deno.test("tracing: an untrusted traceparent is ignored: the client picks neither the trace id nor sampling", async () => {

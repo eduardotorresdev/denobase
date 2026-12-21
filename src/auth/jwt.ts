@@ -147,7 +147,7 @@ export async function verifyToken(db: DatabaseSync, token: string, type: TokenTy
     if (!col.auth) return null;
     const id = c.id;
     const sql = `SELECT * FROM ${quoteIdent(col.slug)} WHERE id = ?`;
-    // Outside the store, so it opens its own db.query span: an authenticated request shows its user lookup.
+    // Outside the store, so it is timed here: an authenticated request shows its user lookup on auth.verify.
     const row = traceQuery("SELECT", col.slug, sql, () => db.prepare(sql).get(id)) as
       | Record<string, unknown>
       | undefined;
