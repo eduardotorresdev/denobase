@@ -1,13 +1,15 @@
 /**
  * Cost of the record write path, on a file db inside a trace, as a request runs it in production:
- * `deno run -A src/store/write_bench.ts [A|B]`. One warm-up round (which also counts the SQL statements) and five
+ * `deno run -A src/store/write_bench.ts [A [n]|B]`. One warm-up round (which also counts the SQL statements) and five
  * measured rounds; the median is reported.
  *
  * A: a batch move as pbS's transitionMany does it: one transaction, the rows read in one statement per 400 ids, then
  *    per row a nested transaction that updates one field (with a field hook) and inserts one event.
  * B: the common path, saving one task: one update of one row outside any batch, 500 times; p50 and p95 per call.
+ * Besides wall time each run reports the process CPU time (user + system): on a loaded machine it moves far less.
  */
 import { StatementSync } from "node:sqlite";
+import { cpuUsage } from "node:process";
 import { defineCollection } from "../core/define.ts";
 import { registerCollections } from "../core/registry.ts";
 import { openDb, tx } from "../core/db.ts";
@@ -70,6 +72,11 @@ for (const m of ["get", "all", "run"] as const) {
   };
 }
 
+/** CPU ms of the process since `from` (a cpuUsage() reading). */
+const cpuMs = (from: ReturnType<typeof cpuUsage>) => {
+  const d = cpuUsage(from);
+  return (d.user + d.system) / 1000;
+};
 const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[xs.length >> 1];
 const pct = (xs: number[], p: number) =>
   [...xs].sort((a, b) => a - b)[Math.min(xs.length - 1, Math.floor(xs.length * p))];
@@ -105,6 +112,7 @@ async function scenarioA(n: number): Promise<void> {
     app.tracer.root(`POST /bench/mover`, {}, async () => {
       const etapa = `etapa-${turn++}`;
       const t0 = performance.now();
+      const c0 = cpuUsage();
       await tx(db, async () => {
         const lidas = new Map<string, unknown>();
         for (let i = 0; i < ids.length; i += 400) {
@@ -117,13 +125,14 @@ async function scenarioA(n: number): Promise<void> {
           });
         }
       });
-      return performance.now() - t0;
+      return { wall: performance.now() - t0, cpu: cpuMs(c0) };
     });
   const { sql, runs } = await rounds(move);
-  const ms = median(runs);
+  const ms = median(runs.map((r) => r.wall));
+  const cpu = median(runs.map((r) => r.cpu));
   console.log(
-    `A n=${n}: total ${ms.toFixed(1)} ms, ${(ms / n).toFixed(3)} ms/linha, ${(sql / n).toFixed(2)} SQL/linha ` +
-      `(${sql} SQL) | rodadas ${runs.map((r) => r.toFixed(0)).join(" ")}`,
+    `A n=${n}: total ${ms.toFixed(1)} ms, ${(ms / n).toFixed(3)} ms/linha, CPU ${(cpu / n).toFixed(3)} ms/linha, ` +
+      `${(sql / n).toFixed(2)} SQL/linha (${sql} SQL) | rodadas ${runs.map((r) => r.wall.toFixed(0)).join(" ")}`,
   );
 }
 
@@ -139,6 +148,7 @@ async function scenarioB(): Promise<void> {
   let k = 0;
   const save = async () => {
     const times: number[] = [];
+    const c0 = cpuUsage();
     for (let i = 0; i < 500; i++) {
       const t0 = performance.now();
       await app.tracer.root(
@@ -148,20 +158,23 @@ async function scenarioB(): Promise<void> {
       );
       times.push(performance.now() - t0);
     }
-    return { p50: pct(times, 0.5), p95: pct(times, 0.95) };
+    return { p50: pct(times, 0.5), p95: pct(times, 0.95), cpu: cpuMs(c0) / 500 };
   };
   const { sql, runs } = await rounds(save);
   console.log(
     `B 500x update: p50 ${median(runs.map((r) => r.p50)).toFixed(3)} ms, p95 ${
       median(runs.map((r) => r.p95)).toFixed(3)
-    } ms, ${(sql / 500).toFixed(2)} SQL/update | p50 ${runs.map((r) => r.p50.toFixed(3)).join(" ")}`,
+    } ms, CPU ${median(runs.map((r) => r.cpu)).toFixed(3)} ms/update, ${(sql / 500).toFixed(2)} SQL/update | p50 ${
+      runs.map((r) => r.p50.toFixed(3)).join(" ")
+    }`,
   );
 }
 
 const only = Deno.args[0]?.toUpperCase();
 if (!only || only === "A") {
-  await scenarioA(1000);
-  await scenarioA(10000);
+  for (const n of Deno.args[1] ? [Number(Deno.args[1])] : [1000, 10000]) {
+    await scenarioA(n);
+  }
 }
 if (!only || only === "B") await scenarioB();
 await app.terminate();
