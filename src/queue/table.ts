@@ -190,6 +190,8 @@ export function claimLocked(db: DatabaseSync, f: ClaimFilter, node: string, now:
   {
     sweep(db, f.queue, now);
     const iso = f.queue === "normal" ? ` AND isolate = ${f.isolate ? 1 : 0}` : "";
+    const mine = `queue = ? AND name IN (SELECT value FROM json_each(?))${iso}`;
+    // One branch per status: an OR across them lets _jobs_claim seek by queue only, reading every finished job.
     const r = prepared(
       db,
       `UPDATE _jobs SET status = 'running', leaseId = ?, node = ?, attempts = attempts + 1, leaseUntil = ? + leaseMs,
@@ -199,12 +201,14 @@ export function claimLocked(db: DatabaseSync, f: ClaimFilter, node: string, now:
            'n', attempts, 'node', COALESCE(node, ''), 'start', COALESCE(started, 0), 'end', leaseUntil,
            'ok', json('false'), 'error', 'Its lease lapsed (the node stopped answering).', 'code', 'lease_expired'))
            ELSE history END
-       WHERE id = (SELECT id FROM _jobs WHERE queue = ? AND name IN (SELECT value FROM json_each(?))${iso}
-                   AND (expiresAt IS NULL OR expiresAt > ? OR status = 'running')
-                   AND ((status = 'pending' AND runAt <= ?) OR (status = 'running' AND leaseUntil < ?))
+       WHERE id = (SELECT id FROM (
+                     SELECT id, priority, runAt FROM _jobs
+                     WHERE ${mine} AND status = 'pending' AND runAt <= ? AND (expiresAt IS NULL OR expiresAt > ?)
+                     UNION ALL
+                     SELECT id, priority, runAt FROM _jobs WHERE ${mine} AND status = 'running' AND leaseUntil < ?)
                    ORDER BY priority DESC, runAt LIMIT 1)
        RETURNING *`,
-    ).get(crypto.randomUUID(), node, now, now, now, f.queue, names, now, now, now) as
+    ).get(crypto.randomUUID(), node, now, now, now, f.queue, names, now, now, f.queue, names, now) as
       | Record<string, unknown>
       | undefined;
     return r ? toRow(r) : null;
