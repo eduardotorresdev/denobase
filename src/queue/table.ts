@@ -1,5 +1,5 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import { newId } from "../core/db.ts";
+import { newId, prepared } from "../core/db.ts";
 import type { JobAttempt, JobErrorCode, JobRow, JobStatus, QueueName } from "./types.ts";
 
 /**
@@ -190,7 +190,8 @@ export function claimLocked(db: DatabaseSync, f: ClaimFilter, node: string, now:
   {
     sweep(db, f.queue, now);
     const iso = f.queue === "normal" ? ` AND isolate = ${f.isolate ? 1 : 0}` : "";
-    const r = db.prepare(
+    const r = prepared(
+      db,
       `UPDATE _jobs SET status = 'running', leaseId = ?, node = ?, attempts = attempts + 1, leaseUntil = ? + leaseMs,
          started = ?, updated = ?, cancel = 0,
          -- A lapsed lease taken over: the lost try goes on the history, so the admin sees why it ran again.
@@ -215,7 +216,8 @@ export function claimLocked(db: DatabaseSync, f: ClaimFilter, node: string, now:
  * lapsed with no try left is `lease_expired`.
  */
 export function sweep(db: DatabaseSync, queue: QueueName, now: number): void {
-  db.prepare(
+  prepared(
+    db,
     `UPDATE _jobs SET status = 'failed', errorCode = 'expired', error = 'Its deadline passed before it started.',
        finished = ?, updated = ?
      WHERE queue = ? AND status = 'pending' AND expiresAt IS NOT NULL AND expiresAt <= ?`,
@@ -223,7 +225,8 @@ export function sweep(db: DatabaseSync, queue: QueueName, now: number): void {
   const lapsed = " AND attempts >= maxAttempts";
   const code = "lease_expired";
   const msg = "Its lease lapsed on the last try.";
-  db.prepare(
+  prepared(
+    db,
     `UPDATE _jobs SET status = 'failed', errorCode = ?, error = ?, finished = ?, updated = ?, leaseId = NULL,
        history = json_insert(history, '$[#]', json(?))
      WHERE queue = ? AND status = 'running' AND leaseUntil < ?${lapsed}`,
@@ -237,7 +240,8 @@ export interface Owner {
 
 /** Renews the lease of a job this run owns; null when it lost it, else whether a cancel was asked. */
 export function heartbeat(db: DatabaseSync, o: Owner, now: number): { cancel: boolean } | null {
-  const r = db.prepare(
+  const r = prepared(
+    db,
     `UPDATE _jobs SET leaseUntil = ? + leaseMs, updated = ? WHERE id = ? AND leaseId = ? AND status = 'running'
      RETURNING cancel`,
   ).get(now, now, o.id, o.leaseId) as { cancel: number } | undefined;
