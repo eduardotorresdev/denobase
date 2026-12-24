@@ -41,6 +41,7 @@ export default defineSetup((app) => {
   // gets the first answer back instead of a second effect.
   const done = new Map<string, string>();
   echo.provide(app, {
+    stop: () => note("svc:stop"),
     say: (text: string) => {
       const key = currentCall()?.idem;
       if (key && done.has(key)) return Promise.resolve(done.get(key)!);

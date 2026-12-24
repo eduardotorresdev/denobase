@@ -109,6 +109,9 @@ export async function serve(
   const stop = async () => {
     await queueUp.promise;
     await app.terminate();
+    // Whatever still holds the process after this (a request that never ends) gets 1 s; unref'd, so a clean exit
+    // does not wait for it.
+    Deno.unrefTimer(setTimeout(() => Deno.exit(), 1_000));
     await server.shutdown();
   };
   for (const sig of ["SIGINT", "SIGTERM"] as const) {

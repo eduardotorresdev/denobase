@@ -337,10 +337,18 @@ function serveProc(e: Env, ...flags: string[]): Deno.ChildProcess {
   return serveWith(e, {}, ...flags);
 }
 
-function serveWith(e: Env, env: Record<string, string>, ...flags: string[]): Deno.ChildProcess {
+function freePort(): number {
   const l = Deno.listen({ port: 0 });
   const port = (l.addr as Deno.NetAddr).port;
   l.close();
+  return port;
+}
+
+function serveWith(e: Env, env: Record<string, string>, ...flags: string[]): Deno.ChildProcess {
+  return serveOn(freePort(), e, env, ...flags);
+}
+
+function serveOn(port: number, e: Env, env: Record<string, string>, ...flags: string[]): Deno.ChildProcess {
   const p = new Deno.Command(Deno.execPath(), {
     args: ["run", "-A", MAIN, "serve", "--db", `${e.dir}/data.db`, "--port", String(port), ...flags],
     env: { DENOBASE_UI: "off", DENOBASE_STOP_GRACE_MS: "500", ...env },
@@ -1004,3 +1012,63 @@ Deno.test("a job still running as the serve stops can call its service", opts, a
     await e.close();
   }
 });
+
+/** A screen: a live connection held open, read until the server ends it. */
+async function screen(port: number): Promise<{ ended: Promise<void> }> {
+  for (let i = 0;; i++) {
+    try {
+      const body = (await fetch(`http://127.0.0.1:${port}/api/realtime`)).body!.getReader();
+      await body.read();
+      const ended = (async () => {
+        while (!(await body.read()).done);
+      })().catch(() => {});
+      return { ended };
+    } catch (err) {
+      if (i > 200) throw err;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+}
+
+Deno.test("an open live connection does not hold the serve's stop", opts, async () => {
+  const e = await env();
+  try {
+    const port = freePort();
+    const serve = serveOn(port, e, { DENOBASE_STOP_GRACE_MS: "5000" });
+    await until("serve runs t_echo", echoUp(e));
+    const s = await screen(port);
+    const at = performance.now();
+    serve.kill("SIGTERM");
+    await exited(serve, "serve", 15_000);
+    assert(performance.now() - at < 3_000, `took ${performance.now() - at} ms`);
+    await s.ended;
+  } finally {
+    await e.close();
+  }
+});
+
+Deno.test(
+  "a live connection and a 60 s job: the stop gives the job back, closes the services and leaves",
+  opts,
+  async () => {
+    const e = await env();
+    try {
+      const port = freePort();
+      const serve = serveOn(port, e, { DENOBASE_STOP_GRACE_MS: "5000" });
+      await until("serve runs t_echo", echoUp(e));
+      const s = await screen(port);
+      const j = await e.app.queue.enqueue("t_sleep", { ms: 60_000 });
+      await until("running", () => status(e, j.id) === "running");
+      const at = performance.now();
+      serve.kill("SIGTERM");
+      await exited(serve, "serve", 20_000);
+      assert(performance.now() - at < 9_000, `took ${performance.now() - at} ms`);
+      await s.ended;
+      // Written by the service's own stop, which the process lived to run.
+      assert(noted(e, "svc:stop"));
+      assertEquals([status(e, j.id), e.app.queue.get(j.id)!.attempts], ["pending", 0]);
+    } finally {
+      await e.close();
+    }
+  },
+);

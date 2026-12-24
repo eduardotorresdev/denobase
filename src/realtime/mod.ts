@@ -120,6 +120,7 @@ function frame(clientId: string, name: string, data: string): Uint8Array {
 export class Realtime {
   readonly clients: Map<string, Client> = new Map();
   private unlisten?: () => void;
+  private closed = false;
   private readonly subscribeHooks: SubscribeHook[] = [];
   private readonly disconnectHooks: DisconnectHook[] = [];
 
@@ -167,6 +168,8 @@ export class Realtime {
     };
     const stream = new ReadableStream<Uint8Array>({
       start: (c) => {
+        // Terminating: a screen reconnecting gets an ended stream, not one that holds the server open.
+        if (this.closed) return c.close();
         controller = c;
         this.register(client);
         c.enqueue(frame(id, "PB_CONNECT", JSON.stringify({ clientId: id })));
@@ -178,6 +181,12 @@ export class Realtime {
     return new Response(stream, {
       headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store", "X-Accel-Buffering": "no" },
     });
+  }
+
+  /** Ends every connection, and any made from now on: an open stream holds the server's shutdown. */
+  close(): void {
+    this.closed = true;
+    for (const c of this.clients.values()) c.close();
   }
 
   private register(c: Client): void {

@@ -142,7 +142,7 @@ export async function startServeQueue(app: App, o: ServeQueueOptions = {}): Prom
     for (const off of offs) off();
     const grace = stopGraceMs(10_000);
     post({ t: "stop", graceMs: grace });
-    await Promise.race([done, new Promise((r) => setTimeout(r, grace + 5_000))]);
+    await Promise.race([done, new Promise((r) => setTimeout(r, grace + 3_000))]);
     worker.terminate();
   };
 }

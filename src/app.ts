@@ -261,6 +261,8 @@ export function createApp(opts: AppOptions): App {
           console.error("onTerminate:", err);
         }
       }
+      // Before the drain: an open live connection is a request still in flight.
+      realtime.close();
       // Roots still open (requests and jobs in flight) get DRAIN_MS to finish; what stays open after that is lost.
       await tracer.drain();
       requests.flush();
