@@ -77,3 +77,20 @@ Deno.test("a manual backup runs no job: one at a time, the zip ready on return, 
     await Deno.remove(dir, { recursive: true });
   }
 });
+
+Deno.test("a failed manual backup cannot be retried, so the next backup still runs", async () => {
+  const dir = await Deno.makeTempDir();
+  const app = createApp({ db: openDb(`${dir}/data.db`), auxDb: openDb(`${dir}/auxiliary.db`), dataDir: dir });
+  try {
+    const failing = { create: () => Promise.reject(new Error("disk full")) } as unknown as Backups;
+    await assertRejects(() => createBackup(app.queue, failing, "a.zip"), Error, "Failed to create backup.");
+    const [job] = app.queue.list({}).items;
+    assertEquals([job.name, job.status], [MANUAL_BACKUP, "failed"]);
+    await assertRejects(() => app.queue.retry(job.id), Error, "cannot be retried");
+    await createBackup(app.queue, app.backups!, "b.zip");
+    assert(await app.backups!.exists("b.zip"));
+  } finally {
+    await app.terminate();
+    await Deno.remove(dir, { recursive: true });
+  }
+});

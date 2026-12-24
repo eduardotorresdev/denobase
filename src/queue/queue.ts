@@ -479,6 +479,11 @@ export class Queue {
 
   async retry(id: string): Promise<JobRow> {
     const db = this.deps.db;
+    // Retried, these rows would take the backups key with nothing to run them, and block every later backup.
+    const name = getJob(db, id)?.name;
+    if (name === RESTORE_JOB || name === MANUAL_BACKUP) {
+      throw stableError(409, "queue_bad_state", "A backup or restore cannot be retried; start a new one.");
+    }
     try {
       const r = await tx(db, () => retryJob(db, id, Date.now()));
       if (!r) throw this.#missing(id, "Only failed or canceled jobs can be retried.");
