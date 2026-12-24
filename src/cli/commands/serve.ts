@@ -134,7 +134,10 @@ export async function serve(
       Deno.exitCode = 75;
       console.log(`queue: ${why}; exiting to restart on the restored data`);
       void (async () => {
-        await server.shutdown().catch(() => {});
+        Deno.unrefTimer(setTimeout(() => Deno.exit(75), 30_000)); // whatever hangs, it leaves
+        const idle = server.shutdown().catch(() => {}); // no new request from here on
+        app.realtime.close();
+        await Promise.race([idle, new Promise((r) => setTimeout(r, 1_000))]);
         await app.terminate().catch(() => {});
         Deno.exit(75);
       })();

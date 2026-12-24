@@ -2,7 +2,7 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { type App, createApp } from "../app.ts";
 import { openDb, tx } from "../core/db.ts";
-import { fileId, readMarker, removeMarker, writeMarker } from "./restore_marker.ts";
+import { fileId, readMarker, removeMarker, withMarker, writeMarker } from "./restore_marker.ts";
 import { createBackup, restoreBackup } from "../backups/ops.ts";
 import { saveSettings } from "../settings/mod.ts";
 import setup from "./testdata/setup.ts";
@@ -1072,3 +1072,22 @@ Deno.test(
     }
   },
 );
+
+Deno.test("an open live connection does not hold a serve leaving for another node's restore", opts, async () => {
+  const e = await env();
+  try {
+    const port = freePort();
+    const serve = serveOn(port, e, {});
+    await until("serve runs t_echo", echoUp(e));
+    const s = await screen(port);
+    const marker = { key: "b.zip", owner: "other", pid: 1, host: "x", started: Date.now() };
+    await withMarker(e.dir, marker, async () => {
+      const at = performance.now();
+      assertEquals((await exited(serve, "serve", 15_000)).code, 75);
+      assert(performance.now() - at < 3_000, `took ${performance.now() - at} ms`);
+      await s.ended;
+    });
+  } finally {
+    await e.close();
+  }
+});
