@@ -1,4 +1,4 @@
-import { humanizeCron, nextRun } from "../cron.js";
+import { humanizeCron, lastRun, nextRun } from "../cron.js";
 import { badge, empty, errorState, formatDate, loading, page, toastError } from "../ui.js";
 import { healthAlarms, jobsTable, openJob, statusKind } from "./queue.js";
 import { alarms, timeCell, tzTip } from "../alerts.js";
@@ -63,8 +63,7 @@ export function render(_route) {
 
   function row(job) {
     const next = nextRun(job.expression, new Date(data.now));
-    // With retention.keepDone a good run leaves no row: goodAt says it happened after the newest one.
-    const last = job.goodAt ? { status: "done", finished: job.goodAt } : job.jobs[0];
+    const last = lastRun(job);
     return [
       t.tr(
         { rid: job.id, className: "clickable", onclick: () => (data.open[job.id] = !data.open[job.id]) },

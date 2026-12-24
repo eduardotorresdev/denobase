@@ -49,11 +49,19 @@ export function ensureJobsTable(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS _jobs_claim ON _jobs (queue, status, priority, runAt);
     CREATE INDEX IF NOT EXISTS _jobs_schedule ON _jobs (schedule, created) WHERE schedule IS NOT NULL;
     CREATE INDEX IF NOT EXISTS _jobs_finished ON _jobs (status, finished);
-    CREATE TABLE IF NOT EXISTS _queue_schedules (id TEXT PRIMARY KEY NOT NULL, lastSlot INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS _queue_schedules (
+      id TEXT PRIMARY KEY NOT NULL,
+      lastSlot INTEGER NOT NULL DEFAULT 0,
+      lastGood INTEGER NOT NULL DEFAULT 0
+    );
   `);
   const cols = (db.prepare(`PRAGMA table_info(_jobs)`).all() as { name: string }[]).map((c) => c.name);
   if (!cols.includes("historyDropped")) {
     db.exec(`ALTER TABLE _jobs ADD COLUMN historyDropped INTEGER NOT NULL DEFAULT 0`);
+  }
+  const slots = (db.prepare(`PRAGMA table_info(_queue_schedules)`).all() as { name: string }[]).map((c) => c.name);
+  if (!slots.includes("lastGood")) {
+    db.exec(`ALTER TABLE _queue_schedules ADD COLUMN lastGood INTEGER NOT NULL DEFAULT 0`);
   }
   // Every append to history goes through one cap: a job given back on each deploy, or retried for days, keeps its
   // newest HISTORY_MAX attempts and counts the ones it dropped.
@@ -294,15 +302,24 @@ const KEEP_DONE_GRACE_MS = 60_000;
 
 /**
  * Keeps the newest `keepDone` done jobs of the whole queue, dropping at most 500 a time. A job with an idem stays:
- * the key lives on its row. It walks _jobs_finished from the newest, so the failed ones are never read.
+ * the key lives on its row. It walks _jobs_finished from the newest, so the failed ones are never read. A dropped run
+ * of a schedule leaves its time in lastGood (creating the row, for one run by hand before its first slot).
  */
 function dropDone(db: DatabaseSync, keepDone: number, now: number): void {
-  prepared(
+  const dropped = prepared(
     db,
     `DELETE FROM _jobs WHERE id IN (
        SELECT id FROM _jobs WHERE status = 'done' AND idem IS NULL ORDER BY finished DESC LIMIT 500 OFFSET ?)
-     AND finished < ?`,
-  ).run(keepDone, now - KEEP_DONE_GRACE_MS);
+     AND finished < ? RETURNING schedule, finished`,
+  ).all(keepDone, now - KEEP_DONE_GRACE_MS) as { schedule: string | null; finished: number }[];
+  for (const r of dropped) {
+    if (r.schedule === null) continue;
+    prepared(
+      db,
+      `INSERT INTO _queue_schedules (id, lastSlot, lastGood) VALUES (?, 0, ?)
+       ON CONFLICT (id) DO UPDATE SET lastGood = max(lastGood, excluded.lastGood)`,
+    ).run(r.schedule, r.finished);
+  }
 }
 
 function markDone(db: DatabaseSync, o: Owner, result: unknown, out: Outcome, now: number): boolean {
@@ -492,16 +509,15 @@ export function scheduleDay(db: DatabaseSync, schedule: string, since: number) {
 
 /**
  * With keepDone the good runs of a schedule are dropped, so its newest row may be an old failure it already recovered
- * from. The slot it last took says so: later than every finished row and nothing pending or running, that run went
- * well. Returns that time, or null when the rows speak for themselves.
+ * from. lastGood holds the newest dropped one: later than every finished row, the last run went well. Returns that
+ * time, or null when the rows speak for themselves.
  */
 export function goodSlot(db: DatabaseSync, schedule: string): number | null {
   const r = prepared(
     db,
-    `SELECT lastSlot AS at FROM _queue_schedules s WHERE id = ?
-       AND lastSlot > COALESCE((SELECT MAX(finished) FROM _jobs
-         WHERE schedule = s.id AND status IN ('done', 'failed')), 0)
-       AND NOT EXISTS (SELECT 1 FROM _jobs WHERE schedule = s.id AND status IN ('pending', 'running'))`,
+    `SELECT lastGood AS at FROM _queue_schedules s WHERE id = ?
+       AND lastGood > COALESCE((SELECT MAX(finished) FROM _jobs
+         WHERE schedule = s.id AND status IN ('done', 'failed')), 0)`,
   ).get(schedule) as { at: number } | undefined;
   return r ? Number(r.at) : null;
 }

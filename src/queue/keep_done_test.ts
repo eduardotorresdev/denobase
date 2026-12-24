@@ -6,7 +6,8 @@ import { MemoryMailer } from "../auth/mailer.ts";
 import { superusers } from "../core/superusers.ts";
 import { dbWith, tokenFor } from "../testing/mod.ts";
 import { enqueueDue } from "./scheduler.ts";
-import { ack, claimJob, ensureJobsTable, goodSlot, insertJob, type NewJob } from "./table.ts";
+import { ack, cancelJob, claimJob, ensureJobsTable, goodSlot, insertJob, nack, type NewJob } from "./table.ts";
+import { lastRun } from "../../ui/src/cron.js";
 
 Deno.env.set("BCRYPT_COST", "4");
 
@@ -109,7 +110,82 @@ Deno.test("a well-run schedule does not fire again in the same minute once its r
   const tick = () => enqueueDue(d, defs, now, "UTC", () => job(), (fn) => fn()).length;
   assertEquals(tick(), 1);
   d.exec("DELETE FROM _jobs");
-  assertEquals([tick(), goodSlot(d, "every")], [0, now]);
+  // The slot alone says nothing about how it went.
+  assertEquals([tick(), goodSlot(d, "every")], [0, null]);
+});
+
+const MINUTELY = [{ id: "c", expression: "* * * * *", job: "j" }];
+const due = (d: DatabaseSync, at: number) => enqueueDue(d, MINUTELY, at, "UTC", () => job(), (fn) => fn());
+const claim = (d: DatabaseSync, at: number) => claimJob(d, { queue: "normal", names: ["j"] }, "n1", at)!;
+/** Claims the next job and ends it, keeping no done row but those the grace holds. */
+function end(d: DatabaseSync, at: number, ok = true) {
+  const r = claim(d, at);
+  const o = { id: r.id, leaseId: r.leaseId! }, out = { node: "n1", start: at };
+  if (ok) ack(d, o, null, out, at, 0);
+  else nack(d, o, "x", "handler", out, at, { final: true });
+}
+const byHand = (d: DatabaseSync, at: number) => insertJob(d, job({ schedule: "c", dedupe: "cron:c" }), at);
+/** Another job ending past the grace: it drops what finished before. */
+const sweep = (d: DatabaseSync, at: number) => (insertJob(d, job(), at), end(d, at));
+
+Deno.test("crons: cured by hand stays good once the row is gone; failing again shows failed", () => {
+  const d = db();
+  due(d, T);
+  end(d, T, false);
+  byHand(d, T + MIN);
+  end(d, T + MIN);
+  sweep(d, T + 5 * MIN);
+  assertEquals(goodSlot(d, "c"), T + MIN);
+  due(d, T + 6 * MIN);
+  assertEquals(goodSlot(d, "c"), T + MIN);
+  end(d, T + 6 * MIN, false);
+  assertEquals(goodSlot(d, "c"), null);
+});
+
+Deno.test("crons: a canceled run after a failure does not show good", () => {
+  const d = db();
+  due(d, T);
+  end(d, T, false);
+  const [p] = due(d, T + MIN);
+  cancelJob(d, p.id, T + MIN + 1);
+  assertEquals(goodSlot(d, "c"), null);
+});
+
+Deno.test("crons: run by hand before the first slot, the row born then does not fire late", () => {
+  const d = db();
+  const at = Date.UTC(2026, 0, 1, 22, 0);
+  byHand(d, at);
+  end(d, at);
+  sweep(d, at + 5 * MIN);
+  assertEquals(goodSlot(d, "c"), at);
+  const daily = [{ id: "c", expression: "0 6 * * *", job: "j" }];
+  const tick = (t: number) => enqueueDue(d, daily, t, "UTC", () => job(), (fn) => fn()).length;
+  const six = Date.UTC(2026, 0, 2, 6, 0);
+  assertEquals([tick(six - MIN), tick(six), tick(six + MIN)], [0, 1, 0]);
+});
+
+Deno.test("an existing database gains lastGood once, keeping lastSlot", () => {
+  const d = db();
+  d.exec("ALTER TABLE _queue_schedules DROP COLUMN lastGood");
+  d.exec("INSERT INTO _queue_schedules (id, lastSlot) VALUES ('c', 7)");
+  ensureJobsTable(d);
+  ensureJobsTable(d);
+  assertEquals({ ...d.prepare("SELECT * FROM _queue_schedules").get() }, { id: "c", lastSlot: 7, lastGood: 0 });
+});
+
+Deno.test("crons page: cured, failed, canceled after a failure, pending, running", () => {
+  const row = (status: string, at: number) => ({ status, created: at, finished: status === "pending" ? null : at });
+  const shown = (jobs: ReturnType<typeof row>[], goodAt: number | null) => lastRun({ jobs, goodAt })?.status;
+  const old = row("failed", T - MIN);
+  assertEquals([
+    shown([old], T),
+    shown([row("failed", T)], null),
+    shown([row("canceled", T), old], null),
+    shown([row("canceled", T + MIN), old], T),
+    shown([row("pending", T), old], T),
+    shown([row("running", T), old], T),
+    shown([], T),
+  ], ["done", "failed", "canceled", "canceled", "pending", "running", "done"]);
 });
 
 async function cronApp(keepDone: number | undefined) {
@@ -135,8 +211,8 @@ Deno.test("crons: an old failure it recovered from shows good; a last run that f
       app.queue.schedule(id, "0 0 1 1 *", id);
       finished(app.db, now - 3_600_000, "failed", { schedule: id });
     }
-    // cured and busy took a slot after the failure; broken's last slot is the one that failed.
-    const slot = app.db.prepare("INSERT INTO _queue_schedules (id, lastSlot) VALUES (?, ?)");
+    // cured and busy had a good run after the failure, already dropped; broken's is older than it.
+    const slot = app.db.prepare("INSERT INTO _queue_schedules (id, lastGood) VALUES (?, ?)");
     slot.run("cured", now - 2 * MIN);
     slot.run("broken", now - 2 * 3_600_000);
     slot.run("busy", now - 2 * MIN);
@@ -150,13 +226,13 @@ Deno.test("crons: an old failure it recovered from shows good; a last run that f
     const rows = keepDone === undefined;
     assertEquals(
       ["cured", "broken", "busy"].map((id) => of(id).last.status),
-      [rows ? "error" : "ok", "error", "error"],
+      [rows ? "error" : "ok", "error", rows ? "error" : "ok"],
     );
     assertEquals(of("broken").runs24h === null, !rows);
     const schedules = (await get("/api/queue/schedules")) as { id: string; goodAt: number | null }[];
     const good = (Array.isArray(schedules) ? schedules : (schedules as { items: typeof schedules }).items)
       .filter((s) => s.goodAt !== null).map((s) => s.id);
-    assertEquals(good, rows ? [] : ["cured"]);
+    assertEquals(good.sort(), rows ? [] : ["busy", "cured"]);
     const text = JSON.stringify(await get("/api/_denobase/attention"));
     assertEquals(/of \d+ runs? in 24h/.test(text), rows, text);
     app.queue.close();
