@@ -1,4 +1,4 @@
-import { assert, assertEquals, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { zipSync } from "fflate";
 import { createApp } from "../app.ts";
@@ -8,7 +8,7 @@ import { defineCollection } from "../core/define.ts";
 import { registerCollections } from "../core/registry.ts";
 import { superusers } from "../core/superusers.ts";
 import { Schedule } from "../cron/mod.ts";
-import { dbWith, tokenFor } from "../testing/mod.ts";
+import { dbWith, startFakeS3, tokenFor } from "../testing/mod.ts";
 
 Deno.env.set("BCRYPT_COST", "4");
 
@@ -254,6 +254,39 @@ Deno.test("Denobase UI served at /_/ by default, off with false", async () => {
   assertEquals((await ui.request("/_/%2e%2e/deno.json")).status, 404);
   const off = createApp({ db: t.db, mailer: t.mailer, adminUiDir: false }).http;
   assertEquals((await off.request("/_/")).status, 404);
+});
+
+Deno.test("backups to S3 by the route: answers only with the zip there; a second one meanwhile is refused", async () => {
+  const s3 = startFakeS3();
+  const dir = await Deno.makeTempDir();
+  const db = openDb(`${dir}/data.db`);
+  const t = await setup({ dataDir: dir, db: await dbWith([superusers, ad_users], db) });
+  try {
+    assertEquals((await t.call("PATCH", "/api/settings", { backups: { s3: s3.config } })).status, 200);
+    // Random bytes do not compress: the zip takes long enough for the second request to meet the first.
+    db.exec(`CREATE TABLE t_big AS SELECT randomblob(20000000) AS v`);
+
+    let answered = false;
+    const first = t.call("POST", "/api/backups", { name: "a.zip" }).then((r) => {
+      answered = true;
+      return { status: r.status, there: s3.objects.has("a.zip") };
+    });
+    const running = db.prepare(`SELECT 1 FROM _jobs WHERE status = 'running'`);
+    while (!answered && !running.get()) await new Promise((r) => setTimeout(r, 1));
+
+    const second = await t.call("POST", "/api/backups", { name: "b.zip" });
+    assertEquals(answered, false, "the first ended before the second was answered: this run proves nothing");
+    assertEquals(second.status, 400);
+    assert(second.json.message.includes("another backup/restore"), second.json.message);
+
+    assertEquals(await first, { status: 204, there: true });
+    assertEquals([...s3.objects.keys()], ["a.zip"]);
+    await assertRejects(() => Deno.stat(`${dir}/backups/a.zip`));
+  } finally {
+    await t.app.terminate();
+    await s3.close();
+    await Deno.remove(dir, { recursive: true });
+  }
 });
 
 Deno.test("without a data dir the backups API answers PB's filesystem error", async () => {
