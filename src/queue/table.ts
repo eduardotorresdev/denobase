@@ -213,7 +213,7 @@ export function claimLocked(db: DatabaseSync, f: ClaimFilter, node: string, now:
                      SELECT id, priority, runAt FROM _jobs
                      WHERE ${mine} AND status = 'pending' AND runAt <= ? AND (expiresAt IS NULL OR expiresAt > ?)
                      UNION ALL
-                     SELECT id, priority, runAt FROM _jobs WHERE ${mine} AND status = 'running' AND leaseUntil < ?)
+                     SELECT id, priority, runAt FROM _jobs WHERE ${mine} AND status = 'running' AND leaseUntil < ? AND cancel = 0)
                    ORDER BY priority DESC, runAt LIMIT 1)
        RETURNING *`,
     ).get(crypto.randomUUID(), node, now, now, now, f.queue, names, now, now, f.queue, names, now) as
@@ -225,7 +225,7 @@ export function claimLocked(db: DatabaseSync, f: ClaimFilter, node: string, now:
 
 /**
  * The terminal sweep a claim runs first: a pending job past its deadline is `expired`; a running one whose lease
- * lapsed with no try left is `lease_expired`.
+ * lapsed with no try left is `lease_expired`, and one with a cancel asked ends `canceled`.
  */
 export function sweep(db: DatabaseSync, queue: QueueName, now: number): void {
   prepared(
@@ -234,6 +234,20 @@ export function sweep(db: DatabaseSync, queue: QueueName, now: number): void {
        finished = ?, updated = ?
      WHERE queue = ? AND status = 'pending' AND expiresAt IS NOT NULL AND expiresAt <= ?`,
   ).run(now, now, queue, now);
+  const gone = "Canceled; its lease lapsed.";
+  prepared(
+    db,
+    `UPDATE _jobs SET status = 'canceled', errorCode = 'canceled_running', error = ?, finished = ?, updated = ?,
+       leaseId = NULL, history = json_insert(history, '$[#]', json(?))
+     WHERE queue = ? AND status = 'running' AND cancel = 1 AND leaseUntil < ?`,
+  ).run(
+    gone,
+    now,
+    now,
+    attempt({ node: "", start: 0, end: now, ok: false, error: gone, code: "canceled_running" }),
+    queue,
+    now,
+  );
   const lapsed = " AND attempts >= maxAttempts";
   const code = "lease_expired";
   const msg = "Its lease lapsed on the last try.";
@@ -334,7 +348,8 @@ function markDone(db: DatabaseSync, o: Owner, result: unknown, out: Outcome, now
 
 /**
  * A failed try. With tries left (never on the service queue) the job goes back to pending after its backoff;
- * otherwise it is failed with the error. `final` fails it whatever is left (a cancel, an unknown job).
+ * otherwise it is failed with the error. `final` fails it whatever is left (an unknown job). A job with a cancel asked
+ * never goes back: it ends `canceled`.
  */
 export function nack(
   db: DatabaseSync,
@@ -345,11 +360,12 @@ export function nack(
   now: number,
   opts: { final?: boolean; status?: JobStatus } = {},
 ): boolean {
-  const row = db.prepare(`SELECT attempts, maxAttempts, backoffMs, queue FROM _jobs WHERE id = ? AND leaseId = ?`)
-    .get(o.id, o.leaseId) as { attempts: number; maxAttempts: number; backoffMs: number; queue: string } | undefined;
+  const row = db.prepare(`SELECT attempts, maxAttempts, backoffMs, cancel FROM _jobs WHERE id = ? AND leaseId = ?`)
+    .get(o.id, o.leaseId) as { attempts: number; maxAttempts: number; backoffMs: number; cancel: number } | undefined;
   if (!row) return false;
+  if (row.cancel) code = "canceled_running";
   const h = attempt({ node: out.node, start: out.start, end: now, ok: false, error, code, traceId: out.traceId });
-  const retry = !opts.final && row.attempts < row.maxAttempts;
+  const retry = !opts.final && !row.cancel && row.attempts < row.maxAttempts;
   const msg = error.slice(0, 4000);
   if (retry) {
     return db.prepare(
@@ -365,7 +381,8 @@ export function nack(
        leaseUntil = NULL, traceId = COALESCE(?, traceId),
        history = json_insert(history, '$[#]', json_set(json(?), '$.n', attempts))
      WHERE id = ? AND leaseId = ? AND status = 'running'`,
-  ).run(opts.status ?? "failed", msg, code, now, now, out.traceId ?? null, h, o.id, o.leaseId).changes > 0;
+  ).run(row.cancel ? "canceled" : opts.status ?? "failed", msg, code, now, now, out.traceId ?? null, h, o.id, o.leaseId)
+    .changes > 0;
 }
 
 /** Exponential with ±20% jitter, at most 1 h. */
@@ -395,9 +412,10 @@ export function requeue(
   isolate: boolean,
   clean = false,
 ) {
-  const row = db.prepare(`SELECT requeues FROM _jobs WHERE id = ? AND leaseId = ? AND status = 'running'`)
-    .get(o.id, o.leaseId) as { requeues: number } | undefined;
+  const row = db.prepare(`SELECT requeues, cancel FROM _jobs WHERE id = ? AND leaseId = ? AND status = 'running'`)
+    .get(o.id, o.leaseId) as { requeues: number; cancel: number } | undefined;
   if (!row) return false;
+  if (row.cancel) return nack(db, o, "Canceled.", "canceled_running", out, now);
   if (!clean && row.requeues >= MAX_REQUEUES) {
     db.prepare(`UPDATE _jobs SET isolate = ? WHERE id = ?`).run(isolate ? 1 : 0, o.id);
     return nack(db, o, reason, "crashed", out, now);
@@ -435,19 +453,25 @@ export function retryJob(db: DatabaseSync, id: string, now: number): JobRow | nu
 }
 
 /**
- * pending -> canceled (`canceled_pending`, it never started); a running job gets the cancel flag, which its
- * supervisor turns into an abort.
+ * A waiting job leaves the queue: it never ran, so it has no history. A running one is told to stop and gives its
+ * key back, so the next one can come in; `self` (a job enqueuing over its own key) only gives the key back.
  */
-export function cancelJob(db: DatabaseSync, id: string, now: number): JobRow | null {
-  const r = db.prepare(
-    `UPDATE _jobs SET status = 'canceled', errorCode = 'canceled_pending', error = 'Canceled before it started.',
-       finished = ?, updated = ? WHERE id = ? AND status = 'pending' RETURNING *`,
-  ).get(now, now, id) as Record<string, unknown> | undefined;
-  if (r) return toRow(r);
-  const run = getJob(db, id);
-  if (!run || run.status !== "running") return null;
-  db.prepare(`UPDATE _jobs SET cancel = 1, updated = ? WHERE id = ? AND status = 'running'`).run(now, id);
-  return getJob(db, id);
+function cancelWhere(db: DatabaseSync, column: "id" | "dedupe", value: string, now: number, self: string | null): void {
+  prepared(db, `DELETE FROM _jobs WHERE ${column} = ? AND status = 'pending'`).run(value);
+  prepared(
+    db,
+    `UPDATE _jobs SET dedupe = NULL, cancel = CASE WHEN id IS ? THEN cancel ELSE 1 END, updated = ?
+     WHERE ${column} = ? AND status = 'running'`,
+  ).run(self, now, value);
+}
+
+/** By ticket. An id is never reused, so it cannot hit a newer job. */
+export function cancelById(db: DatabaseSync, id: string, now: number): void {
+  cancelWhere(db, "id", id, now, null);
+}
+
+export function cancelByKey(db: DatabaseSync, dedupe: string, now: number, self: string | null = null): void {
+  cancelWhere(db, "dedupe", dedupe, now, self);
 }
 
 export function removeJob(db: DatabaseSync, id: string): boolean | "running" {
@@ -664,6 +688,10 @@ export function releaseKey(db: DatabaseSync, id: string, error: string | null, n
  * and no quarantine; it waits `delayMs` (the launch backoff) before it can be claimed again (R2).
  */
 export function release(db: DatabaseSync, o: Owner, reason: string, out: Outcome, now: number, delayMs: number) {
+  const row = db.prepare(`SELECT cancel FROM _jobs WHERE id = ? AND leaseId = ?`).get(o.id, o.leaseId) as
+    | { cancel: number }
+    | undefined;
+  if (row?.cancel) return nack(db, o, "Canceled.", "canceled_running", out, now);
   const h = attempt({ node: out.node, start: out.start, end: now, ok: false, error: reason, code: "crashed" });
   return db.prepare(
     `UPDATE _jobs SET status = 'pending', attempts = attempts - 1, runAt = ?, updated = ?, leaseId = NULL,

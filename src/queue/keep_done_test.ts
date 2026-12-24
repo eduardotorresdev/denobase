@@ -6,7 +6,7 @@ import { MemoryMailer } from "../auth/mailer.ts";
 import { superusers } from "../core/superusers.ts";
 import { dbWith, tokenFor } from "../testing/mod.ts";
 import { enqueueDue } from "./scheduler.ts";
-import { ack, cancelJob, claimJob, ensureJobsTable, goodSlot, insertJob, nack, type NewJob } from "./table.ts";
+import { ack, cancelById, claimJob, ensureJobsTable, goodSlot, insertJob, nack, type NewJob } from "./table.ts";
 import { lastRun } from "../../ui/src/cron.js";
 
 Deno.env.set("BCRYPT_COST", "4");
@@ -147,7 +147,7 @@ Deno.test("crons: a canceled run after a failure does not show good", () => {
   due(d, T);
   end(d, T, false);
   const [p] = due(d, T + MIN);
-  cancelJob(d, p.id, T + MIN + 1);
+  cancelById(d, p.id, T + MIN + 1);
   assertEquals(goodSlot(d, "c"), null);
 });
 

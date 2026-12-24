@@ -12,7 +12,8 @@ import { runJob } from "./run.ts";
 import { enqueueDue, WAL_SCHEDULES } from "./scheduler.ts";
 import {
   ack,
-  cancelJob,
+  cancelById,
+  cancelByKey,
   claimById,
   claimLocked,
   cleanupJobs,
@@ -42,8 +43,10 @@ import type {
   JobRow,
   QueueName,
   ScheduleDef,
+  Ticket,
 } from "./types.ts";
 import { toWire } from "../services/wire.ts";
+import { RESTORE_JOB } from "../backups/auto.ts";
 
 /** A page of jobs (`list`). */
 export interface JobPage {
@@ -140,7 +143,7 @@ export class Queue {
 
   // --- definitions ---------------------------------------------------------------------------------------------
 
-  define<P = unknown>(name: string, fn: JobHandler<P>, opts: DefineOptions = {}): void {
+  define<P = unknown>(name: string, fn: JobHandler<P>, opts: DefineOptions<P> = {}): void {
     if (!name) throw new Error("queue.define: empty name");
     const queue = opts.queue ?? "normal";
     this.#defs.set(name, {
@@ -153,6 +156,8 @@ export class Queue {
         leaseMs: opts.leaseMs ?? DEFAULTS.leaseMs,
         timeoutMs: opts.timeoutMs ?? (queue === "heavy" ? DEFAULTS.heavyTimeoutMs : DEFAULTS.normalTimeoutMs),
         sensitive: !!opts.sensitive,
+        key: opts.key as ((payload: unknown) => string) | undefined,
+        onConflict: opts.onConflict,
       },
     });
   }
@@ -227,10 +232,11 @@ export class Queue {
 
   /**
    * Enqueues a job. Inside a transaction on the app's db it is part of it: a rollback leaves no job. On a dedupe
-   * conflict the job already pending or running comes back instead.
+   * conflict the ticket is of the job already pending or running; a job defined with `onConflict: "replace"` takes
+   * its place instead.
    */
-  async enqueue(name: string, payload?: unknown, opts: EnqueueOptions = {}): Promise<JobRow> {
-    return (await this.enqueued(name, payload, opts)).row;
+  async enqueue(name: string, payload?: unknown, opts: EnqueueOptions = {}): Promise<Ticket> {
+    return { id: (await this.enqueued(name, payload, opts)).row.id };
   }
 
   /** enqueue, telling whether the job is new or the one a dedupe key already had. */
@@ -246,11 +252,21 @@ export class Queue {
       ...fields,
       runAt: at(opts.runAt) ?? now + (opts.delayMs ?? 0),
       priority: opts.priority ?? 0,
-      dedupe: opts.dedupe ?? null,
+      dedupe: opts.dedupe ?? this.#key(name, payload),
       maxAttempts: opts.maxAttempts ?? fields.maxAttempts,
       timeoutMs: opts.timeoutMs ?? fields.timeoutMs,
       expiresAt: at(opts.expiresAt) ?? null,
     });
+  }
+
+  #key(name: string, payload: unknown): string | null {
+    const key = this.#defs.get(name)?.opts.key;
+    return key ? `${name}:${key(payload)}` : null;
+  }
+
+  /** Part of the caller's transaction when there is one, or one of its own. */
+  async #write<T>(fn: () => T): Promise<T> {
+    return inTransaction(this.deps.db) ? fn() : await tx(this.deps.db, fn);
   }
 
   #jobFields(name: string, payload: unknown): Omit<NewJob, "runAt"> {
@@ -275,8 +291,12 @@ export class Queue {
   async #insert(j: NewJob): Promise<{ row: JobRow; created: boolean }> {
     const db = this.deps.db;
     const now = Date.now();
+    const replace = j.dedupe && this.#defs.get(j.name)?.opts.onConflict === "replace";
     // Inside the caller's transaction the insert is part of it; the wake waits for its commit.
-    const { row, created } = inTransaction(db) ? insertJob(db, j, now) : await tx(db, () => insertJob(db, j, now));
+    const { row, created } = await this.#write(() => {
+      if (replace) cancelByKey(db, j.dedupe!, now, runningJob()?.owner.id ?? null);
+      return insertJob(db, j, now);
+    });
     if (created) {
       if (inTransaction(db)) afterCommit(db, () => this.#notify());
       else this.#notify();
@@ -483,11 +503,23 @@ export class Queue {
     }
   }
 
-  async cancel(id: string): Promise<JobRow> {
+  /**
+   * Asks for a cancel. Waiting: it leaves the queue. Running: it is told to stop. Ended, canceled or gone: nothing
+   * happens. It never says which: nobody decides by it.
+   */
+  async cancel(ticket: Ticket | string): Promise<void> {
     const db = this.deps.db;
-    const r = await tx(db, () => cancelJob(db, id, Date.now()));
-    if (!r) throw this.#missing(id, "Only pending or running jobs can be canceled.");
-    return r;
+    const id = typeof ticket === "string" ? ticket : ticket.id;
+    await this.#write(() => {
+      // The restore's row only holds the key: freeing it would let a backup start in the middle of the restore.
+      if (getJob(db, id)?.name !== RESTORE_JOB) cancelById(db, id, Date.now());
+    });
+  }
+
+  /** The same for whoever has no ticket: the job that holds the key now, if any. */
+  async cancelKey(name: string, key: string): Promise<void> {
+    const db = this.deps.db;
+    await this.#write(() => cancelByKey(db, `${name}:${key}`, Date.now(), runningJob()?.owner.id ?? null));
   }
 
   async remove(id: string): Promise<void> {

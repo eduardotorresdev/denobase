@@ -3,7 +3,8 @@ import { assert, assertEquals, assertThrows } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import {
   ack,
-  cancelJob,
+  cancelById,
+  cancelByKey,
   claimById,
   claimJob,
   claimLocked,
@@ -81,7 +82,7 @@ Deno.test("heartbeat renews and reports a cancel; a stale lease token can renew,
   const r = take(d)!;
   assertEquals(heartbeat(d, own(r), T + 5_000), { cancel: false });
   assertEquals(getJob(d, r.id)!.leaseUntil, T + 15_000);
-  cancelJob(d, r.id, T + 6_000);
+  cancelById(d, r.id, T + 6_000);
   assertEquals(heartbeat(d, own(r), T + 6_000), { cancel: true });
   const stale = { id: r.id, leaseId: "other" };
   assertEquals(heartbeat(d, stale, T), null);
@@ -157,18 +158,51 @@ Deno.test("release (an executor that never came up) spends no try and waits out 
   }
 });
 
-Deno.test("cancel: pending at once; running is flagged for its supervisor", () => {
+Deno.test("cancel: a waiting job is gone; a running one is flagged and frees its key", () => {
   const d = db();
-  const a = insertJob(d, job(), T).row;
-  insertJob(d, job(), T);
-  assertEquals(cancelJob(d, a.id, T)!.status, "canceled");
+  const a = insertJob(d, job({ dedupe: "a" }), T).row;
+  cancelById(d, a.id, T);
+  cancelById(d, a.id, T);
+  assertEquals(getJob(d, a.id), null);
+  insertJob(d, job({ dedupe: "k" }), T);
   const r = take(d)!;
-  const c = cancelJob(d, r.id, T)!;
-  assertEquals([c.status, c.cancel], ["running", true]);
+  cancelByKey(d, "k", T);
+  const c = getJob(d, r.id)!;
+  assertEquals([c.status, c.cancel, c.dedupe], ["running", true, null]);
+  assert(insertJob(d, job({ dedupe: "k" }), T).created);
   assertEquals(removeJob(d, r.id), "running");
-  assert(nack(d, own(r), "Canceled.", "canceled_running", out, T, { final: true, status: "canceled" }));
+  assert(nack(d, own(r), "Canceled.", "handler", out, T));
+  const end = getJob(d, r.id)!;
+  assertEquals([end.status, end.errorCode], ["canceled", "canceled_running"]);
+  cancelById(d, r.id, T);
   assertEquals(getJob(d, r.id)!.status, "canceled");
-  assert(removeJob(d, r.id));
+});
+
+Deno.test("a job enqueuing over its own key keeps running", () => {
+  const d = db();
+  insertJob(d, job({ dedupe: "k" }), T);
+  const r = take(d)!;
+  cancelByKey(d, "k", T, r.id);
+  const c = getJob(d, r.id)!;
+  assertEquals([c.status, c.cancel, c.dedupe], ["running", false, null]);
+});
+
+Deno.test("a canceled job never goes back to pending: nack, give-back, failed launch and lapsed lease", () => {
+  const ways: ((d: DatabaseSync, o: Owner) => void)[] = [
+    (d, o) => nack(d, o, "boom", "handler", out, T),
+    (d, o) => requeue(d, o, "deploy", out, T, false, true),
+    (d, o) => release(d, o, "broken setup", out, T, 0),
+    (d) => assertEquals(take(d, T + 20_000), null),
+  ];
+  for (const way of ways) {
+    const d = db();
+    insertJob(d, job(), T);
+    const r = take(d)!;
+    cancelById(d, r.id, T);
+    way(d, own(r));
+    const end = getJob(d, r.id)!;
+    assertEquals([end.status, end.errorCode], ["canceled", "canceled_running"]);
+  }
 });
 
 Deno.test("retry starts a failed job over; a key taken meanwhile is a Conflict", () => {

@@ -632,7 +632,7 @@ Deno.test(
       const w = await e.app.queue.enqueue("t_heavy_wait", {});
       const d = await e.app.queue.enqueue("t_heavy_deaf", {});
       await until("both started", () => runs(e).filter((x) => x.job.endsWith(":start")).length === 2);
-      e.app.queue.cancel(w.id);
+      await e.app.queue.cancel(w.id);
       await until("canceled", done(e, w.id));
       assertEquals(status(e, w.id), "canceled");
       assert(runs(e).some((x) => x.job === `${w.id}:finally`), "the finally did not run");

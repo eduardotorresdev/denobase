@@ -79,7 +79,7 @@ export interface JobRow {
   updated: number;
 }
 
-export interface DefineOptions {
+export interface DefineOptions<P = unknown> {
   /** `normal` (default) shares the node's long executor; `heavy` gets a process of its own (backups, big exports). */
   queue?: "normal" | "heavy";
   /** Tries before the job is failed; default 3. */
@@ -92,6 +92,15 @@ export interface DefineOptions {
   timeoutMs?: number;
   /** The payload is masked in the admin and the REST detail (phone numbers, tokens). */
   sensitive?: boolean;
+  /** What the job is about: at most one waiting or running per key. Stored in `dedupe` as `<name>:<key>`. */
+  key?: (payload: P) => string;
+  /** When the key is taken: keep the one there (default) or replace it with the new one. */
+  onConflict?: "keep" | "replace";
+}
+
+/** What enqueue answers: enough to ask for a cancel, and nothing about how the job is going. */
+export interface Ticket {
+  id: string;
 }
 
 export interface EnqueueOptions {
@@ -138,7 +147,11 @@ export type JobHandler<P = unknown> = (ctx: JobCtx<P>) => unknown;
 export interface JobDefinition {
   name: string;
   fn: JobHandler<never>;
-  opts: Required<Omit<DefineOptions, "sensitive">> & { sensitive: boolean };
+  opts: Required<Omit<DefineOptions, "sensitive" | "key" | "onConflict">> & {
+    sensitive: boolean;
+    key?: (payload: unknown) => string;
+    onConflict?: "keep" | "replace";
+  };
 }
 
 /** A registered schedule: the scheduler enqueues `job` with `payload` at every slot of `expression`. */
