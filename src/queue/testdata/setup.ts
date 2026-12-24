@@ -150,4 +150,10 @@ export default defineSetup((app) => {
     await new Promise((r) => setTimeout(r, ctx.payload.ms));
     await tx(app.db, () => note(`${ctx.job.id}:wrote`)).catch(() => note(`${ctx.job.id}:refused`));
   }, { leaseMs: 1_500, maxAttempts: 2, backoffMs: 50 });
+  // One try, one call to the serve's service after a pause: a call that finds no serve fails the job.
+  app.queue.define<{ ms?: number }>("t_call_once", async (ctx) => {
+    note(`${ctx.job.id}:start`);
+    await new Promise((r) => setTimeout(r, ctx.payload.ms ?? 0));
+    await echo.say("once");
+  }, { maxAttempts: 1 });
 });

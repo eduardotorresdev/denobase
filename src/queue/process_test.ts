@@ -973,3 +973,34 @@ Deno.test("canceled, then its node stops or dies: it never runs again", opts, as
     }
   }
 });
+
+Deno.test("a job already due calls the serve's service as the serve boots, 20 boots in a row", opts, async () => {
+  const e = await env();
+  try {
+    for (let boot = 1; boot <= 20; boot++) {
+      const j = await e.app.queue.enqueue("t_call_once", {});
+      const serve = serveProc(e);
+      await until(`boot ${boot}`, done(e, j.id));
+      assertEquals([boot, status(e, j.id), e.app.queue.get(j.id)!.error], [boot, "done", ""]);
+      serve.kill("SIGTERM");
+      await exited(serve, `serve ${boot}`);
+    }
+  } finally {
+    await e.close();
+  }
+});
+
+Deno.test("a job still running as the serve stops can call its service", opts, async () => {
+  const e = await env();
+  try {
+    const serve = serveWith(e, { DENOBASE_STOP_GRACE_MS: "20000" });
+    await until("serve runs t_echo", echoUp(e));
+    const j = await e.app.queue.enqueue("t_call_once", { ms: 2_000 });
+    await until("started", () => noted(e, `${j.id}:start`));
+    serve.kill("SIGTERM");
+    await exited(serve, "serve");
+    assertEquals([status(e, j.id), e.app.queue.get(j.id)!.error], ["done", ""]);
+  } finally {
+    await e.close();
+  }
+});
