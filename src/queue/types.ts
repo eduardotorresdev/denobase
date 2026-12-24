@@ -92,6 +92,12 @@ export interface DefineOptions<P = unknown> {
   timeoutMs?: number;
   /** The payload is masked in the admin and the REST detail (phone numbers, tokens). */
   sensitive?: boolean;
+  /**
+   * The job to enqueue when this one ended for good without its handler getting to say so: its process died, it ran
+   * out of time, or its node stopped answering. It gets the same payload plus `deadJob`, the dead job's id; a payload that is not an object
+   * arrives as `{ payload, deadJob }`.
+   */
+  onDeath?: string;
   /** What the job is about: at most one waiting or running per key. Stored in `dedupe` as `<name>:<key>`.
    * A job that enqueues over its own key and then fails goes back to pending without it: there are two, and
    * `cancelKey` reaches the newer one.
@@ -154,10 +160,11 @@ export type JobHandler<P = unknown> = (ctx: JobCtx<P>) => unknown;
 export interface JobDefinition {
   name: string;
   fn: JobHandler<never>;
-  opts: Required<Omit<DefineOptions, "sensitive" | "key" | "onConflict">> & {
+  opts: Required<Omit<DefineOptions, "sensitive" | "key" | "onConflict" | "onDeath">> & {
     sensitive: boolean;
     key?: (payload: unknown) => string;
     onConflict?: "keep" | "replace";
+    onDeath?: string;
   };
 }
 

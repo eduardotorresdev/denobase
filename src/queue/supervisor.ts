@@ -290,12 +290,12 @@ export class Supervisor {
       const out = { node: this.#o.nodeId, start: f.start };
       this.#finalize(f, () => {
         if (f.aborted?.reason === "timeout") {
-          nack(this.db, f.owner, "Timed out and was killed.", "timeout", out, now);
+          nack(this.db, f.owner, "Timed out and was killed.", "timeout", out, now, { deaths: this.#deaths });
         } else if (f.aborted?.reason === "canceled") {
           nack(this.db, f.owner, "Canceled.", "canceled_running", out, now, { final: true, status: "canceled" });
         } else if (!p.up) {
           release(this.db, f.owner, "Its executor did not start.", out, now, delay);
-        } else requeue(this.db, f.owner, "The executor it ran in stopped.", out, now, true);
+        } else requeue(this.db, f.owner, "The executor it ran in stopped.", out, now, true, false, this.#deaths);
       });
     }
     if (!this.#stopping && !this.#launchError) {
@@ -305,6 +305,8 @@ export class Supervisor {
     }
     this.wake();
   }
+
+  #deaths = (name: string) => this.#catalog.find((c) => c.name === name)?.onDeath;
 
   #names(q: "normal" | "heavy"): string[] {
     return this.#catalog.filter((c) => c.queue === q).map((c) => c.name);
@@ -344,7 +346,7 @@ export class Supervisor {
       if (c.normal > 0 && this.#normal && this.#count("normal") < c.normal) {
         const row = claimJob(
           this.db,
-          { queue: "normal", names: this.#names("normal"), isolate: false },
+          { queue: "normal", names: this.#names("normal"), isolate: false, deaths: this.#deaths },
           node,
           Date.now(),
         );
@@ -354,14 +356,19 @@ export class Supervisor {
       if (c.normal > 0 && this.#count("isolated") < 1) {
         const row = claimJob(
           this.db,
-          { queue: "normal", names: this.#names("normal"), isolate: true },
+          { queue: "normal", names: this.#names("normal"), isolate: true, deaths: this.#deaths },
           node,
           Date.now(),
         );
         if (row) (this.#dispatch(row, "isolated"), took = true);
       }
       if (c.heavy > 0 && this.#count("heavy") < c.heavy) {
-        const row = claimJob(this.db, { queue: "heavy", names: this.#names("heavy") }, node, Date.now());
+        const row = claimJob(
+          this.db,
+          { queue: "heavy", names: this.#names("heavy"), deaths: this.#deaths },
+          node,
+          Date.now(),
+        );
         if (row) (this.#dispatch(row, "heavy"), took = true);
       }
     }
@@ -428,7 +435,11 @@ export class Supervisor {
               status: "canceled",
             },
           );
-        } else nack(this.db, f.owner, msg, code, { node: this.#o.nodeId, start: f.start }, Date.now());
+        } else {
+          nack(this.db, f.owner, msg, code, { node: this.#o.nodeId, start: f.start }, Date.now(), {
+            deaths: this.#deaths,
+          });
+        }
       });
       this.wake();
     });
@@ -464,6 +475,7 @@ export class Supervisor {
           now,
           {
             final: m.code === "unknown_job",
+            deaths: this.#deaths,
           },
         );
       }

@@ -215,6 +215,17 @@ Deno.test("a canceled job never goes back to pending: nack, give-back, failed la
   }
 });
 
+Deno.test("onDeath gets the payload plus deadJob; a payload that is not an object goes whole", () => {
+  for (const [payload, told] of [[{ a: 1 }, { a: 1 }], [[1, 2], { payload: [1, 2] }], [undefined, {}]]) {
+    const d = db();
+    insertJob(d, job({ maxAttempts: 1, payload }), T);
+    const r = take(d)!;
+    nack(d, own(r), "died", "crashed", out, T, { deaths: () => job({ name: "told" }) });
+    const row = d.prepare(`SELECT payload FROM _jobs WHERE name = 'told'`).get() as { payload: string };
+    assertEquals(JSON.parse(row.payload), { ...told as object, deadJob: r.id });
+  }
+});
+
 Deno.test("retry starts a failed job over; a key taken meanwhile is a Conflict", () => {
   const d = db();
   insertJob(d, job({ maxAttempts: 1, dedupe: "k" }), T);

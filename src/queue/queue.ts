@@ -27,6 +27,7 @@ import {
   type ListQuery,
   nack,
   type NewJob,
+  type OnDeath,
   pendingNames,
   queueStats,
   removeJob,
@@ -158,8 +159,17 @@ export class Queue {
         sensitive: !!opts.sensitive,
         key: opts.key as ((payload: unknown) => string) | undefined,
         onConflict: opts.onConflict,
+        onDeath: opts.onDeath,
       },
     });
+  }
+
+  /** What to enqueue when a job of this name dies, with the onDeath job's own defaults. */
+  onDeathOf(name: string): OnDeath | undefined {
+    const next = this.#defs.get(this.#defs.get(name)?.opts.onDeath ?? "");
+    if (!next) return undefined;
+    const { queue, maxAttempts, backoffMs, leaseMs, timeoutMs, sensitive } = next.opts;
+    return { name: next.name, queue, maxAttempts, backoffMs, leaseMs, timeoutMs, sensitive };
   }
 
   definition(name: string): JobDefinition | undefined {

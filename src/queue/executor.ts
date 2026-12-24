@@ -102,7 +102,11 @@ export async function runExecutor(
     send({ t: "fatal", error: `setup failed: ${(e as Error).message}` });
     return 1;
   }
-  const catalog = app.queue.definitions().map((d) => ({ name: d.name, queue: d.opts.queue }));
+  const catalog = app.queue.definitions().map((d) => ({
+    name: d.name,
+    queue: d.opts.queue,
+    onDeath: app.queue.onDeathOf(d.name),
+  }));
   send({ t: "ready", catalog });
   if (a.kind === "list") return 0;
   forwardEvents(app);

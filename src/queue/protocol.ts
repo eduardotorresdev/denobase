@@ -1,3 +1,4 @@
+import type { OnDeath } from "./table.ts";
 import type { JobErrorCode, JobRow, QueueName } from "./types.ts";
 
 /**
@@ -13,6 +14,8 @@ export type ToExecutor =
 export interface CatalogEntry {
   name: string;
   queue: QueueName;
+  /** Its onDeath job, with that job's own defaults: the supervisor, which writes the death, has no app. */
+  onDeath?: OnDeath;
 }
 
 export type FromExecutor =

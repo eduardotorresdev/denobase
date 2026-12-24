@@ -116,6 +116,26 @@ export interface NewJob {
   traceparent?: string | null;
 }
 
+/** What a job's onDeath enqueues, but for the payload and the hour. */
+export type OnDeath = Omit<NewJob, "payload" | "runAt">;
+export type Deaths = (name: string) => OnDeath | undefined;
+
+/** The ends no handler could report: an error it threw, a cancel and a retry are none of them. */
+const DEATHS: JobErrorCode[] = ["crashed", "timeout", "lease_expired"];
+
+function tellDeath(db: DatabaseSync, id: string, name: string, payload: string | null, now: number, deaths?: Deaths) {
+  const next = deaths?.(name);
+  if (!next) return;
+  const dead = JSON.parse(payload ?? "null");
+  // An object gets the dead job's id beside its fields; anything else would be mangled by a spread, so it goes whole.
+  const plain = dead === null || (typeof dead === "object" && !Array.isArray(dead));
+  insertJob(
+    db,
+    { ...next, payload: plain ? { ...dead, deadJob: id } : { payload: dead, deadJob: id }, runAt: now },
+    now,
+  );
+}
+
 const json = (v: unknown) => (v === undefined ? null : JSON.stringify(v));
 
 /**
@@ -165,6 +185,8 @@ export function getJob(db: DatabaseSync, id: string): JobRow | null {
 
 /** What a claim may take: a queue, and the names this node can run. */
 export interface ClaimFilter {
+  /** The onDeath of the jobs the sweep ends. */
+  deaths?: Deaths;
   queue: QueueName;
   /** Handler names (normal/heavy) or provided services (service). */
   names: string[];
@@ -197,7 +219,7 @@ export function claimLocked(db: DatabaseSync, f: ClaimFilter, node: string, now:
   if (!f.names.length) return null;
   const names = JSON.stringify(f.names);
   {
-    sweep(db, f.queue, now);
+    sweep(db, f.queue, now, f.deaths);
     const iso = f.queue === "normal" ? ` AND isolate = ${f.isolate ? 1 : 0}` : "";
     const mine = `queue = ? AND name IN (SELECT value FROM json_each(?))${iso}`;
     // One branch per status: an OR across them lets _jobs_claim seek by queue only, reading every finished job.
@@ -228,7 +250,7 @@ export function claimLocked(db: DatabaseSync, f: ClaimFilter, node: string, now:
  * The terminal sweep a claim runs first: a pending job past its deadline is `expired`; a running one whose lease
  * lapsed with no try left is `lease_expired`, and one with a cancel asked ends `canceled`.
  */
-export function sweep(db: DatabaseSync, queue: QueueName, now: number): void {
+export function sweep(db: DatabaseSync, queue: QueueName, now: number, deaths?: Deaths): void {
   prepared(
     db,
     `UPDATE _jobs SET status = 'failed', errorCode = 'expired', error = 'Its deadline passed before it started.',
@@ -252,12 +274,18 @@ export function sweep(db: DatabaseSync, queue: QueueName, now: number): void {
   const lapsed = " AND attempts >= maxAttempts";
   const code = "lease_expired";
   const msg = "Its lease lapsed on the last try.";
-  prepared(
+  const dead = prepared(
     db,
     `UPDATE _jobs SET status = 'failed', errorCode = ?, error = ?, finished = ?, updated = ?, leaseId = NULL,
        history = json_insert(history, '$[#]', json(?))
-     WHERE queue = ? AND status = 'running' AND leaseUntil < ?${lapsed}`,
-  ).run(code, msg, now, now, attempt({ node: "", start: 0, end: now, ok: false, error: msg, code }), queue, now);
+     WHERE queue = ? AND status = 'running' AND leaseUntil < ?${lapsed} RETURNING id, name, payload, cancel`,
+  ).all(code, msg, now, now, attempt({ node: "", start: 0, end: now, ok: false, error: msg, code }), queue, now) as {
+    id: string;
+    name: string;
+    payload: string | null;
+    cancel: number;
+  }[];
+  for (const d of dead) if (!d.cancel) tellDeath(db, d.id, d.name, d.payload, now, deaths);
 }
 
 export interface Owner {
@@ -365,10 +393,21 @@ export function nack(
   code: JobErrorCode,
   out: Outcome,
   now: number,
-  opts: { final?: boolean; status?: JobStatus } = {},
+  opts: { final?: boolean; status?: JobStatus; deaths?: Deaths } = {},
 ): boolean {
-  const row = db.prepare(`SELECT attempts, maxAttempts, backoffMs, cancel FROM _jobs WHERE id = ? AND leaseId = ?`)
-    .get(o.id, o.leaseId) as { attempts: number; maxAttempts: number; backoffMs: number; cancel: number } | undefined;
+  const row = db.prepare(
+    `SELECT attempts, maxAttempts, backoffMs, name, payload, cancel FROM _jobs WHERE id = ? AND leaseId = ?`,
+  )
+    .get(o.id, o.leaseId) as
+      | {
+        attempts: number;
+        maxAttempts: number;
+        backoffMs: number;
+        name: string;
+        payload: string | null;
+        cancel: number;
+      }
+      | undefined;
   if (!row) return false;
   // Asked from outside (the row) or by the job itself (ctx.cancel, which only the code tells).
   const canceled = !!row.cancel || code === "canceled_running";
@@ -385,13 +424,23 @@ export function nack(
     ).run(now + backoff(row.backoffMs, row.attempts), msg, code, now, out.traceId ?? null, h, o.id, o.leaseId)
       .changes > 0;
   }
-  return db.prepare(
-    `UPDATE _jobs SET status = ?, error = ?, errorCode = ?, finished = ?, updated = ?, leaseId = NULL,
+  // The failure and its onDeath in one write: neither without the other.
+  db.exec("SAVEPOINT nack");
+  try {
+    const owned = db.prepare(
+      `UPDATE _jobs SET status = ?, error = ?, errorCode = ?, finished = ?, updated = ?, leaseId = NULL,
        leaseUntil = NULL, traceId = COALESCE(?, traceId),
        history = json_insert(history, '$[#]', json_set(json(?), '$.n', attempts))
      WHERE id = ? AND leaseId = ? AND status = 'running'`,
-  ).run(canceled ? "canceled" : opts.status ?? "failed", msg, code, now, now, out.traceId ?? null, h, o.id, o.leaseId)
-    .changes > 0;
+    ).run(canceled ? "canceled" : opts.status ?? "failed", msg, code, now, now, out.traceId ?? null, h, o.id, o.leaseId)
+      .changes > 0;
+    if (owned && !row.cancel && DEATHS.includes(code)) tellDeath(db, o.id, row.name, row.payload, now, opts.deaths);
+    db.exec("RELEASE nack");
+    return owned;
+  } catch (e) {
+    db.exec("ROLLBACK TO nack; RELEASE nack");
+    throw e;
+  }
 }
 
 /** Exponential with ±20% jitter, at most 1 h. */
@@ -420,6 +469,7 @@ export function requeue(
   now: number,
   isolate: boolean,
   clean = false,
+  deaths?: Deaths,
 ) {
   const row = db.prepare(`SELECT requeues, cancel FROM _jobs WHERE id = ? AND leaseId = ? AND status = 'running'`)
     .get(o.id, o.leaseId) as { requeues: number; cancel: number } | undefined;
@@ -427,7 +477,7 @@ export function requeue(
   if (row.cancel) return nack(db, o, "Canceled.", "canceled_running", out, now);
   if (!clean && row.requeues >= MAX_REQUEUES) {
     db.prepare(`UPDATE _jobs SET isolate = ? WHERE id = ?`).run(isolate ? 1 : 0, o.id);
-    return nack(db, o, reason, "crashed", out, now);
+    return nack(db, o, reason, "crashed", out, now, { deaths });
   }
   const code = clean ? "stopped" : "crashed";
   const h = attempt({ node: out.node, start: out.start, end: now, ok: false, error: reason, code });
