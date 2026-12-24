@@ -150,4 +150,16 @@ export default defineSetup((app) => {
     await new Promise((r) => setTimeout(r, ctx.payload.ms));
     await tx(app.db, () => note(`${ctx.job.id}:wrote`)).catch(() => note(`${ctx.job.id}:refused`));
   }, { leaseMs: 1_500, maxAttempts: 2, backoffMs: 50 });
+  // Canceled while blocked in synchronous code, so the signal cannot reach it, then throws: tries are left for a retry.
+  app.queue.define("t_cancel_throw", (ctx) => {
+    note(`${ctx.job.id}:start`);
+    const asked = app.db.prepare(`SELECT cancel FROM _jobs WHERE id = ?`);
+    const end = Date.now() + 60_000;
+    while (!(asked.get(ctx.job.id) as { cancel: number }).cancel) {
+      if (Date.now() > end) throw new Error("never canceled");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+    note(`${ctx.job.id}:aborted=${ctx.signal.aborted}`);
+    throw new Error("broke on its own");
+  }, { maxAttempts: 3, backoffMs: 50 });
 });
