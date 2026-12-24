@@ -109,6 +109,9 @@ export async function serve(
   const stop = async () => {
     await queueUp.promise;
     await app.terminate();
+    // Whatever still holds the process after this (a request that never ends) gets 1 s; unref'd, so a clean exit
+    // does not wait for it.
+    Deno.unrefTimer(setTimeout(() => Deno.exit(), 1_000));
     await server.shutdown();
   };
   for (const sig of ["SIGINT", "SIGTERM"] as const) {
@@ -117,7 +120,7 @@ export async function serve(
   // The queue's supervisor thread, always (--no-worker only leaves normal/heavy to `worker` processes).
   // A restore that died with its serve left its row holding the backups key: freed at boot (B5).
   freeOrphanRestore(app.queue, app.backups?.dataDir);
-  const queue = await startServeQueue(app, {
+  await startServeQueue(app, {
     concurrency: opts.concurrency ?? workerEnvConcurrency(),
     storageDir: `${dataDir}/storage`,
     dataDir: own ?? undefined,
@@ -131,15 +134,15 @@ export async function serve(
       Deno.exitCode = 75;
       console.log(`queue: ${why}; exiting to restart on the restored data`);
       void (async () => {
-        await server.shutdown().catch(() => {});
+        Deno.unrefTimer(setTimeout(() => Deno.exit(75), 30_000)); // whatever hangs, it leaves
+        const idle = server.shutdown().catch(() => {}); // no new request from here on
+        app.realtime.close();
+        await Promise.race([idle, new Promise((r) => setTimeout(r, 1_000))]);
         await app.terminate().catch(() => {});
         Deno.exit(75);
       })();
     },
   });
-  app.onTerminate(() => queue.stop());
-  // Calls from workers and executors to this serve's services arrive on a socket in pb_data (§18).
-  if (own) app.services.listen(own);
   queueUp.resolve();
   await server.finished;
   // Leaving for a restore: the exit (75) is on its way; returning would let the caller exit 0 first.

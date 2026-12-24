@@ -346,18 +346,18 @@ export function ack(
   }
 }
 
+/** Exported for its test to prove the plan of the very query that runs. */
+export const DROP_DONE_SQL = `DELETE FROM _jobs WHERE id IN (
+       SELECT id FROM _jobs WHERE status = 'done' AND idem IS NULL ORDER BY finished DESC LIMIT 500 OFFSET ?)
+     RETURNING schedule, finished`;
+
 /**
  * Keeps the newest `keepDone` done jobs of the whole queue, dropping at most 500 a time. A job with an idem stays:
  * the key lives on its row. It walks _jobs_finished from the newest, so the failed ones are never read. A dropped run
  * of a schedule leaves its time in lastGood (creating the row, for one run by hand before its first slot).
  */
 function dropDone(db: DatabaseSync, keepDone: number): void {
-  const dropped = prepared(
-    db,
-    `DELETE FROM _jobs WHERE id IN (
-       SELECT id FROM _jobs WHERE status = 'done' AND idem IS NULL ORDER BY finished DESC LIMIT 500 OFFSET ?)
-     RETURNING schedule, finished`,
-  ).all(keepDone) as { schedule: string | null; finished: number }[];
+  const dropped = prepared(db, DROP_DONE_SQL).all(keepDone) as { schedule: string | null; finished: number }[];
   for (const r of dropped) {
     if (r.schedule === null) continue;
     prepared(
