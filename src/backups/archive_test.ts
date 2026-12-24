@@ -93,16 +93,13 @@ Deno.test("a very compressible entry restores with bounded memory; one inflating
     await f.truncate(size);
     f.close();
     await Deno.writeFile(`${dir}/z.zip`, zipStream([["data.db", `${dir}/zeros`]], { bytes: 0 }));
-    const base = Deno.memoryUsage().rss;
-    let peak = base;
-    const probe = setInterval(() => (peak = Math.max(peak, Deno.memoryUsage().rss)), 5);
-    try {
-      await extract(`${dir}/z.zip`, `${dir}/o1`);
-    } finally {
-      clearInterval(probe);
-    }
+    const script = new URL("./testdata/extract_memory.ts", import.meta.url).pathname;
+    const out = await new Deno.Command(Deno.execPath(), { args: ["run", "-A", script, `${dir}/z.zip`, `${dir}/o1`] })
+      .output();
+    assert(out.success, new TextDecoder().decode(out.stderr));
     assertEquals((await Deno.stat(`${dir}/o1/data.db`)).size, size);
-    assert(peak - base < 96 * 1024 * 1024, `peak grew ${Math.round((peak - base) / 2 ** 20)} MiB`);
+    const grew = Number(new TextDecoder().decode(out.stdout));
+    assert(grew < 96, `peak grew ${grew} MiB`);
 
     // The same entry claiming 10 bytes in the central directory: refused before it writes more than a push's worth.
     const zip = await Deno.readFile(`${dir}/z.zip`);
