@@ -496,8 +496,7 @@ export class ServiceManager {
   async settled(maxMs = 30_000): Promise<void> {
     const until = Date.now() + maxMs;
     // gen 0: not run yet, waiting for the node's id.
-    const rising = () =>
-      [...this.#entries.values()].some((e) => e.state === "starting" || (e.wanted && e.gen === 0));
+    const rising = () => [...this.#entries.values()].some((e) => e.state === "starting" || (e.wanted && e.gen === 0));
     // shortcut: a start slower than maxMs no longer holds the queue back; a per-service wait if one ever is.
     while (!this.#closed && rising() && Date.now() < until) await new Promise((r) => setTimeout(r, 25));
   }
