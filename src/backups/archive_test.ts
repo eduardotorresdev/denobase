@@ -89,20 +89,21 @@ Deno.test("a very compressible entry restores with bounded memory; one inflating
   const dir = await Deno.makeTempDir();
   try {
     const size = 256 * 1024 * 1024; // zeros: what a db full of free pages looks like to deflate
-    const f = await Deno.open(`${dir}/zeros`, { write: true, create: true });
-    await f.truncate(size);
-    f.close();
-    await Deno.writeFile(`${dir}/z.zip`, zipStream([["data.db", `${dir}/zeros`]], { bytes: 0 }));
-    const base = Deno.memoryUsage().rss;
-    let peak = base;
-    const probe = setInterval(() => (peak = Math.max(peak, Deno.memoryUsage().rss)), 5);
-    try {
-      await extract(`${dir}/z.zip`, `${dir}/o1`);
-    } finally {
-      clearInterval(probe);
-    }
+    const zipOfZeros = async (name: string, bytes: number) => {
+      const f = await Deno.open(`${dir}/zeros`, { write: true, create: true, truncate: true });
+      await f.truncate(bytes);
+      f.close();
+      await Deno.writeFile(`${dir}/${name}`, zipStream([["data.db", `${dir}/zeros`]], { bytes: 0 }));
+    };
+    await zipOfZeros("warm.zip", 32 * 1024 * 1024);
+    await zipOfZeros("z.zip", size);
+    const script = new URL("./testdata/extract_memory.ts", import.meta.url).pathname;
+    const args = ["run", "-A", script, `${dir}/z.zip`, `${dir}/o1`, `${dir}/warm.zip`];
+    const out = await new Deno.Command(Deno.execPath(), { args }).output();
+    assert(out.success, new TextDecoder().decode(out.stderr));
     assertEquals((await Deno.stat(`${dir}/o1/data.db`)).size, size);
-    assert(peak - base < 96 * 1024 * 1024, `peak grew ${Math.round((peak - base) / 2 ** 20)} MiB`);
+    const grew = Number(new TextDecoder().decode(out.stdout));
+    assert(grew < 96, `peak grew ${grew} MiB`);
 
     // The same entry claiming 10 bytes in the central directory: refused before it writes more than a push's worth.
     const zip = await Deno.readFile(`${dir}/z.zip`);

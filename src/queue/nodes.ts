@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { prepared } from "../core/db.ts";
 import type { NodeInfo, QueueName } from "./types.ts";
 
 /**
@@ -33,7 +34,8 @@ export const BEAT_MS = 5_000;
 export const DEAD_MS = 30_000;
 
 export function beatNode(aux: DatabaseSync, n: NodeInfo): void {
-  aux.prepare(
+  prepared(
+    aux,
     `INSERT INTO _queue_nodes (id, kind, pid, host, queues, handlers, info, started, beat)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT (id) DO UPDATE SET queues = excluded.queues, handlers = excluded.handlers,
@@ -52,12 +54,12 @@ export function beatNode(aux: DatabaseSync, n: NodeInfo): void {
 }
 
 export function removeNode(aux: DatabaseSync, id: string): void {
-  aux.prepare(`DELETE FROM _queue_nodes WHERE id = ?`).run(id);
+  prepared(aux, `DELETE FROM _queue_nodes WHERE id = ?`).run(id);
 }
 
 export function listNodes(aux: DatabaseSync, now: number): (NodeInfo & { alive: boolean })[] {
   try {
-    return (aux.prepare(`SELECT * FROM _queue_nodes ORDER BY kind, started`).all() as Record<string, unknown>[]).map(
+    return (prepared(aux, `SELECT * FROM _queue_nodes ORDER BY kind, started`).all() as Record<string, unknown>[]).map(
       (r) => ({
         id: String(r.id),
         kind: r.kind as NodeInfo["kind"],
@@ -85,8 +87,8 @@ export function liveConsumer(aux: DatabaseSync, queue: QueueName, name: string, 
 }
 
 export function cleanupNodes(aux: DatabaseSync, now: number): void {
-  aux.prepare(`DELETE FROM _queue_nodes WHERE beat < ?`).run(now - 86_400_000);
-  aux.prepare(`DELETE FROM _events WHERE created < ?`).run(now - 3_600_000);
+  prepared(aux, `DELETE FROM _queue_nodes WHERE beat < ?`).run(now - 86_400_000);
+  prepared(aux, `DELETE FROM _events WHERE created < ?`).run(now - 3_600_000);
 }
 
 // --- the outbox (§7): best effort, record events and topics of processes that are not a serve -----------------
@@ -97,16 +99,19 @@ export type OutboxEvent =
 
 export function appendEvent(aux: DatabaseSync, e: OutboxEvent, now: number): void {
   const { kind, ...rest } = e;
-  aux.prepare(`INSERT INTO _events (kind, payload, created) VALUES (?, ?, ?)`).run(kind, JSON.stringify(rest), now);
+  prepared(aux, `INSERT INTO _events (kind, payload, created) VALUES (?, ?, ?)`).run(kind, JSON.stringify(rest), now);
 }
 
 export function lastEventSeq(aux: DatabaseSync): number {
-  const r = aux.prepare(`SELECT MAX(seq) AS s FROM _events`).get() as { s: number | null };
+  const r = prepared(aux, `SELECT MAX(seq) AS s FROM _events`).get() as { s: number | null };
   return Number(r.s ?? 0);
 }
 
 export function eventsAfter(aux: DatabaseSync, seq: number, limit = 500): { seq: number; event: OutboxEvent }[] {
-  return (aux.prepare(`SELECT seq, kind, payload FROM _events WHERE seq > ? ORDER BY seq LIMIT ?`).all(seq, limit) as {
+  return (prepared(aux, `SELECT seq, kind, payload FROM _events WHERE seq > ? ORDER BY seq LIMIT ?`).all(
+    seq,
+    limit,
+  ) as {
     seq: number;
     kind: string;
     payload: string;

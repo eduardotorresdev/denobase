@@ -513,7 +513,9 @@ async function jobs(jobsP) {
         title: c.running
           ? "running"
           : c.last
-          ? `last run ${c.last.status} · ${c.failed24h} of ${c.runs24h} runs failed in 24h`
+          ? `last run ${c.last.status} · ${c.failed24h}${
+            c.runs24h === null ? "" : ` of ${c.runs24h} runs`
+          } failed in 24h`
           : "not run yet",
       }),
       t.div(

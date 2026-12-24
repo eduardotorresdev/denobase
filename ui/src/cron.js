@@ -203,3 +203,14 @@ export function nextRuns(expr, count = 3, from = new Date(), tz = appTimeZone())
   while (out.length < count && (d = nextRun(expr, d, tz))) out.push(d);
   return out;
 }
+
+/**
+ * The run a schedule's row shows: one pending or running, else the newer of its newest row and goodAt (with
+ * retention.keepDone a good run leaves no row, only the time).
+ */
+export function lastRun(job) {
+  const active = job.jobs.find((j) => j.status === "pending" || j.status === "running");
+  const row = active || job.jobs[0];
+  if (active || !job.goodAt || (row && new Date(row.finished || row.created) > new Date(job.goodAt))) return row;
+  return { status: "done", finished: job.goodAt };
+}

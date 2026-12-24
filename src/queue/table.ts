@@ -1,5 +1,5 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import { newId } from "../core/db.ts";
+import { newId, prepared } from "../core/db.ts";
 import type { JobAttempt, JobErrorCode, JobRow, JobStatus, QueueName } from "./types.ts";
 
 /**
@@ -49,11 +49,19 @@ export function ensureJobsTable(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS _jobs_claim ON _jobs (queue, status, priority, runAt);
     CREATE INDEX IF NOT EXISTS _jobs_schedule ON _jobs (schedule, created) WHERE schedule IS NOT NULL;
     CREATE INDEX IF NOT EXISTS _jobs_finished ON _jobs (status, finished);
-    CREATE TABLE IF NOT EXISTS _queue_schedules (id TEXT PRIMARY KEY NOT NULL, lastSlot INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS _queue_schedules (
+      id TEXT PRIMARY KEY NOT NULL,
+      lastSlot INTEGER NOT NULL DEFAULT 0,
+      lastGood INTEGER NOT NULL DEFAULT 0
+    );
   `);
   const cols = (db.prepare(`PRAGMA table_info(_jobs)`).all() as { name: string }[]).map((c) => c.name);
   if (!cols.includes("historyDropped")) {
     db.exec(`ALTER TABLE _jobs ADD COLUMN historyDropped INTEGER NOT NULL DEFAULT 0`);
+  }
+  const slots = (db.prepare(`PRAGMA table_info(_queue_schedules)`).all() as { name: string }[]).map((c) => c.name);
+  if (!slots.includes("lastGood")) {
+    db.exec(`ALTER TABLE _queue_schedules ADD COLUMN lastGood INTEGER NOT NULL DEFAULT 0`);
   }
   // Every append to history goes through one cap: a job given back on each deploy, or retried for days, keeps its
   // newest HISTORY_MAX attempts and counts the ones it dropped.
@@ -190,7 +198,10 @@ export function claimLocked(db: DatabaseSync, f: ClaimFilter, node: string, now:
   {
     sweep(db, f.queue, now);
     const iso = f.queue === "normal" ? ` AND isolate = ${f.isolate ? 1 : 0}` : "";
-    const r = db.prepare(
+    const mine = `queue = ? AND name IN (SELECT value FROM json_each(?))${iso}`;
+    // One branch per status: an OR across them lets _jobs_claim seek by queue only, reading every finished job.
+    const r = prepared(
+      db,
       `UPDATE _jobs SET status = 'running', leaseId = ?, node = ?, attempts = attempts + 1, leaseUntil = ? + leaseMs,
          started = ?, updated = ?, cancel = 0,
          -- A lapsed lease taken over: the lost try goes on the history, so the admin sees why it ran again.
@@ -198,12 +209,14 @@ export function claimLocked(db: DatabaseSync, f: ClaimFilter, node: string, now:
            'n', attempts, 'node', COALESCE(node, ''), 'start', COALESCE(started, 0), 'end', leaseUntil,
            'ok', json('false'), 'error', 'Its lease lapsed (the node stopped answering).', 'code', 'lease_expired'))
            ELSE history END
-       WHERE id = (SELECT id FROM _jobs WHERE queue = ? AND name IN (SELECT value FROM json_each(?))${iso}
-                   AND (expiresAt IS NULL OR expiresAt > ? OR status = 'running')
-                   AND ((status = 'pending' AND runAt <= ?) OR (status = 'running' AND leaseUntil < ?))
+       WHERE id = (SELECT id FROM (
+                     SELECT id, priority, runAt FROM _jobs
+                     WHERE ${mine} AND status = 'pending' AND runAt <= ? AND (expiresAt IS NULL OR expiresAt > ?)
+                     UNION ALL
+                     SELECT id, priority, runAt FROM _jobs WHERE ${mine} AND status = 'running' AND leaseUntil < ?)
                    ORDER BY priority DESC, runAt LIMIT 1)
        RETURNING *`,
-    ).get(crypto.randomUUID(), node, now, now, now, f.queue, names, now, now, now) as
+    ).get(crypto.randomUUID(), node, now, now, now, f.queue, names, now, now, f.queue, names, now) as
       | Record<string, unknown>
       | undefined;
     return r ? toRow(r) : null;
@@ -215,7 +228,8 @@ export function claimLocked(db: DatabaseSync, f: ClaimFilter, node: string, now:
  * lapsed with no try left is `lease_expired`.
  */
 export function sweep(db: DatabaseSync, queue: QueueName, now: number): void {
-  db.prepare(
+  prepared(
+    db,
     `UPDATE _jobs SET status = 'failed', errorCode = 'expired', error = 'Its deadline passed before it started.',
        finished = ?, updated = ?
      WHERE queue = ? AND status = 'pending' AND expiresAt IS NOT NULL AND expiresAt <= ?`,
@@ -223,7 +237,8 @@ export function sweep(db: DatabaseSync, queue: QueueName, now: number): void {
   const lapsed = " AND attempts >= maxAttempts";
   const code = "lease_expired";
   const msg = "Its lease lapsed on the last try.";
-  db.prepare(
+  prepared(
+    db,
     `UPDATE _jobs SET status = 'failed', errorCode = ?, error = ?, finished = ?, updated = ?, leaseId = NULL,
        history = json_insert(history, '$[#]', json(?))
      WHERE queue = ? AND status = 'running' AND leaseUntil < ?${lapsed}`,
@@ -237,7 +252,8 @@ export interface Owner {
 
 /** Renews the lease of a job this run owns; null when it lost it, else whether a cancel was asked. */
 export function heartbeat(db: DatabaseSync, o: Owner, now: number): { cancel: boolean } | null {
-  const r = db.prepare(
+  const r = prepared(
+    db,
     `UPDATE _jobs SET leaseUntil = ? + leaseMs, updated = ? WHERE id = ? AND leaseId = ? AND status = 'running'
      RETURNING cancel`,
   ).get(now, now, o.id, o.leaseId) as { cancel: number } | undefined;
@@ -259,7 +275,54 @@ export interface Outcome {
   traceId?: string;
 }
 
-export function ack(db: DatabaseSync, o: Owner, result: unknown, out: Outcome, now: number): boolean {
+export function ack(
+  db: DatabaseSync,
+  o: Owner,
+  result: unknown,
+  out: Outcome,
+  now: number,
+  keepDone?: number,
+): boolean {
+  if (keepDone === undefined) return markDone(db, o, result, out, now);
+  // Done and dropped in one write: a crash in between would neither lose the mark nor run the job again.
+  db.exec("SAVEPOINT ack");
+  try {
+    const owned = markDone(db, o, result, out, now);
+    if (owned) dropDone(db, keepDone, now);
+    db.exec("RELEASE ack");
+    return owned;
+  } catch (e) {
+    db.exec("ROLLBACK TO ack; RELEASE ack");
+    throw e;
+  }
+}
+
+/** Done jobs younger than this are kept past keepDone: a `run` waiting for one still has to read its result. */
+const KEEP_DONE_GRACE_MS = 60_000;
+
+/**
+ * Keeps the newest `keepDone` done jobs of the whole queue, dropping at most 500 a time. A job with an idem stays:
+ * the key lives on its row. It walks _jobs_finished from the newest, so the failed ones are never read. A dropped run
+ * of a schedule leaves its time in lastGood (creating the row, for one run by hand before its first slot).
+ */
+function dropDone(db: DatabaseSync, keepDone: number, now: number): void {
+  const dropped = prepared(
+    db,
+    `DELETE FROM _jobs WHERE id IN (
+       SELECT id FROM _jobs WHERE status = 'done' AND idem IS NULL ORDER BY finished DESC LIMIT 500 OFFSET ?)
+     AND finished < ? RETURNING schedule, finished`,
+  ).all(keepDone, now - KEEP_DONE_GRACE_MS) as { schedule: string | null; finished: number }[];
+  for (const r of dropped) {
+    if (r.schedule === null) continue;
+    prepared(
+      db,
+      `INSERT INTO _queue_schedules (id, lastSlot, lastGood) VALUES (?, 0, ?)
+       ON CONFLICT (id) DO UPDATE SET lastGood = max(lastGood, excluded.lastGood)`,
+    ).run(r.schedule, r.finished);
+  }
+}
+
+function markDone(db: DatabaseSync, o: Owner, result: unknown, out: Outcome, now: number): boolean {
   const h = attempt({ n: undefined, node: out.node, start: out.start, end: now, ok: true, traceId: out.traceId });
   return db.prepare(
     `UPDATE _jobs SET status = 'done', result = ?, error = '', errorCode = '', finished = ?, updated = ?,
@@ -444,6 +507,21 @@ export function scheduleDay(db: DatabaseSync, schedule: string, since: number) {
   return { runs: Number(r.n), failed: Number(r.f) };
 }
 
+/**
+ * With keepDone the good runs of a schedule are dropped, so its newest row may be an old failure it already recovered
+ * from. lastGood holds the newest dropped one: later than every finished row, the last run went well. Returns that
+ * time, or null when the rows speak for themselves.
+ */
+export function goodSlot(db: DatabaseSync, schedule: string): number | null {
+  const r = prepared(
+    db,
+    `SELECT lastGood AS at FROM _queue_schedules s WHERE id = ?
+       AND lastGood > COALESCE((SELECT MAX(finished) FROM _jobs
+         WHERE schedule = s.id AND status IN ('done', 'failed')), 0)`,
+  ).get(schedule) as { at: number } | undefined;
+  return r ? Number(r.at) : null;
+}
+
 /** The numbers of /api/queue/health, per queue. */
 export function queueStats(db: DatabaseSync, now: number) {
   const out: Record<string, Record<string, number | null>> = {};
@@ -517,6 +595,8 @@ export interface Retention {
   doneDays: number;
   /** Failed and canceled; default 30 days. */
   failedDays: number;
+  /** Also keep only the newest of the done jobs, dropped as each one ends; unset, only the days count. */
+  keepDone?: number;
 }
 
 export const DEFAULT_RETENTION: Retention = { doneDays: 7, failedDays: 30 };

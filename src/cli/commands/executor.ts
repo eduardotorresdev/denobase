@@ -18,7 +18,7 @@ export function executorCommand(opts: ServeOptions = {}): Command {
         return 2;
       }
       // Exits at once: stdin and the parent watch keep the loop alive after the last job (R4).
-      Deno.exit(await runExecutor(executorArgsFrom(c.flags), opts.setup));
+      Deno.exit(await runExecutor(executorArgsFrom(c.flags), opts.setup, opts.queue));
     },
   };
 }

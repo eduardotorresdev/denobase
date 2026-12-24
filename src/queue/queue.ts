@@ -19,6 +19,7 @@ import {
   Conflict,
   DEFAULT_RETENTION,
   getJob,
+  goodSlot,
   heartbeat,
   insertJob,
   listJobs,
@@ -57,8 +58,11 @@ export interface JobPage {
 export interface ScheduleRuns extends ScheduleDef {
   system: boolean;
   jobs: JobRow[];
-  runs24h: number;
+  /** null with retention.keepDone: the good runs are not all kept, so there is no total. */
+  runs24h: number | null;
   failed24h: number;
+  /** When the last run went well, for one whose row is gone (retention.keepDone). */
+  goodAt: number | null;
 }
 
 /** What /api/queue/health answers (`health`). */
@@ -435,17 +439,19 @@ export class Queue {
       await tx(
         db,
         () =>
-          r.ok ? ack(db, o, r.result, { node: "inline", start, traceId: r.traceId }, end) : nack(
-            db,
-            o,
-            r.error ?? "failed",
-            r.code ?? "handler",
-            { node: "inline", start, traceId: r.traceId },
-            end,
-            {
-              final: r.code === "unknown_job",
-            },
-          ),
+          r.ok
+            ? ack(db, o, r.result, { node: "inline", start, traceId: r.traceId }, end, this.retention.keepDone)
+            : nack(
+              db,
+              o,
+              r.error ?? "failed",
+              r.code ?? "handler",
+              { node: "inline", start, traceId: r.traceId },
+              end,
+              {
+                final: r.code === "unknown_job",
+              },
+            ),
       );
     }
   }
@@ -507,7 +513,15 @@ export class Queue {
     return this.schedules().filter((s) => !WAL_SCHEDULES.includes(s.id)).map((s) => {
       const jobs = scheduleJobs(db, s.id, limit);
       const day = scheduleDay(db, s.id, since);
-      return { ...s, system: s.id.startsWith("__"), jobs, runs24h: day.runs, failed24h: day.failed };
+      const kept = this.retention.keepDone === undefined;
+      return {
+        ...s,
+        system: s.id.startsWith("__"),
+        jobs,
+        runs24h: kept ? day.runs : null,
+        failed24h: day.failed,
+        goodAt: kept ? null : goodSlot(db, s.id),
+      };
     });
   }
 
@@ -523,7 +537,13 @@ export class Queue {
     return {
       now,
       mode: this.distributed ? "distributed" : "inline",
-      queues: queueStats(db, now),
+      // With keepDone the done counts would be of what happened to be kept: none rather than a wrong one.
+      queues: Object.fromEntries(
+        Object.entries(queueStats(db, now)).map(([q, s]) => [
+          q,
+          this.retention.keepDone === undefined ? s : { ...s, done5m: null, done1h: null },
+        ]),
+      ),
       nodes,
       noConsumer: this.distributed ? noConsumer : [],
       normalConsumed: !this.distributed || live.some((n) => n.queues.includes("normal")),

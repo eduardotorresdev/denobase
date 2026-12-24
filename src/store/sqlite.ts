@@ -1,4 +1,4 @@
-import type { DatabaseSync, SQLInputValue, StatementSync } from "node:sqlite";
+import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { CollectionConfig, Doc, Field, Where } from "../core/types.ts";
 import { andWhere, type CompiledQuery, type SqlFragment } from "../query/mod.ts";
 import { decoderFor, fromDb, quoteIdent } from "../schema/mod.ts";
@@ -6,6 +6,7 @@ import { deps } from "../engine/deps.ts";
 import { storedFields } from "../engine/fields.ts";
 import { nowStamp } from "../core/time.ts";
 import type { Query } from "./query.ts";
+import { prepared } from "../core/db.ts";
 import { traceQuery } from "../telemetry/instrument/store.ts";
 
 /**
@@ -22,26 +23,6 @@ function isEmpty(w?: Where): boolean {
 
 function fragment(c: CollectionConfig, where?: Where): SqlFragment {
   return isEmpty(where) ? { sql: "", params: [], joins: [] } : deps.whereToSql(c, where!, deps.collections());
-}
-
-/** Prepared statements per connection, by SQL. A cap keeps the IN lists of every size from growing it forever. */
-const statements = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
-const STATEMENTS_PER_DB = 1000;
-
-/**
- * db.prepare compiles the SQL again on every call, a good share of a write that runs the same few statements per
- * row. The record layer only runs get/all/run, never a live iterator, so one statement per SQL can be reused; SQLite
- * re-prepares it by itself after a schema change.
- */
-function prepare(db: DatabaseSync, sql: string): StatementSync {
-  let byDb = statements.get(db);
-  if (!byDb) statements.set(db, byDb = new Map());
-  let stmt = byDb.get(sql);
-  if (!stmt) {
-    if (byDb.size >= STATEMENTS_PER_DB) byDb.clear();
-    byDb.set(sql, stmt = db.prepare(sql));
-  }
-  return stmt;
 }
 
 function table(c: CollectionConfig): string {
@@ -133,7 +114,7 @@ export function findMany(db: DatabaseSync, c: CollectionConfig, q: Query = {}, p
     ? [q.offset]
     : [];
   const sql = `SELECT ${distinct(b.joined) ? "DISTINCT " : ""}${t}.* ${b.sql} ${order}${page}`;
-  const rows = traceQuery("SELECT", c.slug, sql, () => prepare(db, sql).all(...b.params, ...pageParams)) as Record<
+  const rows = traceQuery("SELECT", c.slug, sql, () => prepared(db, sql).all(...b.params, ...pageParams)) as Record<
     string,
     unknown
   >[];
@@ -149,7 +130,7 @@ export function count(db: DatabaseSync, c: CollectionConfig, where?: Where, pb?:
   // COUNT(DISTINCT id), while the page lists every row it selects.
   const n = distinct(b.joined) || c.view ? `COUNT(DISTINCT ${table(c)}."id")` : "COUNT(*)";
   const sql = `SELECT ${n} AS n ${b.sql}`;
-  return Number(traceQuery("SELECT", c.slug, sql, () => prepare(db, sql).get(...b.params) as { n: number }).n);
+  return Number(traceQuery("SELECT", c.slug, sql, () => prepared(db, sql).get(...b.params) as { n: number }).n);
 }
 
 /** One row by id, optionally constrained by an access Where (null when filtered out or missing). */
@@ -167,7 +148,7 @@ export function insert(db: DatabaseSync, c: CollectionConfig, id: string, data: 
   const cols = columns(c, data);
   const names = ['"id"', '"created"', '"updated"', ...cols.map(([f]) => quoteIdent(f.name))];
   const sql = `INSERT INTO ${table(c)} (${names.join(", ")}) VALUES (${names.map(() => "?").join(", ")}) RETURNING *`;
-  const row = traceQuery("INSERT", c.slug, sql, () => prepare(db, sql).get(id, now, now, ...cols.map(([, v]) => v)));
+  const row = traceQuery("INSERT", c.slug, sql, () => prepared(db, sql).get(id, now, now, ...cols.map(([, v]) => v)));
   return decode(c, row as Record<string, unknown>);
 }
 
@@ -176,7 +157,7 @@ export function update(db: DatabaseSync, c: CollectionConfig, id: string, data: 
   const cols = columns(c, data);
   const sets = ['"updated" = ?', ...cols.map(([f]) => `${quoteIdent(f.name)} = ?`)];
   const sql = `UPDATE ${table(c)} SET ${sets.join(", ")} WHERE "id" = ? RETURNING *`;
-  const row = traceQuery("UPDATE", c.slug, sql, () => prepare(db, sql).get(nowStamp(), ...cols.map(([, v]) => v), id));
+  const row = traceQuery("UPDATE", c.slug, sql, () => prepared(db, sql).get(nowStamp(), ...cols.map(([, v]) => v), id));
   return row ? decode(c, row as Record<string, unknown>) : null;
 }
 
@@ -223,7 +204,7 @@ export function updateMany(
 
 export function remove(db: DatabaseSync, c: CollectionConfig, id: string): void {
   const sql = `DELETE FROM ${table(c)} WHERE "id" = ?`;
-  traceQuery("DELETE", c.slug, sql, () => prepare(db, sql).run(id));
+  traceQuery("DELETE", c.slug, sql, () => prepared(db, sql).run(id));
 }
 
 /** Whether another row already holds value in field (the unique check validate() cannot see). */
@@ -233,7 +214,7 @@ export function taken(db: DatabaseSync, c: CollectionConfig, f: Field, value: un
     "SELECT",
     c.slug,
     sql,
-    () => prepare(db, sql).get(deps.toDb(f, value) as SQLInputValue, exceptId),
+    () => prepared(db, sql).get(deps.toDb(f, value) as SQLInputValue, exceptId),
   );
 }
 
@@ -247,7 +228,7 @@ export function allExist(db: DatabaseSync, targetSlug: string, ids: string[]): b
   const t = quoteIdent(deps.tableName(targetSlug));
   const sql = `SELECT count(*) AS n FROM ${t} WHERE "id" IN (SELECT value FROM json_each(?))`;
   return traceQuery("SELECT", targetSlug, sql, () => {
-    const row = prepare(db, sql).get(JSON.stringify(unicos)) as { n: number } | undefined;
+    const row = prepared(db, sql).get(JSON.stringify(unicos)) as { n: number } | undefined;
     return Number(row?.n ?? 0) === unicos.length;
   });
 }

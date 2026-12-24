@@ -119,11 +119,13 @@ function healthView(h, showDead) {
           "How long the oldest due job has waited (— when none is due).",
           s.oldestPendingMs > 60_000 ? "is-bad" : "",
         ),
-        num(s.done1h, "done 1h", `Finished in the last hour (${s.done5m} in the last 5 min).`),
+        s.done1h === null
+          ? null
+          : num(s.done1h, "done 1h", `Finished in the last hour (${s.done5m} in the last 5 min).`),
         num(
-          pct(s.failed1h, s.done1h),
+          s.done1h === null ? s.failed1h : pct(s.failed1h, s.done1h),
           "failed 1h",
-          `${s.failed1h} failed for good in the last hour (${s.failed5m} in 5 min), as a share of what ended.`,
+          `${s.failed1h} failed for good in the last hour (${s.failed5m} in 5 min).`,
           s.failed1h ? "is-bad" : "",
         ),
         num(

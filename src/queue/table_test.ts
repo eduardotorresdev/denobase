@@ -6,6 +6,7 @@ import {
   cancelJob,
   claimById,
   claimJob,
+  claimLocked,
   Conflict,
   ensureJobsTable,
   fence,
@@ -23,6 +24,7 @@ import {
   removeJob,
   requeue,
   retryJob,
+  sweep,
 } from "./table.ts";
 import type { JobRow } from "./types.ts";
 
@@ -222,4 +224,66 @@ Deno.test("history keeps the newest HISTORY_MAX attempts and counts the dropped 
   assertEquals([r.history.length, r.historyDropped], [HISTORY_MAX, 7]);
   // The newest are the ones kept, in order.
   assertEquals([r.history[0].error, r.history.at(-1)!.error], ["stop 7", `stop ${stops - 1}`]);
+});
+
+Deno.test("claim seeks _jobs_claim by queue and status, never reading the finished jobs", () => {
+  const d = db();
+  const seen: string[] = [];
+  const prepare = d.prepare.bind(d);
+  d.prepare = (sql) => (seen.push(sql), prepare(sql));
+  take(d);
+  take(d, T, "heavy");
+  const claims = seen.filter((sql) => sql.includes("RETURNING *"));
+  assertEquals(claims.length, 2);
+  for (const sql of claims) {
+    const plan = prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map((r) => String(r.detail));
+    const seeks = plan.filter((l) => l.includes("_jobs_claim"));
+    assertEquals(seeks.length, 2, plan.join("\n"));
+    assert(seeks.every((l) => l.includes("(queue=? AND status=?")), plan.join("\n"));
+  }
+});
+
+Deno.test("claim picks the same job as the single OR query it replaced, in random queues", () => {
+  const d = db();
+  const one = <V>(a: V[]) => a[Math.floor(Math.random() * a.length)];
+  const insert = d.prepare(
+    `INSERT INTO _jobs (id, queue, name, status, priority, runAt, expiresAt, leaseUntil, isolate, maxAttempts, attempts,
+       backoffMs, timeoutMs, leaseMs, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, 1000, 0, 0)`,
+  );
+  const before = (iso: string) =>
+    d.prepare(
+      `SELECT id FROM _jobs WHERE queue = ? AND name IN ('j', 'k')${iso}
+       AND (expiresAt IS NULL OR expiresAt > ? OR status = 'running')
+       AND ((status = 'pending' AND runAt <= ?) OR (status = 'running' AND leaseUntil < ?))
+       ORDER BY priority DESC, runAt LIMIT 1`,
+    );
+  let taken = 0;
+  for (let round = 0; round < 2_000; round++) {
+    d.exec("BEGIN");
+    for (let i = 0; i < 8; i++) {
+      // runAt ends in i: no two rows tie, a tie has no defined winner.
+      insert.run(
+        `r${i}`,
+        one(["normal", "heavy"]),
+        one(["j", "k", "other"]),
+        one(["pending", "running", "done", "failed"]),
+        one([0, 1]),
+        T + one([-9, -8, -7, -6, -5, -4, -3, 5]) * 1000 + i,
+        one([null, T - 1, T, T + 1]),
+        one([null, T - 1, T, T + 1]),
+        one([0, 1]),
+        one([1, 3]),
+      );
+    }
+    const queue = one(["normal", "heavy"] as const);
+    const isolate = one([false, true]);
+    sweep(d, queue, T);
+    const iso = queue === "normal" ? ` AND isolate = ${isolate ? 1 : 0}` : "";
+    const expected = before(iso).get(queue, T, T, T)?.id ?? null;
+    const got = claimLocked(d, { queue, names: ["j", "k"], isolate }, "n1", T)?.id ?? null;
+    assertEquals(got, expected, `round ${round}`);
+    if (got) taken++;
+    d.exec("ROLLBACK");
+  }
+  assert(taken > 300, `the random queues barely had anything to claim: ${taken}`);
 });
