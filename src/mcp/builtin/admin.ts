@@ -161,7 +161,7 @@ export function adminTools(host: McpHost, p: string): void {
       const b = backups();
       const name = a.name ?? backupName(app().settings.meta.appName, "pb_backup_");
       if (await b.exists(name)) throw badRequest("The backup file name is invalid or already exists.");
-      await createBackup(app().queue, name);
+      await createBackup(app().queue, b, name);
       return { created: name };
     },
   });

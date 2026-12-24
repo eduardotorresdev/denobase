@@ -1,3 +1,4 @@
+import { rawFetch } from "../queue/fetch_gate.ts";
 import { ApiError, type ErrorData } from "../core/errors.ts";
 import { errorToWire, fromWire, toWire, type WireError } from "./wire.ts";
 
@@ -105,7 +106,7 @@ async function send(
 ): Promise<unknown> {
   let res: Response;
   try {
-    res = await fetch("http://denobase/call", {
+    res = await rawFetch("http://denobase/call", {
       method: "POST",
       body: JSON.stringify(req),
       headers: { "content-type": "application/json", ...(traceparent ? { traceparent } : {}) },

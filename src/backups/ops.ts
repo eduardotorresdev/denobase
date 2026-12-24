@@ -1,22 +1,33 @@
-import { ApiError, badRequest } from "../core/errors.ts";
+import { badRequest } from "../core/errors.ts";
 import type { Queue } from "../queue/queue.ts";
 import { WAL_SCHEDULES } from "../queue/scheduler.ts";
 import type { JobRow } from "../queue/types.ts";
 import { tx } from "../core/db.ts";
-import { holdKey, releaseKey } from "../queue/table.ts";
+import { heartbeat, holdKey, releaseKey } from "../queue/table.ts";
 import { isOrphan, readMarker } from "../queue/restore_marker.ts";
 import type { Backups } from "./mod.ts";
-import { BACKUP_JOB, BACKUPS_KEY, RESTORE_JOB } from "./auto.ts";
+import { BACKUP_JOB, BACKUPS_KEY, MANUAL_BACKUP, RESTORE_JOB } from "./auto.ts";
 
 /**
- * What REST and the MCP do with backups, through the queue (§8): one backup or restore at a time across every
- * process, by the dedupe key they share.
+ * What REST and the MCP do with backups (§8): one backup or restore at a time across every process, by the dedupe key
+ * they share with the backup job.
  */
 
 const BUSY = "Try again later - another backup/restore process has already been started";
 
 /** A restore holds its key at most this long without its marker: the start of the run, before withMarker writes it. */
 const MARKERLESS_MS = 30_000;
+
+/** A manual backup renews its hold this often; one silent for the whole lease belonged to a server that is gone. */
+const HOLD_RENEW_MS = 5_000;
+const HOLD_LEASE_MS = 30_000;
+
+function freeOrphanBackup(queue: Queue, now = Date.now()): void {
+  const db = queue.deps.db;
+  const r = db.prepare(`SELECT id FROM _jobs WHERE name = ? AND status = 'running' AND leaseUntil < ?`)
+    .get(MANUAL_BACKUP, now) as { id: string } | undefined;
+  if (r) releaseKey(db, r.id, "The backup stopped: its process died.", now);
+}
 
 /**
  * Frees the `backups` key of a restore whose process died (B5): its row follows the `.restoring` marker's beat. No
@@ -37,6 +48,7 @@ export function freeOrphanRestore(queue: Queue, dataDir: string | undefined, now
 /** The backup or restore pending or running now, if any. */
 export function activeBackup(queue: Queue): JobRow | null {
   freeOrphanRestore(queue, queue.deps.app().backups?.dataDir);
+  freeOrphanBackup(queue);
   const r = queue.deps.db.prepare(`SELECT id FROM _jobs WHERE dedupe = ? AND status IN ('pending', 'running')`)
     .get(BACKUPS_KEY) as { id: string } | undefined;
   return r ? queue.get(r.id) : null;
@@ -51,17 +63,33 @@ export function backupInUse(queue: Queue, key: string): boolean {
 }
 
 /**
- * PB's POST /api/backups: the request waits for the zip (204 when done). Fails fast when another backup or a restore
- * holds the key, or when no node consumes the heavy queue.
+ * PB's POST /api/backups: the request waits for the zip (204 when done), which a thread of its own writes. Fails fast
+ * when another backup or a restore holds the key. A dropped connection does not stop it.
  */
-export async function createBackup(queue: Queue, key: string, busyDot = false): Promise<void> {
-  if (activeBackup(queue)) throw badRequest(busyDot ? `${BUSY}.` : BUSY);
+export async function createBackup(queue: Queue, backups: Backups, key: string, busyDot = false): Promise<void> {
+  const busy = busyDot ? `${BUSY}.` : BUSY;
+  const db = queue.deps.db;
+  if (activeBackup(queue)) throw badRequest(busy);
+  const holder = queue.nodeId ?? `local:${Deno.pid}`;
+  const held = await tx(
+    db,
+    () => holdKey(db, BACKUPS_KEY, MANUAL_BACKUP, holder, HOLD_LEASE_MS, Date.now(), { key }),
+  );
+  if (!held) throw badRequest(busy);
+  const owner = { id: held.id, leaseId: held.leaseId! };
+  const renew = setInterval(() => {
+    tx(db, () => heartbeat(db, owner, Date.now())).catch(() => {/* busy: the next beat */});
+  }, HOLD_RENEW_MS);
+  let error: string | null = null;
   try {
-    await queue.run(BACKUP_JOB, { key }, { dedupe: BACKUPS_KEY, exclusive: true });
+    await backups.create(key);
   } catch (e) {
-    if (e instanceof ApiError && e.code === "queue_dedupe_taken") throw badRequest(busyDot ? `${BUSY}.` : BUSY);
+    error = (e as Error).message;
     console.error("Failed to create backup", key, e);
     throw badRequest("Failed to create backup.");
+  } finally {
+    clearInterval(renew);
+    await tx(db, () => releaseKey(db, held.id, error, Date.now())).catch(() => {});
   }
 }
 

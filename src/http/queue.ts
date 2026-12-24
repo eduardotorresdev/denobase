@@ -1,6 +1,6 @@
 import type { Hono } from "hono";
 import type { AppEnv, Ctx } from "./app.ts";
-import { notFound } from "../core/errors.ts";
+import { notFound, stableError } from "../core/errors.ts";
 import { requireSuperuser } from "./guards.ts";
 import type { JobRow, JobStatus, QueueName } from "../queue/types.ts";
 import { statusCounts } from "../queue/table.ts";
@@ -38,7 +38,6 @@ export function jobView(j: JobRow, full = false) {
     ...(full
       ? {
         payload: masked ? (j.payload === null ? null : "***") : j.payload,
-        result: j.result,
         history: j.history,
         historyDropped: j.historyDropped,
         timeoutMs: j.timeoutMs,
@@ -90,7 +89,17 @@ export function queueRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     return c.json(jobView(j, true));
   });
   app.post("/api/queue/jobs/:id/retry", async (c) => c.json(jobView(await ctx.queue.retry(c.req.param("id")), true)));
-  app.post("/api/queue/jobs/:id/cancel", async (c) => c.json(jobView(await ctx.queue.cancel(c.req.param("id")), true)));
+  // The admin is a person looking, so the route still says what happened; code cancels without asking.
+  app.post("/api/queue/jobs/:id/cancel", async (c) => {
+    const id = c.req.param("id");
+    const job = ctx.queue.get(id);
+    if (!job) throw notFound();
+    if (job.status !== "pending" && job.status !== "running") {
+      throw stableError(409, "queue_bad_state", "Only pending or running jobs can be canceled.");
+    }
+    await ctx.queue.cancel(id);
+    return c.json(jobView(ctx.queue.get(id) ?? { ...job, status: "canceled" }, true));
+  });
   app.delete("/api/queue/jobs/:id", async (c) => {
     await ctx.queue.remove(c.req.param("id"));
     return c.body(null, 204);

@@ -12,6 +12,8 @@ export const BACKUP_JOB = "__denobaseBackup__";
 export const BACKUPS_KEY = "backups";
 /** The row a restore holds the key with (no handler: nobody claims it). */
 export const RESTORE_JOB = "__denobaseRestore__";
+/** The row a manual backup holds the key with while its thread zips (no handler either). */
+export const MANUAL_BACKUP = "__denobaseManualBackup__";
 
 interface BackupPayload {
   key?: string;

@@ -46,7 +46,6 @@ export interface JobRow {
   queue: QueueName;
   name: string;
   payload: unknown;
-  result: unknown;
   status: JobStatus;
   error: string;
   errorCode: JobErrorCode;
@@ -79,7 +78,7 @@ export interface JobRow {
   updated: number;
 }
 
-export interface DefineOptions {
+export interface DefineOptions<P = unknown> {
   /** `normal` (default) shares the node's long executor; `heavy` gets a process of its own (backups, big exports). */
   queue?: "normal" | "heavy";
   /** Tries before the job is failed; default 3. */
@@ -92,6 +91,24 @@ export interface DefineOptions {
   timeoutMs?: number;
   /** The payload is masked in the admin and the REST detail (phone numbers, tokens). */
   sensitive?: boolean;
+  /**
+   * The job to enqueue when this one ended for good without its handler getting to say so: its process died, it ran
+   * out of time, or its node stopped answering. It gets the same payload plus `deadJob`, the dead job's id; a payload that is not an object
+   * arrives as `{ payload, deadJob }`.
+   */
+  onDeath?: string;
+  /** What the job is about: at most one waiting or running per key. Stored in `dedupe` as `<name>:<key>`.
+   * A job that enqueues over its own key and then fails goes back to pending without it: there are two, and
+   * `cancelKey` reaches the newer one.
+   */
+  key?: (payload: P) => string;
+  /** When the key is taken: keep the one there (default) or replace it with the new one. */
+  onConflict?: "keep" | "replace";
+}
+
+/** What enqueue answers: enough to ask for a cancel, and nothing about how the job is going. */
+export interface Ticket {
+  id: string;
 }
 
 export interface EnqueueOptions {
@@ -131,6 +148,10 @@ export interface JobCtx<P = unknown> {
   internalDb(which: "data" | "aux"): DatabaseSync;
   /** Throws `lease_lost` when this run no longer owns the job; renews the lease otherwise (raw SQL writers call it). */
   fence(): Promise<void>;
+  /** Waits; a cancel wakes it and ends the job here. */
+  delay(ms: number): Promise<void>;
+  /** The job gives itself up: ends as `canceled`, with the reason in its history. */
+  cancel(reason: string): never;
 }
 
 export type JobHandler<P = unknown> = (ctx: JobCtx<P>) => unknown;
@@ -138,7 +159,12 @@ export type JobHandler<P = unknown> = (ctx: JobCtx<P>) => unknown;
 export interface JobDefinition {
   name: string;
   fn: JobHandler<never>;
-  opts: Required<Omit<DefineOptions, "sensitive">> & { sensitive: boolean };
+  opts: Required<Omit<DefineOptions, "sensitive" | "key" | "onConflict" | "onDeath">> & {
+    sensitive: boolean;
+    key?: (payload: unknown) => string;
+    onConflict?: "keep" | "replace";
+    onDeath?: string;
+  };
 }
 
 /** A registered schedule: the scheduler enqueues `job` with `payload` at every slot of `expression`. */

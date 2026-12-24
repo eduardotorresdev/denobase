@@ -13,7 +13,18 @@ import { beatNode, ensureNodeTables, eventsAfter, lastEventSeq, type OutboxEvent
 import { type CatalogEntry, encode, type FromExecutor, lines, MARK, type ToExecutor } from "./protocol.ts";
 import { fileId, isOrphan, readMarker, removeMarker, sameFileId } from "./restore_marker.ts";
 import { enqueueDue, walDue } from "./scheduler.ts";
-import { ack, claimJob, ensureJobsTable, heartbeat, insertJob, nack, type Owner, release, requeue } from "./table.ts";
+import {
+  ack,
+  canceledRunning,
+  claimJob,
+  ensureJobsTable,
+  heartbeat,
+  insertJob,
+  nack,
+  type Owner,
+  release,
+  requeue,
+} from "./table.ts";
 import type { JobErrorCode, JobRow, QueueName, ScheduleDef } from "./types.ts";
 
 export interface SupervisorOptions {
@@ -279,12 +290,12 @@ export class Supervisor {
       const out = { node: this.#o.nodeId, start: f.start };
       this.#finalize(f, () => {
         if (f.aborted?.reason === "timeout") {
-          nack(this.db, f.owner, "Timed out and was killed.", "timeout", out, now);
+          nack(this.db, f.owner, "Timed out and was killed.", "timeout", out, now, { deaths: this.#deaths });
         } else if (f.aborted?.reason === "canceled") {
           nack(this.db, f.owner, "Canceled.", "canceled_running", out, now, { final: true, status: "canceled" });
         } else if (!p.up) {
           release(this.db, f.owner, "Its executor did not start.", out, now, delay);
-        } else requeue(this.db, f.owner, "The executor it ran in stopped.", out, now, true);
+        } else requeue(this.db, f.owner, "The executor it ran in stopped.", out, now, true, false, this.#deaths);
       });
     }
     if (!this.#stopping && !this.#launchError) {
@@ -294,6 +305,8 @@ export class Supervisor {
     }
     this.wake();
   }
+
+  #deaths = (name: string) => this.#catalog.find((c) => c.name === name)?.onDeath;
 
   #names(q: "normal" | "heavy"): string[] {
     return this.#catalog.filter((c) => c.queue === q).map((c) => c.name);
@@ -333,7 +346,7 @@ export class Supervisor {
       if (c.normal > 0 && this.#normal && this.#count("normal") < c.normal) {
         const row = claimJob(
           this.db,
-          { queue: "normal", names: this.#names("normal"), isolate: false },
+          { queue: "normal", names: this.#names("normal"), isolate: false, deaths: this.#deaths },
           node,
           Date.now(),
         );
@@ -343,14 +356,19 @@ export class Supervisor {
       if (c.normal > 0 && this.#count("isolated") < 1) {
         const row = claimJob(
           this.db,
-          { queue: "normal", names: this.#names("normal"), isolate: true },
+          { queue: "normal", names: this.#names("normal"), isolate: true, deaths: this.#deaths },
           node,
           Date.now(),
         );
         if (row) (this.#dispatch(row, "isolated"), took = true);
       }
       if (c.heavy > 0 && this.#count("heavy") < c.heavy) {
-        const row = claimJob(this.db, { queue: "heavy", names: this.#names("heavy") }, node, Date.now());
+        const row = claimJob(
+          this.db,
+          { queue: "heavy", names: this.#names("heavy"), deaths: this.#deaths },
+          node,
+          Date.now(),
+        );
         if (row) (this.#dispatch(row, "heavy"), took = true);
       }
     }
@@ -417,7 +435,11 @@ export class Supervisor {
               status: "canceled",
             },
           );
-        } else nack(this.db, f.owner, msg, code, { node: this.#o.nodeId, start: f.start }, Date.now());
+        } else {
+          nack(this.db, f.owner, msg, code, { node: this.#o.nodeId, start: f.start }, Date.now(), {
+            deaths: this.#deaths,
+          });
+        }
       });
       this.wake();
     });
@@ -436,8 +458,9 @@ export class Supervisor {
     const out = { node: this.#o.nodeId, start: f.start, traceId: m.traceId };
     const now = Date.now();
     this.#finalize(f, () => {
-      if (m.suspect && f.aborted?.reason !== "canceled") requeue(this.db, f.owner, m.suspect, out, now, true);
-      else if (m.ok) ack(this.db, f.owner, m.result, out, now, m.keepDone);
+      if (m.suspect && f.aborted?.reason !== "canceled") {
+        requeue(this.db, f.owner, m.suspect, out, now, true, false, this.#deaths);
+      } else if (m.ok) ack(this.db, f.owner, out, now, m.keepDone);
       else if (m.code === "canceled_running" || f.aborted?.reason === "canceled") {
         nack(this.db, f.owner, m.error ?? "Canceled.", "canceled_running", out, now, {
           final: true,
@@ -453,6 +476,7 @@ export class Supervisor {
           now,
           {
             final: m.code === "unknown_job",
+            deaths: this.#deaths,
           },
         );
       }
@@ -463,6 +487,11 @@ export class Supervisor {
   /** Renews leases, turns a cancel flag into an abort, times jobs out and kills what ignored its abort. */
   #beatJobs(): void {
     const now = Date.now();
+    // Every beat: a lease renewal is too far apart for a cancel.
+    let asked = new Set<string>();
+    try {
+      if (this.#inflight.size) asked = canceledRunning(this.db);
+    } catch { /* busy: the next beat */ }
     for (const f of this.#inflight.values()) {
       if (f.pending) {
         // Its outcome waits for the db: the lease is kept so nobody runs it again meanwhile.
@@ -474,6 +503,7 @@ export class Supervisor {
         continue;
       }
       if (f.settled) continue;
+      if (asked.has(f.row.id)) this.#abort(f, "canceled");
       if (!f.lost && now - f.lastBeat >= f.row.leaseMs / 3) {
         try {
           const r = heartbeat(this.db, f.owner, now);
@@ -488,10 +518,14 @@ export class Supervisor {
         }
       }
       if (!f.aborted && now - f.start > f.row.timeoutMs) this.#abort(f, "timeout");
-      if (f.aborted && now - f.aborted.at > KILL_GRACE_MS && f.proc && !f.proc.killed) {
-        // The long executor is shared: killing it gives its other jobs back, quarantined.
-        f.proc.kill();
-      }
+      // A canceled job causes no more effects, so there is no hurry: in the shared executor it is only killed past its
+      // own time limit. It keeps its slot meanwhile.
+      const patient = f.aborted?.reason === "canceled" && f.slot === "normal";
+      const kill = patient
+        ? now - f.start > f.row.timeoutMs + KILL_GRACE_MS
+        : !!f.aborted && now - f.aborted.at > KILL_GRACE_MS;
+      // The long executor is shared: killing it gives its other jobs back, quarantined.
+      if (kill && f.proc && !f.proc.killed) f.proc.kill();
     }
   }
 

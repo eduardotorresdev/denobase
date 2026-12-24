@@ -67,7 +67,7 @@ export function backupRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
       }
       if (error) throw badRequest("An error occurred while validating the submitted data.", { name: error });
     } else name = backupName(ctx.settings.meta.appName, "pb_backup_");
-    await createBackup(ctx.queue, name);
+    await createBackup(ctx.queue, b, name);
     return c.body(null, 204);
   });
 

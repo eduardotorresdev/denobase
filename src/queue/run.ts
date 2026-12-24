@@ -5,13 +5,13 @@ import { parseTraceparent } from "../telemetry/propagation.ts";
 import { type Attrs, NOOP_SPAN, SpanKind } from "../telemetry/span.ts";
 import { runInSpan } from "../telemetry/tracer.ts";
 import type { App } from "../app.ts";
-import { fenceNow, installFence, type RunningJob, runUnder } from "./context.ts";
+import { setTimeout as sleep } from "node:timers/promises";
+import { assertNotCanceled, fenceNow, installFence, jobCanceled, type RunningJob, runUnder } from "./context.ts";
 import type { JobCtx, JobErrorCode, JobRow } from "./types.ts";
-import { errorToWire, fromWire, toWire } from "../services/wire.ts";
+import { errorToWire, fromWire } from "../services/wire.ts";
 
 export interface RunResult {
   ok: boolean;
-  result?: unknown;
   error?: string;
   code?: JobErrorCode;
   traceId?: string;
@@ -23,7 +23,8 @@ export interface RunEnv {
   app: App;
   /** The connection the fence renews on (the app's data db). */
   db: DatabaseSync;
-  signal: AbortSignal;
+  /** Its signal is ctx.signal; the run aborts it too, on finding a cancel. */
+  ac: AbortController;
   /** Thread label on the run's spans: executor, inline. */
   thread: string;
   /** False once the data dir was swapped under this process (§16 N6). */
@@ -42,6 +43,7 @@ export async function runJob(env: RunEnv, row: JobRow): Promise<RunResult> {
     return { ok: false, error: `job ${row.name} is not defined in this process`, code: "unknown_job" };
   }
   installFence();
+  const { signal } = env.ac;
   const attrs: Attrs = {};
   const ctx: JobCtx = {
     app,
@@ -50,7 +52,7 @@ export async function runJob(env: RunEnv, row: JobRow): Promise<RunResult> {
     payload: fromWire(row.payload),
     attempt: row.attempts,
     job: { id: row.id, name: row.name, queue: row.queue, schedule: row.schedule },
-    signal: env.signal,
+    signal,
     span: (name, at, fn) => {
       const s = childSpan(name, { attributes: { ...at, thread: env.thread } });
       return s ? runInSpan(s, fn) : Promise.resolve().then(() => fn(NOOP_SPAN));
@@ -58,6 +60,15 @@ export async function runJob(env: RunEnv, row: JobRow): Promise<RunResult> {
     record: (a) => Object.assign(attrs, a),
     internalDb: (which) => (which === "data" ? app.db : app.logs.db),
     fence: () => Promise.resolve(fenceNow(running)),
+    delay: async (ms) => {
+      assertNotCanceled(running);
+      await sleep(ms, undefined, { signal });
+    },
+    cancel: (reason) => {
+      running.canceled = reason;
+      assertNotCanceled(running);
+      throw jobCanceled(reason); // unreachable: tells the type checker it never returns
+    },
   };
   const running: RunningJob = {
     ctx,
@@ -66,31 +77,41 @@ export async function runJob(env: RunEnv, row: JobRow): Promise<RunResult> {
     guarded: new Set([app.db, app.logs.db]),
     calls: new Map(),
     sameFile: env.sameFile ?? (() => true),
+    ac: env.ac,
+    stop: new AbortController(),
   };
+  // The supervisor's cancel reaches what the gates have in flight.
+  const onAbort = () => {
+    if ((signal.reason as Error)?.message === "canceled") running.stop.abort(signal.reason);
+  };
+  signal.addEventListener("abort", onAbort);
   const root = startRoot(app, row, env.thread);
   const traceId = root.isRecording ? root.traceId : undefined;
   try {
-    const result = await runInSpan(root, async () => {
+    await runInSpan(root, async () => {
       // A run is an entry point: what other connections committed invalidates this process's caches.
       syncExternalCommits(app.db);
       return await runUnder(running, async () => {
-        const out = await def.fn(ctx as never);
-        if (env.signal.aborted) throw env.signal.reason ?? new Error("aborted");
-        return out;
+        await def.fn(ctx as never); // what it returns is thrown away: the state lives in the domain
+        // A handler that swallowed the refusal still ends as canceled.
+        if (running.canceled) throw jobCanceled(running.canceled);
+        if (signal.aborted) throw signal.reason ?? new Error("aborted");
       });
     }).finally(() => root.setAttributes(attrs));
-    return { ok: true, result: toWire(result), traceId };
+    return { ok: true, traceId };
   } catch (e) {
     const w = errorToWire(e);
     if (w.code === "lease_lost") return { ok: false, error: w.message, code: "handler", traceId, lost: true };
-    const reason = env.signal.aborted ? String((env.signal.reason as Error)?.message ?? env.signal.reason) : "";
+    const reason = signal.aborted ? String((signal.reason as Error)?.message ?? signal.reason) : "";
     const code: JobErrorCode = reason === "timeout"
       ? "timeout"
-      : reason === "canceled"
+      : reason === "canceled" || running.canceled
       ? "canceled_running"
       : "handler";
     return { ok: false, error: w.message || String(e), code, traceId };
   } finally {
+    running.done = true;
+    signal.removeEventListener("abort", onAbort);
     app.tracer.flush();
   }
 }

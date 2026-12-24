@@ -94,7 +94,7 @@ async function backedUp(e: Env, key: string, ms = 90_000): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     await Promise.race([
-      createBackup(e.app.queue, key),
+      createBackup(e.app.queue, e.app.backups!, key),
       new Promise<never>((_, rej) =>
         timer = setTimeout(() => {
           const rows = e.app.db.prepare(
@@ -539,7 +539,9 @@ Deno.test("a bare createApp on a file only enqueues; drain() is refused while no
     assertEquals(status(e, j.id), "pending");
     // No node: drain is the explicit opt-in, and run() runs only the job it asked for.
     const other = await bare.queue.enqueue("t_sleep", { ms: 10 });
-    assertEquals(await bare.queue.run("t_ok", { ms: 1 }), "ok");
+    const mine = await bare.queue.enqueue("t_ok", { ms: 1 });
+    await bare.queue.runHere(mine);
+    assertEquals(status(e, mine.id), "done");
     assertEquals([status(e, j.id), status(e, other.id)], ["pending", "pending"]);
     await bare.queue.drain();
     assertEquals([status(e, j.id), status(e, other.id)], ["done", "done"]);
@@ -632,7 +634,7 @@ Deno.test(
       const w = await e.app.queue.enqueue("t_heavy_wait", {});
       const d = await e.app.queue.enqueue("t_heavy_deaf", {});
       await until("both started", () => runs(e).filter((x) => x.job.endsWith(":start")).length === 2);
-      e.app.queue.cancel(w.id);
+      await e.app.queue.cancel(w.id);
       await until("canceled", done(e, w.id));
       assertEquals(status(e, w.id), "canceled");
       assert(runs(e).some((x) => x.job === `${w.id}:finally`), "the finally did not run");
@@ -705,7 +707,7 @@ Deno.test(
 
       await restoreBackup(e.app.queue, e.app.backups!, "b.zip");
       // The restore holds the backups key: no backup starts meanwhile, by any path.
-      await assertRejects(() => createBackup(e.app.queue, "c.zip"), Error, "another backup/restore");
+      await assertRejects(() => createBackup(e.app.queue, e.app.backups!, "c.zip"), Error, "another backup/restore");
       assertEquals((await exited(w1, "w1")).code, 75);
       await until("swapped", () => e.restored, 30_000);
       assert(fileId(`${e.dir}/data.db`) !== inode, "data.db was not swapped");
@@ -764,7 +766,7 @@ Deno.test("the serve's own scheduler tick enqueues a schedule at its time in met
 });
 
 Deno.test(
-  "a bare app's own run() renews its lease: a worker that comes up meanwhile does not run it again (B1)",
+  "a bare app's own runHere() renews its lease: a worker that comes up meanwhile does not run it again (B1)",
   opts,
   async () => {
     const e = await env();
@@ -772,7 +774,7 @@ Deno.test(
     try {
       await setup(bare);
       // 6 s of work under a 1.5 s lease.
-      const ran = bare.queue.run("t_write", { ms: 6_000 });
+      const ran = bare.queue.runHere(await bare.queue.enqueue("t_write", { ms: 6_000 }));
       await until("running", () => runs(e).length === 0 && bare.queue.list({ status: "running" }).items.length === 1);
       worker(e, "w1");
       await ran;
@@ -918,11 +920,56 @@ Deno.test({
       e.app.db.exec(`UPDATE _jobs SET status = 'done', finished = ${Date.now() - 120_000}`);
       worker(e, "keeper");
       await until("keeper up", live(e, "keeper"));
-      await e.app.queue.run("t_sleep", {}, { waitMs: 60_000 });
+      const last = await e.app.queue.enqueue("t_sleep", {});
+      // Gone from the queue or done: either way it ran, and the old rows were cut with it.
+      await until("ran", () => (e.app.queue.get(last.id)?.status ?? "done") === "done");
       assertEquals(e.app.db.prepare("SELECT COUNT(*) AS n FROM _jobs WHERE status = 'done'").get(), { n: 2 });
     } finally {
       Deno.env.delete("T_KEEP_DONE");
       await e.close();
     }
   },
+});
+
+const noted = (e: Env, job: string) => runs(e).some((x) => x.job === job);
+
+Deno.test("a canceled job writes nothing and ends canceled; its neighbour is not killed with it", opts, async () => {
+  const e = await env();
+  try {
+    worker(e, "w1");
+    await until("w1 up", live(e, "w1"));
+    // Longer than the old kill grace of 5 s.
+    const deaf = await e.app.queue.enqueue("t_deaf", { ms: 8_000 });
+    const neighbour = await e.app.queue.enqueue("t_sleep", { ms: 10_000 });
+    await until("started", () => noted(e, `${deaf.id}:start`));
+    await e.app.queue.cancel(deaf.id);
+    await until("canceled", () => status(e, deaf.id) === "canceled");
+    assert(noted(e, `${deaf.id}:refused`) && !noted(e, `${deaf.id}:wrote`));
+    await until("neighbour", () => status(e, neighbour.id) === "done");
+    assertEquals(e.app.queue.get(neighbour.id)!.attempts, 1);
+  } finally {
+    await e.close();
+  }
+});
+
+Deno.test("canceled, then its node stops or dies: it never runs again", opts, async () => {
+  for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+    const e = await env();
+    try {
+      const w1 = worker(e, "w1");
+      await until("w1 up", live(e, "w1"));
+      const j = await e.app.queue.enqueue("t_deaf", { ms: 120_000 });
+      await until("started", () => noted(e, `${j.id}:start`));
+      const pids = await family(w1.pid);
+      await e.app.queue.cancel(j.id);
+      if (signal === "SIGTERM") w1.kill(signal);
+      else for (const pid of pids) Deno.kill(pid, signal);
+      await exited(w1, "w1");
+      worker(e, "w2");
+      await until(`canceled after ${signal}`, () => status(e, j.id) === "canceled", 30_000);
+      assertEquals(runs(e).filter((x) => x.job === `${j.id}:start`).length, 1);
+    } finally {
+      await e.close();
+    }
+  }
 });

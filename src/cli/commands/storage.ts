@@ -99,7 +99,12 @@ async function migrate(
   const run = async (id: string) => {
     const tick = setInterval(() => console.log(line(mig.get(id)!)), 1_000);
     try {
-      await app.queue.run(FILES_MIGRATION_JOB, { id }, { dedupe: `files-migration:${id}` });
+      const ticket = await app.queue.enqueue(FILES_MIGRATION_JOB, { id }, { dedupe: `files-migration:${id}` });
+      await app.queue.runHere(ticket);
+      // With nodes up the one that holds the job runs it: follow the record until it ends or nobody holds it.
+      for (let m = mig.get(id)!; m.status === "running" && !m.stalled; m = mig.get(id)!) {
+        await new Promise((r) => setTimeout(r, 200));
+      }
     } catch (e) {
       console.error(`error: ${(e as Error).message}`);
     } finally {

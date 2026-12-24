@@ -40,12 +40,15 @@ with `createCli()`, adding or replacing commands with `cli.add`.
   manual path for CI and scripts.
 - Background work is one queue (`src/queue/`, `_jobs` in the data db): `app.queue.define` a job in the setup module
   (`createCli({ setup: URL })`, `defineSetup`), `schedule` it (a schedule only enqueues, never over a pending or running
-  run), `enqueue` it (inside a store tx it is part of it) or `run` it (waits). Jobs run in executor subprocesses claimed
-  by a supervisor (a thread of `serve`, or `worker` processes on the same file); `heavy` jobs (backup, files migration)
-  get a process each and never take a normal slot. Long services are `src/services/` (no queue in it):
-  `service<M>(name)`, `provide` on the serve (supervisord-like states, singleton lease, `/api/services`; the scheduler
-  is one). A call from another process is one direct request over the serve's Unix socket: no retry, nothing kept;
-  `service_unavailable` / `service_deadline` / `service_outcome_unknown` / `service_call_in_tx`. A service with an
+  run), `enqueue` it (inside a store tx it is part of it) or `cancel`/`cancelKey` it. Nobody waits for a job or reads
+  how it went: the state lives in the domain (a manual backup zips in a thread of its own). `key`/`onConflict` keep one
+  job per subject, `onDeath` names the job enqueued when one dies without saying so, and a canceled job causes no more
+  effects (db, services, publish, `fetch`; `shield` for one that must not be cut halfway). Jobs run in executor
+  subprocesses claimed by a supervisor (a thread of `serve`, or `worker` processes on the same file); `heavy` jobs
+  (backup, files migration) get a process each and never take a normal slot. Long services are `src/services/` (no queue
+  in it): `service<M>(name)`, `provide` on the serve (supervisord-like states, singleton lease, `/api/services`; the
+  scheduler is one). A call from another process is one direct request over the serve's Unix socket: no retry, nothing
+  kept; `service_unavailable` / `service_deadline` / `service_outcome_unknown` / `service_call_in_tx`. A service with an
   external effect deduplicates by `currentCall().idem` (the same on a job's retry). No `setTimeout` or thread of its own
   for background work: give it a job. In memory or a bare `createApp`, jobs run inline; tests `await app.queue.drain()`;
   process tests are in `src/queue/process_test.ts`.

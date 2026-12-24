@@ -3,7 +3,8 @@ import { assert, assertEquals, assertThrows } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import {
   ack,
-  cancelJob,
+  cancelById,
+  cancelByKey,
   claimById,
   claimJob,
   claimLocked,
@@ -71,7 +72,7 @@ Deno.test("dedupe keeps one pending or running job per key; a finished one frees
   const b = insertJob(d, job({ dedupe: "k" }), T);
   assertEquals([a.created, b.created, b.row.id], [true, false, a.row.id]);
   const r = take(d)!;
-  ack(d, own(r), 1, out, T);
+  ack(d, own(r), out, T);
   assert(insertJob(d, job({ dedupe: "k" }), T).created);
 });
 
@@ -81,11 +82,11 @@ Deno.test("heartbeat renews and reports a cancel; a stale lease token can renew,
   const r = take(d)!;
   assertEquals(heartbeat(d, own(r), T + 5_000), { cancel: false });
   assertEquals(getJob(d, r.id)!.leaseUntil, T + 15_000);
-  cancelJob(d, r.id, T + 6_000);
+  cancelById(d, r.id, T + 6_000);
   assertEquals(heartbeat(d, own(r), T + 6_000), { cancel: true });
   const stale = { id: r.id, leaseId: "other" };
   assertEquals(heartbeat(d, stale, T), null);
-  assertEquals(ack(d, stale, 1, out, T), false);
+  assertEquals(ack(d, stale, out, T), false);
   assertEquals(fence(d, stale, T), false);
 });
 
@@ -107,7 +108,7 @@ Deno.test("a lapsed lease is taken over as the next try, with the lost one on th
   assert(second.leaseId !== first.leaseId);
   assertEquals(getJob(d, first.id)!.history.map((h) => h.code), ["lease_expired"]);
   // The old owner's ack is refused.
-  assertEquals(ack(d, own(first), 1, out, T + 10_002), false);
+  assertEquals(ack(d, own(first), out, T + 10_002), false);
   // The second try lapses too: no try left, the sweep fails it.
   assertEquals(take(d, T + 30_000), null);
   const end = getJob(d, first.id)!;
@@ -157,18 +158,72 @@ Deno.test("release (an executor that never came up) spends no try and waits out 
   }
 });
 
-Deno.test("cancel: pending at once; running is flagged for its supervisor", () => {
+Deno.test("cancel: a waiting job is gone; a running one is flagged and frees its key", () => {
   const d = db();
-  const a = insertJob(d, job(), T).row;
-  insertJob(d, job(), T);
-  assertEquals(cancelJob(d, a.id, T)!.status, "canceled");
+  const a = insertJob(d, job({ dedupe: "a" }), T).row;
+  cancelById(d, a.id, T);
+  cancelById(d, a.id, T);
+  assertEquals(getJob(d, a.id), null);
+  insertJob(d, job({ dedupe: "k" }), T);
   const r = take(d)!;
-  const c = cancelJob(d, r.id, T)!;
-  assertEquals([c.status, c.cancel], ["running", true]);
+  cancelByKey(d, "k", T);
+  const c = getJob(d, r.id)!;
+  assertEquals([c.status, c.cancel, c.dedupe], ["running", true, null]);
+  assert(insertJob(d, job({ dedupe: "k" }), T).created);
   assertEquals(removeJob(d, r.id), "running");
-  assert(nack(d, own(r), "Canceled.", "canceled_running", out, T, { final: true, status: "canceled" }));
+  assert(nack(d, own(r), "Canceled.", "handler", out, T));
+  const end = getJob(d, r.id)!;
+  assertEquals([end.status, end.errorCode], ["canceled", "canceled_running"]);
+  cancelById(d, r.id, T);
   assertEquals(getJob(d, r.id)!.status, "canceled");
-  assert(removeJob(d, r.id));
+});
+
+Deno.test("canceling a running backup keeps its key, so a restore waits for it to end", () => {
+  const d = db();
+  insertJob(d, job({ dedupe: "backups" }), T);
+  const r = take(d)!;
+  cancelById(d, r.id, T);
+  assertEquals(holdKey(d, "backups", "restore", "n1", 1_000, T), null);
+  nack(d, own(r), "Canceled.", "canceled_running", out, T);
+  assert(holdKey(d, "backups", "restore", "n1", 1_000, T));
+});
+
+Deno.test("a job enqueuing over its own key keeps running", () => {
+  const d = db();
+  insertJob(d, job({ dedupe: "k" }), T);
+  const r = take(d)!;
+  cancelByKey(d, "k", T, r.id);
+  const c = getJob(d, r.id)!;
+  assertEquals([c.status, c.cancel, c.dedupe], ["running", false, null]);
+});
+
+Deno.test("a canceled job never goes back to pending: nack, give-back, failed launch and lapsed lease", () => {
+  const ways: ((d: DatabaseSync, o: Owner) => void)[] = [
+    (d, o) => nack(d, o, "boom", "handler", out, T),
+    (d, o) => requeue(d, o, "deploy", out, T, false, true),
+    (d, o) => release(d, o, "broken setup", out, T, 0),
+    (d) => assertEquals(take(d, T + 20_000), null),
+  ];
+  for (const way of ways) {
+    const d = db();
+    insertJob(d, job(), T);
+    const r = take(d)!;
+    cancelById(d, r.id, T);
+    way(d, own(r));
+    const end = getJob(d, r.id)!;
+    assertEquals([end.status, end.errorCode], ["canceled", "canceled_running"]);
+  }
+});
+
+Deno.test("onDeath gets the payload plus deadJob; a payload that is not an object goes whole", () => {
+  for (const [payload, told] of [[{ a: 1 }, { a: 1 }], [[1, 2], { payload: [1, 2] }], [undefined, {}]]) {
+    const d = db();
+    insertJob(d, job({ maxAttempts: 1, payload }), T);
+    const r = take(d)!;
+    nack(d, own(r), "died", "crashed", out, T, { deaths: () => job({ name: "told" }) });
+    const row = d.prepare(`SELECT payload FROM _jobs WHERE name = 'told'`).get() as { payload: string };
+    assertEquals(JSON.parse(row.payload), { ...told as object, deadJob: r.id });
+  }
 });
 
 Deno.test("retry starts a failed job over; a key taken meanwhile is a Conflict", () => {

@@ -1,3 +1,4 @@
+import { assertNotCanceled, liveJob } from "../queue/context.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { ApiError } from "../core/errors.ts";
 import { inAnyTransaction } from "../core/db.ts";
@@ -561,6 +562,8 @@ export class ServiceManager {
     so: ServiceOptions<Methods>,
     co: CallOptions,
   ): Promise<unknown> {
+    const running = liveJob();
+    if (running) assertNotCanceled(running);
     const idem = await this.#key(name, method, args, so, co);
     if (this.local(name)) return await this.execute(name, method, args, idem);
     if (inAnyTransaction()) {

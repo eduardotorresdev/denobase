@@ -86,6 +86,7 @@ export async function loadSetup(app: App): Promise<void> {
   setupLoaded.add(app);
   const mod = await import(app.setup);
   if (typeof mod.default === "function") await (mod.default as Setup)(app);
+  app.queue.checkDefinitions();
 }
 
 /**
@@ -192,8 +193,8 @@ export function createApp(opts: AppOptions): App {
     storage: files,
     s3: () => settings.s3,
     launch: async (id) => {
-      const row = await queue.enqueue(FILES_MIGRATION_JOB, { id }, { dedupe: `files-migration:${id}` });
-      if (!queue.distributed) await queue.wait(row.id);
+      await queue.enqueue(FILES_MIGRATION_JOB, { id }, { dedupe: `files-migration:${id}` });
+      if (!queue.distributed) await queue.drain();
     },
     owned: (id) =>
       !!db.prepare(`SELECT 1 FROM _jobs WHERE dedupe = ? AND status IN ('pending', 'running')`).get(
