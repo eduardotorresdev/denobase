@@ -117,7 +117,7 @@ export async function serve(
   // The queue's supervisor thread, always (--no-worker only leaves normal/heavy to `worker` processes).
   // A restore that died with its serve left its row holding the backups key: freed at boot (B5).
   freeOrphanRestore(app.queue, app.backups?.dataDir);
-  const queue = await startServeQueue(app, {
+  await startServeQueue(app, {
     concurrency: opts.concurrency ?? workerEnvConcurrency(),
     storageDir: `${dataDir}/storage`,
     dataDir: own ?? undefined,
@@ -137,9 +137,6 @@ export async function serve(
       })();
     },
   });
-  app.onTerminate(() => queue.stop());
-  // Calls from workers and executors to this serve's services arrive on a socket in pb_data (§18).
-  if (own) app.services.listen(own);
   queueUp.resolve();
   await server.finished;
   // Leaving for a restore: the exit (75) is on its way; returning would let the caller exit 0 first.

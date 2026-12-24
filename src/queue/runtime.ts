@@ -38,7 +38,7 @@ export function nodeId(kind: string): string {
  * normal/heavy to other nodes), kept current with the schedules and timezone of this app; the main thread publishes the
  * outbox's topics.
  */
-export async function startServeQueue(app: App, o: ServeQueueOptions = {}): Promise<{ stop(): Promise<void> }> {
+export async function startServeQueue(app: App, o: ServeQueueOptions = {}): Promise<void> {
   const data = dbPath(app.db), aux = dbPath(app.logs.db);
   if (!data || !aux) throw new Error("the queue runtime needs file dbs");
   const concurrency = {
@@ -101,6 +101,10 @@ export async function startServeQueue(app: App, o: ServeQueueOptions = {}): Prom
     app.queue.onSchedulesChange(() => post({ t: "state", state: state() })),
     app.queue.onWake(() => post({ t: "wake" })),
   ];
+  // A job already due is claimed as soon as the thread is up, and may call a service of this serve: the socket is open
+  // and the services are up before that.
+  if (o.dataDir) app.services.listen(o.dataDir);
+  await app.services.settled();
   post({
     t: "init",
     opts: {
@@ -132,14 +136,13 @@ export async function startServeQueue(app: App, o: ServeQueueOptions = {}): Prom
     },
     status: () => ({ schedules: app.queue.schedules().length }),
   }, { singleton: false, startSecs: 0 });
-  return {
-    stop: async () => {
-      clearInterval(tz);
-      for (const off of offs) off();
-      const grace = stopGraceMs(10_000);
-      post({ t: "stop", graceMs: grace });
-      await Promise.race([done, new Promise((r) => setTimeout(r, grace + 5_000))]);
-      worker.terminate();
-    },
+  // app.terminate() runs it before the services close: a job still running may call one.
+  app.queue.stopRuntime = async () => {
+    clearInterval(tz);
+    for (const off of offs) off();
+    const grace = stopGraceMs(10_000);
+    post({ t: "stop", graceMs: grace });
+    await Promise.race([done, new Promise((r) => setTimeout(r, grace + 5_000))]);
+    worker.terminate();
   };
 }

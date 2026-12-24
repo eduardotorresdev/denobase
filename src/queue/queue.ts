@@ -463,6 +463,9 @@ export class Queue {
     }
   }
 
+  /** Set by a serve: stops its supervisor, waiting for the running jobs. */
+  stopRuntime?: () => Promise<void>;
+
   close(): void {
     this.#closed = true;
   }

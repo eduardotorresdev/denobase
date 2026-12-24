@@ -248,6 +248,8 @@ export function createApp(opts: AppOptions): App {
   const terminate = () =>
     terminated ??= (async () => {
       queue.close();
+      // Before the services: the running jobs end with their calls still answered.
+      await queue.stopRuntime?.().catch((err) => console.error("queue stop:", err));
       await services.close();
       await mcp.close();
       stopSharing();
