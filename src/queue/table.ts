@@ -267,7 +267,45 @@ export interface Outcome {
   traceId?: string;
 }
 
-export function ack(db: DatabaseSync, o: Owner, result: unknown, out: Outcome, now: number): boolean {
+export function ack(
+  db: DatabaseSync,
+  o: Owner,
+  result: unknown,
+  out: Outcome,
+  now: number,
+  keepDone?: number,
+): boolean {
+  if (keepDone === undefined) return markDone(db, o, result, out, now);
+  // Done and dropped in one write: a crash in between would neither lose the mark nor run the job again.
+  db.exec("SAVEPOINT ack");
+  try {
+    const owned = markDone(db, o, result, out, now);
+    if (owned) dropDone(db, keepDone, now);
+    db.exec("RELEASE ack");
+    return owned;
+  } catch (e) {
+    db.exec("ROLLBACK TO ack; RELEASE ack");
+    throw e;
+  }
+}
+
+/** Done jobs younger than this are kept past keepDone: a `run` waiting for one still has to read its result. */
+const KEEP_DONE_GRACE_MS = 60_000;
+
+/**
+ * Keeps the newest `keepDone` done jobs of the whole queue, dropping at most 500 a time. A job with an idem stays:
+ * the key lives on its row. It walks _jobs_finished from the newest, so the failed ones are never read.
+ */
+function dropDone(db: DatabaseSync, keepDone: number, now: number): void {
+  prepared(
+    db,
+    `DELETE FROM _jobs WHERE id IN (
+       SELECT id FROM _jobs WHERE status = 'done' AND idem IS NULL ORDER BY finished DESC LIMIT 500 OFFSET ?)
+     AND finished < ?`,
+  ).run(keepDone, now - KEEP_DONE_GRACE_MS);
+}
+
+function markDone(db: DatabaseSync, o: Owner, result: unknown, out: Outcome, now: number): boolean {
   const h = attempt({ n: undefined, node: out.node, start: out.start, end: now, ok: true, traceId: out.traceId });
   return db.prepare(
     `UPDATE _jobs SET status = 'done', result = ?, error = '', errorCode = '', finished = ?, updated = ?,
@@ -452,6 +490,22 @@ export function scheduleDay(db: DatabaseSync, schedule: string, since: number) {
   return { runs: Number(r.n), failed: Number(r.f) };
 }
 
+/**
+ * With keepDone the good runs of a schedule are dropped, so its newest row may be an old failure it already recovered
+ * from. The slot it last took says so: later than every finished row and nothing pending or running, that run went
+ * well. Returns that time, or null when the rows speak for themselves.
+ */
+export function goodSlot(db: DatabaseSync, schedule: string): number | null {
+  const r = prepared(
+    db,
+    `SELECT lastSlot AS at FROM _queue_schedules s WHERE id = ?
+       AND lastSlot > COALESCE((SELECT MAX(finished) FROM _jobs
+         WHERE schedule = s.id AND status IN ('done', 'failed')), 0)
+       AND NOT EXISTS (SELECT 1 FROM _jobs WHERE schedule = s.id AND status IN ('pending', 'running'))`,
+  ).get(schedule) as { at: number } | undefined;
+  return r ? Number(r.at) : null;
+}
+
 /** The numbers of /api/queue/health, per queue. */
 export function queueStats(db: DatabaseSync, now: number) {
   const out: Record<string, Record<string, number | null>> = {};
@@ -525,6 +579,8 @@ export interface Retention {
   doneDays: number;
   /** Failed and canceled; default 30 days. */
   failedDays: number;
+  /** Also keep only the newest of the done jobs, dropped as each one ends; unset, only the days count. */
+  keepDone?: number;
 }
 
 export const DEFAULT_RETENTION: Retention = { doneDays: 7, failedDays: 30 };

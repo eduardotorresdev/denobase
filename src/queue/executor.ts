@@ -3,6 +3,7 @@
  * supervisor hands it, never claiming anything itself. `normal` lives long and runs several jobs at once; `heavy` runs
  * one and exits (a kill is real, its memory its own); `list` prints the catalog of handlers and exits.
  */
+import type { QueueOptions } from "./queue.ts";
 import { openDb } from "../core/db.ts";
 import { onRecordEvent } from "../engine/events.ts";
 import { selectRow } from "../store/sqlite.ts";
@@ -76,7 +77,11 @@ function watchParent(): void {
   new Worker(`data:application/javascript,${encodeURIComponent(src)}`, { type: "module" });
 }
 
-export async function runExecutor(a: ExecutorArgs, setup?: URL | string): Promise<number> {
+export async function runExecutor(
+  a: ExecutorArgs,
+  setup?: URL | string,
+  queue?: QueueOptions,
+): Promise<number> {
   divertConsole();
   markExecutor();
   const app = createApp({
@@ -87,6 +92,7 @@ export async function runExecutor(a: ExecutorArgs, setup?: URL | string): Promis
     adminUiDir: false,
     role: "executor",
     setup: setup ?? a.setup,
+    queue,
   });
   try {
     await loadSetup(app);
@@ -108,7 +114,8 @@ export async function runExecutor(a: ExecutorArgs, setup?: URL | string): Promis
     const ac = new AbortController();
     const entry: Entry = { ac, done: Promise.resolve() };
     entry.done = (async () => {
-      const r = await runJob({ app, db: app.db, signal: ac.signal, thread: "executor", sameFile }, m.job);
+      const ran = await runJob({ app, db: app.db, signal: ac.signal, thread: "executor", sameFile }, m.job);
+      const r = { ...ran, keepDone: app.queue.retention.keepDone };
       // A rejection nobody caught while it ran fails it, even when its handler returned (R6).
       if (entry.suspect) send({ t: "done", id: m.job.id, leaseId: m.job.leaseId!, ...r, suspect: entry.suspect });
       else if (r.ok && entry.failed) {

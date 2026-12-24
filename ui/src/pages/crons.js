@@ -63,7 +63,8 @@ export function render(_route) {
 
   function row(job) {
     const next = nextRun(job.expression, new Date(data.now));
-    const last = job.jobs[0];
+    // With retention.keepDone a good run leaves no row: goodAt says it happened after the newest one.
+    const last = job.goodAt ? { status: "done", finished: job.goodAt } : job.jobs[0];
     return [
       t.tr(
         { rid: job.id, className: "clickable", onclick: () => (data.open[job.id] = !data.open[job.id]) },
@@ -103,9 +104,11 @@ export function render(_route) {
             : t.span({ className: "muted", textContent: "—" }),
         ),
         t.td({
-          title: `${job.runs24h} runs in the last 24h, ${job.failed24h} failed`,
+          title: job.runs24h === null
+            ? `${job.failed24h} failed in the last 24h`
+            : `${job.runs24h} runs in the last 24h, ${job.failed24h} failed`,
           className: job.failed24h ? "text-danger" : "",
-          textContent: `${job.runs24h} / ${job.failed24h}`,
+          textContent: job.runs24h === null ? `${job.failed24h} failed` : `${job.runs24h} / ${job.failed24h}`,
         }),
         t.td(
           { className: "actions" },
@@ -169,7 +172,7 @@ export function render(_route) {
                 t.th({ textContent: "Expression" }),
                 t.th({ textContent: "Next run", title: tzTip() }),
                 t.th({ textContent: "Last" }),
-                t.th({ textContent: "24h", title: "runs / failed" }),
+                t.th({ textContent: "24h", title: "runs / failed, or failed only" }),
                 t.th({}),
               ),
             ),
