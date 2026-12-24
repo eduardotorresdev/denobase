@@ -8,11 +8,10 @@ import type { App } from "../app.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 import { assertNotCanceled, fenceNow, installFence, jobCanceled, type RunningJob, runUnder } from "./context.ts";
 import type { JobCtx, JobErrorCode, JobRow } from "./types.ts";
-import { errorToWire, fromWire, toWire } from "../services/wire.ts";
+import { errorToWire, fromWire } from "../services/wire.ts";
 
 export interface RunResult {
   ok: boolean;
-  result?: unknown;
   error?: string;
   code?: JobErrorCode;
   traceId?: string;
@@ -89,18 +88,17 @@ export async function runJob(env: RunEnv, row: JobRow): Promise<RunResult> {
   const root = startRoot(app, row, env.thread);
   const traceId = root.isRecording ? root.traceId : undefined;
   try {
-    const result = await runInSpan(root, async () => {
+    await runInSpan(root, async () => {
       // A run is an entry point: what other connections committed invalidates this process's caches.
       syncExternalCommits(app.db);
       return await runUnder(running, async () => {
-        const out = await def.fn(ctx as never);
+        await def.fn(ctx as never); // what it returns is thrown away: the state lives in the domain
         // A handler that swallowed the refusal still ends as canceled.
         if (running.canceled) throw jobCanceled(running.canceled);
         if (signal.aborted) throw signal.reason ?? new Error("aborted");
-        return out;
       });
     }).finally(() => root.setAttributes(attrs));
-    return { ok: true, result: toWire(result), traceId };
+    return { ok: true, traceId };
   } catch (e) {
     const w = errorToWire(e);
     if (w.code === "lease_lost") return { ok: false, error: w.message, code: "handler", traceId, lost: true };

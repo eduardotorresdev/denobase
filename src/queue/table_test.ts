@@ -72,7 +72,7 @@ Deno.test("dedupe keeps one pending or running job per key; a finished one frees
   const b = insertJob(d, job({ dedupe: "k" }), T);
   assertEquals([a.created, b.created, b.row.id], [true, false, a.row.id]);
   const r = take(d)!;
-  ack(d, own(r), 1, out, T);
+  ack(d, own(r), out, T);
   assert(insertJob(d, job({ dedupe: "k" }), T).created);
 });
 
@@ -86,7 +86,7 @@ Deno.test("heartbeat renews and reports a cancel; a stale lease token can renew,
   assertEquals(heartbeat(d, own(r), T + 6_000), { cancel: true });
   const stale = { id: r.id, leaseId: "other" };
   assertEquals(heartbeat(d, stale, T), null);
-  assertEquals(ack(d, stale, 1, out, T), false);
+  assertEquals(ack(d, stale, out, T), false);
   assertEquals(fence(d, stale, T), false);
 });
 
@@ -108,7 +108,7 @@ Deno.test("a lapsed lease is taken over as the next try, with the lost one on th
   assert(second.leaseId !== first.leaseId);
   assertEquals(getJob(d, first.id)!.history.map((h) => h.code), ["lease_expired"]);
   // The old owner's ack is refused.
-  assertEquals(ack(d, own(first), 1, out, T + 10_002), false);
+  assertEquals(ack(d, own(first), out, T + 10_002), false);
   // The second try lapses too: no try left, the sweep fails it.
   assertEquals(take(d, T + 30_000), null);
   const end = getJob(d, first.id)!;

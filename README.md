@@ -88,8 +88,8 @@ remove).
   under your orchestrator's stop timeout: a process killed before that leaves its jobs to lapse, and the lapse spends a
   try.
 - An in-memory db runs jobs inline after the commit. A bare `createApp` on a db file (a script) only enqueues: nodes run
-  the jobs. Consuming there is explicit: `app.queue.drain()` (refused while a node is live), or `app.queue.run()` of its
-  own job when no node is up. Tests call `app.queue.drain()`.
+  the jobs. Consuming there is explicit: `app.queue.drain()` (refused while a node is live), or `app.queue.runHere()` of
+  its own job when no node is up. Tests call `app.queue.drain()`.
 - A worker refuses to start with pending migrations, and exits with 75 while a backup is restored (let your process
   manager restart it).
 
@@ -184,7 +184,7 @@ await req.store.tx(async (tx) => {
 | `cron.addJob(id, expr, { module })` / `cron.addTask(id, expr, module)`    | `define(name, fn, { queue: "heavy" })` + `schedule`                                               |
 | `cron.add(id, expr, fn)` (main thread)                                    | removed with `app.cron`: scheduled work is a job, main-thread work a long service                 |
 | `cron.jobs()` / `cron.get(id).run("manual")` / `job.running`              | `app.queue.schedules()` / `app.queue.runNow(id)` / the schedule's last job (`app.queue.list`)     |
-| `runTask(module, input)` / `app.jobs.run(spec, input)`                    | `app.queue.run(name, payload)` (waits) or `app.queue.enqueue` (does not)                          |
+| `runTask(module, input)` / `app.jobs.run(spec, input)`                    | `app.queue.enqueue(name, payload)` (nothing waits for a job)                                      |
 | `onMain(name, fn)` / `app.jobs.operation(name, fn)` / `ctx.call(name, …)` | `const s = service<M>(name)`; `s.provide(app, impl)` on the serve; `s.method(…)` from anywhere    |
 | `ctx.input`                                                               | `ctx.payload`                                                                                     |
 | `ctx.inWorker` / `inJobWorker()`                                          | removed; `currentJob()` says whether a job runs                                                   |

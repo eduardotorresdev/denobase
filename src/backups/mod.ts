@@ -15,7 +15,7 @@ import type { JobCtx } from "../queue/types.ts";
 export { isZip } from "./archive.ts";
 export { backupName, validKey } from "./name.ts";
 export type { BackupInfo } from "./store.ts";
-export { autoBackups, BACKUP_JOB, backupJobs, BACKUPS_KEY, RESTORE_JOB } from "./auto.ts";
+export { autoBackups, BACKUP_JOB, backupJobs, BACKUPS_KEY, MANUAL_BACKUP, RESTORE_JOB } from "./auto.ts";
 
 /**
  * PB-style backups over pb_data, zips kept in pb_data/backups or in the bucket settings.backups.s3 names (`use`, run
@@ -75,8 +75,9 @@ export class Backups {
   }
 
   /**
-   * Zips pb_data into `key` here (the heavy executor running the backup job); `prune` then keeps the newest maxKeep
-   * zips with that prefix. Callers go through the queue (BACKUP_JOB), which keeps it to one at a time.
+   * Zips pb_data into `key`: here when a job runs it (`ctx`, the heavy executor), else in a thread of its own (a
+   * manual backup, on the serve). `prune` then keeps the newest maxKeep zips with that prefix. Callers hold the
+   * `backups` key, which keeps it to one at a time.
    */
   async create(
     key: string,
@@ -101,7 +102,8 @@ export class Backups {
       includeStorage: this.#filesLocal,
       prune,
     };
-    await archiveTask(input, ctx);
+    if (ctx) await archiveTask(input, ctx);
+    else await runTask(new URL("./tasks/archive.ts", import.meta.url), input);
   }
 
   /**

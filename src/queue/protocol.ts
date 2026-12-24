@@ -25,7 +25,6 @@ export type FromExecutor =
     id: string;
     leaseId: string;
     ok: boolean;
-    result?: unknown;
     error?: string;
     code?: JobErrorCode;
     traceId?: string;

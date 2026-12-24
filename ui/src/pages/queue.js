@@ -278,7 +278,6 @@ export async function openJob(id, onchange) {
     ),
     t.div({ className: "card-title", textContent: "Payload" }),
     jsonView(j.payload),
-    j.result != null ? [t.div({ className: "card-title", textContent: "Result" }), jsonView(j.result)] : null,
     j.history?.length
       ? [
         t.div(

@@ -3,7 +3,7 @@ import { Proc } from "./supervisor.ts";
 import { encode, type FromExecutor } from "./protocol.ts";
 
 const PROTOCOL = JSON.stringify(new URL("./protocol.ts", import.meta.url).href);
-const DONE: FromExecutor = { t: "done", id: "j", leaseId: "l", ok: true, result: null };
+const DONE: FromExecutor = { t: "done", id: "j", leaseId: "l", ok: true };
 
 /**
  * Runs a fake executor (`body` after it sends ready) and returns how it ended (exit code, or the signal) and what the

@@ -84,11 +84,12 @@ export function ensureJobsTable(db: DatabaseSync): void {
 export const HISTORY_MAX = 50;
 
 const BOOL = new Set(["cancel", "isolate", "sensitive"]);
-const JSON_COLS = new Set(["payload", "result"]);
+const JSON_COLS = new Set(["payload"]);
 
 export function toRow(r: Record<string, unknown>): JobRow {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(r)) {
+    if (k === "result") continue; // the column stays, unused: no migration
     if (BOOL.has(k)) out[k] = v === 1 || v === 1n;
     else if (JSON_COLS.has(k)) out[k] = v === null || v === undefined ? null : JSON.parse(String(v));
     else if (k === "history") out[k] = JSON.parse(String(v ?? "[]"));
@@ -327,17 +328,16 @@ export interface Outcome {
 export function ack(
   db: DatabaseSync,
   o: Owner,
-  result: unknown,
   out: Outcome,
   now: number,
   keepDone?: number,
 ): boolean {
-  if (keepDone === undefined) return markDone(db, o, result, out, now);
+  if (keepDone === undefined) return markDone(db, o, out, now);
   // Done and dropped in one write: a crash in between would neither lose the mark nor run the job again.
   db.exec("SAVEPOINT ack");
   try {
-    const owned = markDone(db, o, result, out, now);
-    if (owned) dropDone(db, keepDone, now);
+    const owned = markDone(db, o, out, now);
+    if (owned) dropDone(db, keepDone);
     db.exec("RELEASE ack");
     return owned;
   } catch (e) {
@@ -346,21 +346,18 @@ export function ack(
   }
 }
 
-/** Done jobs younger than this are kept past keepDone: a `run` waiting for one still has to read its result. */
-const KEEP_DONE_GRACE_MS = 60_000;
-
 /**
  * Keeps the newest `keepDone` done jobs of the whole queue, dropping at most 500 a time. A job with an idem stays:
  * the key lives on its row. It walks _jobs_finished from the newest, so the failed ones are never read. A dropped run
  * of a schedule leaves its time in lastGood (creating the row, for one run by hand before its first slot).
  */
-function dropDone(db: DatabaseSync, keepDone: number, now: number): void {
+function dropDone(db: DatabaseSync, keepDone: number): void {
   const dropped = prepared(
     db,
     `DELETE FROM _jobs WHERE id IN (
        SELECT id FROM _jobs WHERE status = 'done' AND idem IS NULL ORDER BY finished DESC LIMIT 500 OFFSET ?)
-     AND finished < ? RETURNING schedule, finished`,
-  ).all(keepDone, now - KEEP_DONE_GRACE_MS) as { schedule: string | null; finished: number }[];
+     RETURNING schedule, finished`,
+  ).all(keepDone) as { schedule: string | null; finished: number }[];
   for (const r of dropped) {
     if (r.schedule === null) continue;
     prepared(
@@ -371,14 +368,14 @@ function dropDone(db: DatabaseSync, keepDone: number, now: number): void {
   }
 }
 
-function markDone(db: DatabaseSync, o: Owner, result: unknown, out: Outcome, now: number): boolean {
+function markDone(db: DatabaseSync, o: Owner, out: Outcome, now: number): boolean {
   const h = attempt({ n: undefined, node: out.node, start: out.start, end: now, ok: true, traceId: out.traceId });
   return db.prepare(
-    `UPDATE _jobs SET status = 'done', result = ?, error = '', errorCode = '', finished = ?, updated = ?,
+    `UPDATE _jobs SET status = 'done', error = '', errorCode = '', finished = ?, updated = ?,
        leaseUntil = NULL, isolate = 0, traceId = COALESCE(?, traceId),
        history = json_insert(history, '$[#]', json_set(json(?), '$.n', attempts))
      WHERE id = ? AND leaseId = ? AND status = 'running'`,
-  ).run(json(result) ?? "null", now, now, out.traceId ?? null, h, o.id, o.leaseId).changes > 0;
+  ).run(now, now, out.traceId ?? null, h, o.id, o.leaseId).changes > 0;
 }
 
 /**
@@ -723,13 +720,35 @@ export function sweepRestored(db: DatabaseSync, now: number): void {
  * enqueues them (POST, runNow, the scheduler). Null when the key is taken. The lease lapses on its own if the holder
  * dies: the claim's sweep ends it as lease_expired.
  */
-export function holdKey(db: DatabaseSync, key: string, name: string, node: string, ttlMs: number, now: number) {
+export function holdKey(
+  db: DatabaseSync,
+  key: string,
+  name: string,
+  node: string,
+  ttlMs: number,
+  now: number,
+  payload: unknown = null,
+) {
   const r = db.prepare(
     `INSERT INTO _jobs (id, queue, name, payload, status, runAt, attempts, maxAttempts, backoffMs, timeoutMs, leaseMs,
        leaseId, leaseUntil, node, dedupe, started, created, updated)
-     VALUES (?, 'heavy', ?, 'null', 'running', ?, 1, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     VALUES (?, 'heavy', ?, ?, 'running', ?, 1, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT DO NOTHING RETURNING *`,
-  ).get(newId(), name, now, ttlMs, ttlMs, crypto.randomUUID(), now + ttlMs, node, key, now, now, now) as
+  ).get(
+    newId(),
+    name,
+    JSON.stringify(payload),
+    now,
+    ttlMs,
+    ttlMs,
+    crypto.randomUUID(),
+    now + ttlMs,
+    node,
+    key,
+    now,
+    now,
+    now,
+  ) as
     | Record<string, unknown>
     | undefined;
   return r ? toRow(r) : null;

@@ -47,7 +47,7 @@ import type {
   Ticket,
 } from "./types.ts";
 import { toWire } from "../services/wire.ts";
-import { RESTORE_JOB } from "../backups/auto.ts";
+import { MANUAL_BACKUP, RESTORE_JOB } from "../backups/auto.ts";
 
 /** A page of jobs (`list`). */
 export interface JobPage {
@@ -136,7 +136,7 @@ export class Queue {
 
   /**
    * A bare createApp on a file (a script, a test): it only enqueues (R3). Consuming is explicit: drain(), refused
-   * while nodes are live, or run() of its own job when no node is.
+   * while nodes are live, or runHere() of its own job when no node is.
    */
   get bare(): boolean {
     return this.distributed && (this.deps.role?.() ?? "app") === "app";
@@ -162,6 +162,16 @@ export class Queue {
         onDeath: opts.onDeath,
       },
     });
+  }
+
+  /** After the setup, when every job is defined: a name that points nowhere fails the boot, not the death. */
+  checkDefinitions(): void {
+    for (const d of this.#defs.values()) {
+      const next = d.opts.onDeath;
+      if (next !== undefined && !this.#defs.has(next)) {
+        throw new Error(`queue.define: job ${d.name} has onDeath "${next}", which no job defines`);
+      }
+    }
   }
 
   /** What to enqueue when a job of this name dies, with the onDeath job's own defaults. */
@@ -325,55 +335,24 @@ export class Queue {
     if (!this.distributed && !this.#closed) this.#kick();
   }
 
-  // --- waiting -------------------------------------------------------------------------------------------------
+  // --- running here --------------------------------------------------------------------------------------------
 
   /**
-   * Enqueues and waits for the end; resolves with the result, rejects with the job's error. Fails fast with
-   * `queue_unavailable` when no live node consumes the job's queue.
+   * For a process that enqueued work it cannot leave behind (the CLI): with no node up it runs that job here, and
+   * comes back when it ended, saying nothing of how. With nodes up they run it; fails with `queue_unavailable` when
+   * none of them does.
    */
-  async run(
-    name: string,
-    payload?: unknown,
-    opts: EnqueueOptions & { waitMs?: number; exclusive?: boolean } = {},
-  ): Promise<unknown> {
-    const queue = this.#defs.get(name)?.opts.queue ?? "normal";
-    // A bare app with no node up runs the job it asked for itself (and only that one).
+  async runHere(ticket: Ticket): Promise<void> {
+    const db = this.deps.db;
+    if (!this.distributed) return await this.drain();
     if (this.bare && !this.#liveNodes()) {
-      const { row, created } = await this.enqueued(name, payload, opts);
-      if (!created && opts.exclusive) {
-        throw stableError(409, "queue_dedupe_taken", "Another job with the same key is pending or running.");
-      }
-      const db = this.deps.db;
-      const mine = await tx(db, () => claimById(db, row.id, "inline", Date.now()));
+      const mine = await tx(db, () => claimById(db, ticket.id, "inline", Date.now()));
       if (mine) await this.#runRow(mine, Date.now(), false);
-      const end = await this.wait(row.id, opts.waitMs);
-      if (end.status === "done") return end.result;
-      throw new ApiError(500, end.error || `job ${name} ${end.status}`, {}, end.errorCode || "job_failed");
+      return;
     }
-    if (this.distributed && !liveConsumer(this.deps.aux, queue, name, Date.now())) {
-      throw new ApiError(503, `No worker consumes the ${queue} queue for ${name}.`, {}, "queue_unavailable");
-    }
-    const { row, created } = await this.enqueued(name, payload, opts);
-    // exclusive: the dedupe key taken by another job is a refusal, not a wait on that one.
-    if (!created && opts.exclusive) {
-      throw stableError(409, "queue_dedupe_taken", "Another job with the same key is pending or running.");
-    }
-    const end = await this.wait(row.id, opts.waitMs);
-    if (end.status === "done") return end.result;
-    throw new ApiError(500, end.error || `job ${name} ${end.status}`, {}, end.errorCode || "job_failed");
-  }
-
-  /** Resolves once job id is done, failed or canceled. */
-  async wait(id: string, waitMs = 24 * 3_600_000): Promise<JobRow> {
-    const until = Date.now() + waitMs;
-    for (;;) {
-      // Inline, a job waiting on another runs it nested: the pump is busy running the caller.
-      if (!this.distributed) await (runningJob() ? this.#runDue(Date.now()) : this.drain());
-      const j = getJob(this.deps.db, id);
-      if (!j) throw notFound("The job was removed.");
-      if (j.status === "done" || j.status === "failed" || j.status === "canceled") return j;
-      if (Date.now() > until) throw new ApiError(504, "Timed out waiting for the job.", {}, "queue_wait_timeout");
-      await new Promise((r) => setTimeout(r, this.distributed ? 50 : 10));
+    const job = getJob(db, ticket.id);
+    if (job && !liveConsumer(this.deps.aux, job.queue, job.name, Date.now())) {
+      throw new ApiError(503, `No worker consumes the ${job.queue} queue for ${job.name}.`, {}, "queue_unavailable");
     }
   }
 
@@ -469,19 +448,17 @@ export class Queue {
       await tx(
         db,
         () =>
-          r.ok
-            ? ack(db, o, r.result, { node: "inline", start, traceId: r.traceId }, end, this.retention.keepDone)
-            : nack(
-              db,
-              o,
-              r.error ?? "failed",
-              r.code ?? "handler",
-              { node: "inline", start, traceId: r.traceId },
-              end,
-              {
-                final: r.code === "unknown_job",
-              },
-            ),
+          r.ok ? ack(db, o, { node: "inline", start, traceId: r.traceId }, end, this.retention.keepDone) : nack(
+            db,
+            o,
+            r.error ?? "failed",
+            r.code ?? "handler",
+            { node: "inline", start, traceId: r.traceId },
+            end,
+            {
+              final: r.code === "unknown_job",
+            },
+          ),
       );
     }
   }
@@ -521,8 +498,9 @@ export class Queue {
     const db = this.deps.db;
     const id = typeof ticket === "string" ? ticket : ticket.id;
     await this.#write(() => {
-      // The restore's row only holds the key: freeing it would let a backup start in the middle of the restore.
-      if (getJob(db, id)?.name !== RESTORE_JOB) cancelById(db, id, Date.now());
+      // These rows only hold the backups key for work outside the queue, which no cancel reaches.
+      const name = getJob(db, id)?.name;
+      if (name !== RESTORE_JOB && name !== MANUAL_BACKUP) cancelById(db, id, Date.now());
     });
   }
 

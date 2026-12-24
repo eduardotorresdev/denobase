@@ -38,7 +38,6 @@ export function jobView(j: JobRow, full = false) {
     ...(full
       ? {
         payload: masked ? (j.payload === null ? null : "***") : j.payload,
-        result: j.result,
         history: j.history,
         historyDropped: j.historyDropped,
         timeoutMs: j.timeoutMs,

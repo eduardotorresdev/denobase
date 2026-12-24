@@ -458,8 +458,9 @@ export class Supervisor {
     const out = { node: this.#o.nodeId, start: f.start, traceId: m.traceId };
     const now = Date.now();
     this.#finalize(f, () => {
-      if (m.suspect && f.aborted?.reason !== "canceled") requeue(this.db, f.owner, m.suspect, out, now, true);
-      else if (m.ok) ack(this.db, f.owner, m.result, out, now, m.keepDone);
+      if (m.suspect && f.aborted?.reason !== "canceled") {
+        requeue(this.db, f.owner, m.suspect, out, now, true, false, this.#deaths);
+      } else if (m.ok) ack(this.db, f.owner, out, now, m.keepDone);
       else if (m.code === "canceled_running" || f.aborted?.reason === "canceled") {
         nack(this.db, f.owner, m.error ?? "Canceled.", "canceled_running", out, now, {
           final: true,

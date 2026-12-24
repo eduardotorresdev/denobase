@@ -46,7 +46,6 @@ export interface JobRow {
   queue: QueueName;
   name: string;
   payload: unknown;
-  result: unknown;
   status: JobStatus;
   error: string;
   errorCode: JobErrorCode;

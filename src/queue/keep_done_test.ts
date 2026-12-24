@@ -42,7 +42,7 @@ function finished(d: DatabaseSync, at: number, status = "done", o: Partial<NewJo
 function runOne(d: DatabaseSync, now = T, keepDone: number | undefined = 20): boolean {
   insertJob(d, job(), now);
   const r = claimJob(d, { queue: "normal", names: ["j"] }, "n1", now)!;
-  return ack(d, { id: r.id, leaseId: r.leaseId! }, null, { node: "n1", start: now }, now, keepDone);
+  return ack(d, { id: r.id, leaseId: r.leaseId! }, { node: "n1", start: now }, now, keepDone);
 }
 
 const ids = (d: DatabaseSync, status = "done") =>
@@ -74,15 +74,8 @@ Deno.test("an ack from a lost lease marks nothing and drops nothing", () => {
   const d = db();
   for (let i = 0; i < 25; i++) finished(d, T - 5 * MIN);
   const { row } = insertJob(d, job(), T);
-  assertEquals(ack(d, { id: row.id, leaseId: "gone" }, null, { node: "n1", start: T }, T, 20), false);
+  assertEquals(ack(d, { id: row.id, leaseId: "gone" }, { node: "n1", start: T }, T, 20), false);
   assertEquals(ids(d).length, 25);
-});
-
-Deno.test("a done job younger than a minute stays, whatever finished after it", () => {
-  const d = db();
-  const waited = finished(d, T - 30_000);
-  for (let i = 0; i < 25; i++) runOne(d, T - 29_000 + i);
-  assert(ids(d).includes(waited));
 });
 
 Deno.test("a backlog goes 500 at a time", () => {
@@ -121,7 +114,7 @@ const claim = (d: DatabaseSync, at: number) => claimJob(d, { queue: "normal", na
 function end(d: DatabaseSync, at: number, ok = true) {
   const r = claim(d, at);
   const o = { id: r.id, leaseId: r.leaseId! }, out = { node: "n1", start: at };
-  if (ok) ack(d, o, null, out, at, 0);
+  if (ok) ack(d, o, out, at, 0);
   else nack(d, o, "x", "handler", out, at, { final: true });
 }
 const byHand = (d: DatabaseSync, at: number) => insertJob(d, job({ schedule: "c", dedupe: "cron:c" }), at);

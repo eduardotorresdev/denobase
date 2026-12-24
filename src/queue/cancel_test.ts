@@ -1,5 +1,5 @@
 /** Key, ticket and cancel on app.queue, on a db in memory. */
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertThrows } from "@std/assert";
 import { createApp } from "../app.ts";
 import { openDb, tx } from "../core/db.ts";
 import { service } from "../services/mod.ts";
@@ -130,4 +130,10 @@ Deno.test("ctx.cancel ends the job canceled with no retry; ctx.delay refuses aft
     waited = true;
   });
   assertEquals([waited, slept.status], [false, "canceled"]);
+});
+
+Deno.test("an onDeath that names no job fails the boot", () => {
+  const { app } = env();
+  app.queue.define("a", () => {}, { onDeath: "obituray" });
+  assertThrows(() => app.queue.checkDefinitions(), Error, 'onDeath "obituray"');
 });
