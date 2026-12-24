@@ -1,3 +1,4 @@
+import type { QueueOptions } from "../../queue/queue.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { FsStorage } from "../../files/storage.ts";
 import { BUSY_TIMEOUT_MS, offRequestCheckpoints, openDb } from "../../core/db.ts";
@@ -29,6 +30,8 @@ export interface ServeOptions {
   mailer?: (app: () => App) => Mailer;
   /** The native MCP's options (e.g. which auth collections may authorize an OAuth client). */
   mcp?: McpOptions;
+  /** The queue's options (retention), for every process that opens the app: the executors run most jobs. */
+  queue?: QueueOptions;
 }
 
 /** `serve [--port --db]`; the consumer registers its own instance to plug beforeServe. */
@@ -76,6 +79,7 @@ export async function serve(
       mailer: opts.mailer?.(appRef),
       settings: opts.settings,
       mcp: opts.mcp,
+      queue: opts.queue,
       storage: new FsStorage(`${dataDir}/storage`),
       auxDb,
       // Backups zip the whole data dir, so only a real pb_data-style dir enables them (never the cwd).

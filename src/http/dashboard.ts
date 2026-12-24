@@ -5,7 +5,7 @@ import { stamp } from "../core/time.ts";
 import { selectRows } from "../sql/read.ts";
 import { statsPayload } from "./stats.ts";
 import { cronList } from "../backups/ops.ts";
-import { scheduleDay, toRow } from "../queue/table.ts";
+import { goodSlot, scheduleDay, toRow } from "../queue/table.ts";
 import type { JobRow } from "../queue/types.ts";
 
 /**
@@ -43,7 +43,7 @@ export function tracesPayload(ctx: Ctx) {
 }
 
 type Run = { status: "ok" | "error"; at: string; duration: number; traceId: string; job: string };
-type CronRuns = { last: Run | null; runs24h: number; failed24h: number; lastFailure: Run | null };
+type CronRuns = { last: Run | null; runs24h: number | null; failed24h: number; lastFailure: Run | null };
 
 const toRun = (j: JobRow | undefined): Run | null =>
   j
@@ -78,9 +78,13 @@ function cronRuns(ctx: Ctx, id: string): CronRuns & { running: boolean; pending:
     `SELECT COALESCE(SUM(status = 'running'), 0) AS r, COALESCE(SUM(status = 'pending'), 0) AS p FROM _jobs
      WHERE schedule = ? AND status IN ('pending', 'running')`,
   ).get(id) as { r: number; p: number };
+  const keepsAll = ctx.queue.retention.keepDone === undefined;
+  const goodAt = keepsAll ? null : goodSlot(db, id);
   return {
-    last: toRun(last && toRow(last)),
-    runs24h: day.runs,
+    last: goodAt === null
+      ? toRun(last && toRow(last))
+      : { status: "ok", at: new Date(goodAt).toISOString().replace("T", " "), duration: 0, traceId: "", job: "" },
+    runs24h: keepsAll ? day.runs : null,
     failed24h: day.failed,
     lastFailure: toRun(fail && toRow(fail)),
     running: Number(active.r) > 0,
@@ -210,11 +214,13 @@ export async function attentionPayload(ctx: Ctx): Promise<{ checked: string; ite
     if (!j.lastFailure) continue;
     // Listed while any run of the day failed: an error while the last run failed, a warning once it recovered.
     const failing = j.last?.status === "error";
-    const runs = `${j.failed24h} of ${j.runs24h} run${j.runs24h === 1 ? "" : "s"} in 24h`;
+    const runs = j.runs24h === null
+      ? `${j.failed24h} failure${j.failed24h === 1 ? "" : "s"} in 24h`
+      : `${j.failed24h} of ${j.runs24h} run${j.runs24h === 1 ? "" : "s"} in 24h`;
     items.push({
       id: `cron:${j.id}`,
       severity: failing ? "error" : "warning",
-      title: `${j.id} failed ${j.failed24h}/${j.runs24h}`,
+      title: `${j.id} failed ${j.failed24h}${j.runs24h === null ? "" : `/${j.runs24h}`}`,
       detail: failing ? `Last run failed · ${runs}` : `Recovered · ${runs}`,
       at: j.lastFailure.at,
       href: j.lastFailure.traceId ? `#/traces/${j.lastFailure.traceId}` : `#/queue/${j.lastFailure.job}`,

@@ -27,6 +27,8 @@ export type FromExecutor =
     code?: JobErrorCode;
     traceId?: string;
     lost?: boolean;
+    /** The app's retention.keepDone: the supervisor, which acks, has no app. */
+    keepDone?: number;
     /** It shared its process with a rejection nobody handled: maybe its own, maybe a neighbour's. Given back
      * quarantined without a try; alone, the culprit then fails by itself (B2). */
     suspect?: string;

@@ -106,6 +106,7 @@ export function queueRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
         system: s.system,
         runs24h: s.runs24h,
         failed24h: s.failed24h,
+        goodAt: s.goodAt,
         jobs: s.jobs.map((j) => jobView(j)),
       })),
     );

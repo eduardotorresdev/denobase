@@ -26,6 +26,7 @@ export function mcpCommand(opts: ServeOptions = {}): Command {
         db: openFileDb(dbPath),
         settings: opts.settings,
         mcp: opts.mcp,
+        queue: opts.queue,
         storage: new FsStorage(`${own ?? "."}/storage`),
         auxDb: openDb(`${own ?? "."}/auxiliary.db`),
         dataDir: own ?? undefined,

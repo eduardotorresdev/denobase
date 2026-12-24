@@ -79,6 +79,26 @@ export function ensureMathFunctions(db: DatabaseSync): void {
 /** Lower case without accents ("Ação" -> "acao"): what `~`/like compare, since SQLite's LIKE folds ASCII only. */
 export const foldText = (s: string): string => s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
 
+/** Prepared statements per connection, by SQL. A cap keeps the IN lists of every size from growing it forever. */
+const statements = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
+const STATEMENTS_PER_DB = 1000;
+
+/**
+ * db.prepare compiles the SQL again on every call, and its memory is SQLite's, which V8 does not see and so does not
+ * hurry to collect: a loop that prepares grows the process. Only for get/all/run, never a live iterator, so one
+ * statement per SQL can be reused; SQLite re-prepares it by itself after a schema change, and close() finalizes it.
+ */
+export function prepared(db: DatabaseSync, sql: string): StatementSync {
+  let byDb = statements.get(db);
+  if (!byDb) statements.set(db, byDb = new Map());
+  let stmt = byDb.get(sql);
+  if (!stmt) {
+    if (byDb.size >= STATEMENTS_PER_DB) byDb.clear();
+    byDb.set(sql, stmt = db.prepare(sql));
+  }
+  return stmt;
+}
+
 /** One open tx level: callbacks queued by afterCommit run once the outermost level commits. */
 interface Frame {
   db: DatabaseSync;

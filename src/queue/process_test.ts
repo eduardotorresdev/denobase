@@ -905,3 +905,24 @@ for (const kind of ["worker", "serve"] as const) {
     },
   );
 }
+
+Deno.test({
+  name: "keepDone given to createCli reaches the executor, whose value the supervisor acks with",
+  ...opts,
+  async fn() {
+    const e = await env();
+    Deno.env.set("T_KEEP_DONE", "2");
+    try {
+      // Old done rows a minute past the grace, then one real job through the worker.
+      for (let i = 0; i < 5; i++) await e.app.queue.enqueue("t_sleep", {}, { runAt: Date.now() + 3_600_000 });
+      e.app.db.exec(`UPDATE _jobs SET status = 'done', finished = ${Date.now() - 120_000}`);
+      worker(e, "keeper");
+      await until("keeper up", live(e, "keeper"));
+      await e.app.queue.run("t_sleep", {}, { waitMs: 60_000 });
+      assertEquals(e.app.db.prepare("SELECT COUNT(*) AS n FROM _jobs WHERE status = 'done'").get(), { n: 2 });
+    } finally {
+      Deno.env.delete("T_KEEP_DONE");
+      await e.close();
+    }
+  },
+});
