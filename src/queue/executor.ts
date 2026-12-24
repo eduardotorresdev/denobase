@@ -12,6 +12,7 @@ import { type App, createApp, loadSetup } from "../app.ts";
 import { appendEvent } from "./nodes.ts";
 import { encode, type ExecutorArgs, type FromExecutor, lines, MARK, type ToExecutor } from "./protocol.ts";
 import { runJob } from "./run.ts";
+import { installFetchGate } from "./fetch_gate.ts";
 import { markExecutor } from "./context.ts";
 import { fileId, sameFileId } from "./restore_marker.ts";
 
@@ -94,6 +95,7 @@ export async function runExecutor(
     setup: setup ?? a.setup,
     queue,
   });
+  installFetchGate();
   try {
     await loadSetup(app);
   } catch (e) {
@@ -114,7 +116,7 @@ export async function runExecutor(
     const ac = new AbortController();
     const entry: Entry = { ac, done: Promise.resolve() };
     entry.done = (async () => {
-      const ran = await runJob({ app, db: app.db, signal: ac.signal, thread: "executor", sameFile }, m.job);
+      const ran = await runJob({ app, db: app.db, ac, thread: "executor", sameFile }, m.job);
       const r = { ...ran, keepDone: app.queue.retention.keepDone };
       // A rejection nobody caught while it ran fails it, even when its handler returned (R6).
       if (entry.suspect) send({ t: "done", id: m.job.id, leaseId: m.job.leaseId!, ...r, suspect: entry.suspect });

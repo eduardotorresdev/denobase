@@ -13,7 +13,18 @@ import { beatNode, ensureNodeTables, eventsAfter, lastEventSeq, type OutboxEvent
 import { type CatalogEntry, encode, type FromExecutor, lines, MARK, type ToExecutor } from "./protocol.ts";
 import { fileId, isOrphan, readMarker, removeMarker, sameFileId } from "./restore_marker.ts";
 import { enqueueDue, walDue } from "./scheduler.ts";
-import { ack, claimJob, ensureJobsTable, heartbeat, insertJob, nack, type Owner, release, requeue } from "./table.ts";
+import {
+  ack,
+  canceledRunning,
+  claimJob,
+  ensureJobsTable,
+  heartbeat,
+  insertJob,
+  nack,
+  type Owner,
+  release,
+  requeue,
+} from "./table.ts";
 import type { JobErrorCode, JobRow, QueueName, ScheduleDef } from "./types.ts";
 
 export interface SupervisorOptions {
@@ -463,6 +474,11 @@ export class Supervisor {
   /** Renews leases, turns a cancel flag into an abort, times jobs out and kills what ignored its abort. */
   #beatJobs(): void {
     const now = Date.now();
+    // Every beat: a lease renewal is too far apart for a cancel.
+    let asked = new Set<string>();
+    try {
+      if (this.#inflight.size) asked = canceledRunning(this.db);
+    } catch { /* busy: the next beat */ }
     for (const f of this.#inflight.values()) {
       if (f.pending) {
         // Its outcome waits for the db: the lease is kept so nobody runs it again meanwhile.
@@ -474,6 +490,7 @@ export class Supervisor {
         continue;
       }
       if (f.settled) continue;
+      if (asked.has(f.row.id)) this.#abort(f, "canceled");
       if (!f.lost && now - f.lastBeat >= f.row.leaseMs / 3) {
         try {
           const r = heartbeat(this.db, f.owner, now);
@@ -488,10 +505,14 @@ export class Supervisor {
         }
       }
       if (!f.aborted && now - f.start > f.row.timeoutMs) this.#abort(f, "timeout");
-      if (f.aborted && now - f.aborted.at > KILL_GRACE_MS && f.proc && !f.proc.killed) {
-        // The long executor is shared: killing it gives its other jobs back, quarantined.
-        f.proc.kill();
-      }
+      // A canceled job causes no more effects, so there is no hurry: in the shared executor it is only killed past its
+      // own time limit. It keeps its slot meanwhile.
+      const patient = f.aborted?.reason === "canceled" && f.slot === "normal";
+      const kill = patient
+        ? now - f.start > f.row.timeoutMs + KILL_GRACE_MS
+        : !!f.aborted && now - f.aborted.at > KILL_GRACE_MS;
+      // The long executor is shared: killing it gives its other jobs back, quarantined.
+      if (kill && f.proc && !f.proc.killed) f.proc.kill();
     }
   }
 

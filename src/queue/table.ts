@@ -1,4 +1,5 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
+import { BACKUPS_KEY } from "../backups/auto.ts";
 import { newId, prepared } from "../core/db.ts";
 import type { JobAttempt, JobErrorCode, JobRow, JobStatus, QueueName } from "./types.ts";
 
@@ -279,8 +280,14 @@ export function fence(db: DatabaseSync, o: Owner, now: number): boolean {
   // A lapsed lease nobody took is still this run's: run inside its own write transaction (BEGIN IMMEDIATE), no claim
   // can take it meanwhile, so a transaction longer than the lease commits (S1). A takeover changes leaseId.
   return db.prepare(
-    `UPDATE _jobs SET leaseUntil = ? + leaseMs, updated = ? WHERE id = ? AND leaseId = ? AND status = 'running'`,
+    `UPDATE _jobs SET leaseUntil = ? + leaseMs, updated = ? WHERE id = ? AND leaseId = ? AND status = 'running' AND cancel = 0`,
   ).run(now, now, o.id, o.leaseId).changes > 0;
+}
+
+/** The running jobs with a cancel asked (the supervisor's quick look). */
+export function canceledRunning(db: DatabaseSync): Set<string> {
+  const rows = prepared(db, `SELECT id FROM _jobs WHERE status = 'running' AND cancel = 1`).all() as { id: string }[];
+  return new Set(rows.map((r) => r.id));
 }
 
 export interface Outcome {
@@ -363,9 +370,11 @@ export function nack(
   const row = db.prepare(`SELECT attempts, maxAttempts, backoffMs, cancel FROM _jobs WHERE id = ? AND leaseId = ?`)
     .get(o.id, o.leaseId) as { attempts: number; maxAttempts: number; backoffMs: number; cancel: number } | undefined;
   if (!row) return false;
-  if (row.cancel) code = "canceled_running";
+  // Asked from outside (the row) or by the job itself (ctx.cancel, which only the code tells).
+  const canceled = !!row.cancel || code === "canceled_running";
+  if (canceled) code = "canceled_running";
   const h = attempt({ node: out.node, start: out.start, end: now, ok: false, error, code, traceId: out.traceId });
-  const retry = !opts.final && !row.cancel && row.attempts < row.maxAttempts;
+  const retry = !opts.final && !canceled && row.attempts < row.maxAttempts;
   const msg = error.slice(0, 4000);
   if (retry) {
     return db.prepare(
@@ -381,7 +390,7 @@ export function nack(
        leaseUntil = NULL, traceId = COALESCE(?, traceId),
        history = json_insert(history, '$[#]', json_set(json(?), '$.n', attempts))
      WHERE id = ? AND leaseId = ? AND status = 'running'`,
-  ).run(row.cancel ? "canceled" : opts.status ?? "failed", msg, code, now, now, out.traceId ?? null, h, o.id, o.leaseId)
+  ).run(canceled ? "canceled" : opts.status ?? "failed", msg, code, now, now, out.traceId ?? null, h, o.id, o.leaseId)
     .changes > 0;
 }
 
@@ -454,15 +463,16 @@ export function retryJob(db: DatabaseSync, id: string, now: number): JobRow | nu
 
 /**
  * A waiting job leaves the queue: it never ran, so it has no history. A running one is told to stop and gives its
- * key back, so the next one can come in; `self` (a job enqueuing over its own key) only gives the key back.
+ * key back, so the next one can come in; `self` (a job enqueuing over its own key) only gives the key back. The
+ * backups key stays until its holder ends: the process may still be writing the zip a restore would swap under it.
  */
 function cancelWhere(db: DatabaseSync, column: "id" | "dedupe", value: string, now: number, self: string | null): void {
   prepared(db, `DELETE FROM _jobs WHERE ${column} = ? AND status = 'pending'`).run(value);
   prepared(
     db,
-    `UPDATE _jobs SET dedupe = NULL, cancel = CASE WHEN id IS ? THEN cancel ELSE 1 END, updated = ?
+    `UPDATE _jobs SET dedupe = CASE WHEN dedupe = ? THEN dedupe END, cancel = CASE WHEN id IS ? THEN cancel ELSE 1 END, updated = ?
      WHERE ${column} = ? AND status = 'running'`,
-  ).run(self, now, value);
+  ).run(BACKUPS_KEY, self, now, value);
 }
 
 /** By ticket. An id is never reused, so it cannot hit a newer job. */

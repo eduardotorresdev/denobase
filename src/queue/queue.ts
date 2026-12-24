@@ -450,7 +450,7 @@ export class Queue {
         : undefined;
       let r;
       try {
-        r = await runJob({ app, db, signal: ac.signal, thread: "inline" }, row);
+        r = await runJob({ app, db, ac, thread: "inline" }, row);
       } finally {
         clearInterval(beat);
       }

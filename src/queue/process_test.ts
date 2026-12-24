@@ -926,3 +926,46 @@ Deno.test({
     }
   },
 });
+
+const noted = (e: Env, job: string) => runs(e).some((x) => x.job === job);
+
+Deno.test("a canceled job writes nothing and ends canceled; its neighbour is not killed with it", opts, async () => {
+  const e = await env();
+  try {
+    worker(e, "w1");
+    await until("w1 up", live(e, "w1"));
+    // Longer than the old kill grace of 5 s.
+    const deaf = await e.app.queue.enqueue("t_deaf", { ms: 8_000 });
+    const neighbour = await e.app.queue.enqueue("t_sleep", { ms: 10_000 });
+    await until("started", () => noted(e, `${deaf.id}:start`));
+    await e.app.queue.cancel(deaf.id);
+    await until("canceled", () => status(e, deaf.id) === "canceled");
+    assert(noted(e, `${deaf.id}:refused`) && !noted(e, `${deaf.id}:wrote`));
+    await until("neighbour", () => status(e, neighbour.id) === "done");
+    assertEquals(e.app.queue.get(neighbour.id)!.attempts, 1);
+  } finally {
+    await e.close();
+  }
+});
+
+Deno.test("canceled, then its node stops or dies: it never runs again", opts, async () => {
+  for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+    const e = await env();
+    try {
+      const w1 = worker(e, "w1");
+      await until("w1 up", live(e, "w1"));
+      const j = await e.app.queue.enqueue("t_deaf", { ms: 120_000 });
+      await until("started", () => noted(e, `${j.id}:start`));
+      const pids = await family(w1.pid);
+      await e.app.queue.cancel(j.id);
+      if (signal === "SIGTERM") w1.kill(signal);
+      else for (const pid of pids) Deno.kill(pid, signal);
+      await exited(w1, "w1");
+      worker(e, "w2");
+      await until(`canceled after ${signal}`, () => status(e, j.id) === "canceled", 30_000);
+      assertEquals(runs(e).filter((x) => x.job === `${j.id}:start`).length, 1);
+    } finally {
+      await e.close();
+    }
+  }
+});

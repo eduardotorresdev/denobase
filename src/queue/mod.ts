@@ -2,6 +2,7 @@
 export { Queue, queueOf, type QueueOptions } from "./queue.ts";
 export * from "../services/mod.ts";
 export { currentJob } from "./context.ts";
+export { shield } from "./fetch_gate.ts";
 export { DEFAULT_RETENTION, type ListQuery, type Retention } from "./table.ts";
 export type {
   DefineOptions,

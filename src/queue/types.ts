@@ -92,7 +92,10 @@ export interface DefineOptions<P = unknown> {
   timeoutMs?: number;
   /** The payload is masked in the admin and the REST detail (phone numbers, tokens). */
   sensitive?: boolean;
-  /** What the job is about: at most one waiting or running per key. Stored in `dedupe` as `<name>:<key>`. */
+  /** What the job is about: at most one waiting or running per key. Stored in `dedupe` as `<name>:<key>`.
+   * A job that enqueues over its own key and then fails goes back to pending without it: there are two, and
+   * `cancelKey` reaches the newer one.
+   */
   key?: (payload: P) => string;
   /** When the key is taken: keep the one there (default) or replace it with the new one. */
   onConflict?: "keep" | "replace";
@@ -140,6 +143,10 @@ export interface JobCtx<P = unknown> {
   internalDb(which: "data" | "aux"): DatabaseSync;
   /** Throws `lease_lost` when this run no longer owns the job; renews the lease otherwise (raw SQL writers call it). */
   fence(): Promise<void>;
+  /** Waits; a cancel wakes it and ends the job here. */
+  delay(ms: number): Promise<void>;
+  /** The job gives itself up: ends as `canceled`, with the reason in its history. */
+  cancel(reason: string): never;
 }
 
 export type JobHandler<P = unknown> = (ctx: JobCtx<P>) => unknown;

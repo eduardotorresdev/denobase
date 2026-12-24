@@ -1,3 +1,4 @@
+import { assertNotCanceled, liveJob } from "../queue/context.ts";
 import { traced } from "../telemetry/instrument/child.ts";
 import { SpanKind } from "../telemetry/span.ts";
 import type { AuthUser, Doc, Req } from "../core/types.ts";
@@ -242,6 +243,14 @@ export class Realtime {
    */
   publish(topic: string, data: unknown, opts: PublishOptions = {}): Promise<number> {
     if (!topic) return Promise.reject(new Error("realtime.publish: empty topic"));
+    const job = liveJob();
+    if (job) {
+      try {
+        assertNotCanceled(job);
+      } catch (e) {
+        return Promise.reject(e);
+      }
+    }
     if (this.#forward) {
       // An executor has no clients: the message goes to the serves, which deliver it (§7).
       const access = opts.access ?? "authenticated";

@@ -178,6 +178,16 @@ Deno.test("cancel: a waiting job is gone; a running one is flagged and frees its
   assertEquals(getJob(d, r.id)!.status, "canceled");
 });
 
+Deno.test("canceling a running backup keeps its key, so a restore waits for it to end", () => {
+  const d = db();
+  insertJob(d, job({ dedupe: "backups" }), T);
+  const r = take(d)!;
+  cancelById(d, r.id, T);
+  assertEquals(holdKey(d, "backups", "restore", "n1", 1_000, T), null);
+  nack(d, own(r), "Canceled.", "canceled_running", out, T);
+  assert(holdKey(d, "backups", "restore", "n1", 1_000, T));
+});
+
 Deno.test("a job enqueuing over its own key keeps running", () => {
   const d = db();
   insertJob(d, job({ dedupe: "k" }), T);

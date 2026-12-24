@@ -144,4 +144,10 @@ export default defineSetup((app) => {
     note(`${ctx.job.id}:start`);
     await new Promise((r) => setTimeout(r, 120_000));
   }, { queue: "heavy", maxAttempts: 1, timeoutMs: 1_000 });
+  // Deaf to the signal in the shared executor: its write is refused, it swallows that and returns.
+  app.queue.define<{ ms: number }>("t_deaf", async (ctx) => {
+    note(`${ctx.job.id}:start`);
+    await new Promise((r) => setTimeout(r, ctx.payload.ms));
+    await tx(app.db, () => note(`${ctx.job.id}:wrote`)).catch(() => note(`${ctx.job.id}:refused`));
+  }, { leaseMs: 1_500, maxAttempts: 2, backoffMs: 50 });
 });
