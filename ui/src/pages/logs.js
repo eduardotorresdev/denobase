@@ -1,5 +1,6 @@
 import {
   badge,
+  chip,
   copyButton,
   empty,
   errorState,
@@ -12,7 +13,9 @@ import {
   page,
   pager,
   pbDate,
+  searchBar,
   table,
+  toggleChip,
 } from "../ui.js";
 
 // PB slog levels.
@@ -161,14 +164,6 @@ export function render(route) {
     reload();
   }
 
-  const chip = (label, active, onclick, black = false) =>
-    t.button({
-      type: "button",
-      className: () => `chip ${active() ? "active" : ""} ${black ? "chip-black" : ""}`,
-      textContent: label,
-      onclick,
-    });
-
   const chartBox = t.div({ className: "card" });
   const tableBox = t.div({ className: "stack" });
 
@@ -228,44 +223,14 @@ export function render(route) {
     t.button({ className: "btn btn-sm btn-ghost", textContent: "Refresh", onclick: load }),
     t.div(
       { className: "card stack" },
-      t.form(
-        {
-          className: "searchbar",
-          onsubmit: (e) => {
-            e.preventDefault();
-            s.filter = s.draft;
-            reload();
-          },
-        },
-        t.input({
-          className: "input",
-          placeholder: 'Filter, e.g. data.status>=400 && data.url~"/api/"',
-          value: () => s.draft,
-          oninput: (e) => (s.draft = e.target.value),
-        }),
-        t.button({ className: "btn btn-sm", type: "submit", textContent: "Search" }),
-        t.button({
-          className: "btn btn-sm btn-ghost",
-          type: "button",
-          textContent: "Clear",
-          hidden: () => !s.filter,
-          onclick: () => {
-            s.draft = "";
-            s.filter = "";
-            reload();
-          },
-        }),
-      ),
+      searchBar(s, 'Filter, e.g. data.status>=400 && data.url~"/api/"', () => {
+        s.filter = s.draft;
+        reload();
+      }),
       t.div(
         { className: "chips" },
-        chip("Errors only", () => s.errorsOnly, () => {
-          s.errorsOnly = !s.errorsOnly;
-          reload();
-        }, true),
-        chip("Last hour", () => s.lastHour, () => {
-          s.lastHour = !s.lastHour;
-          reload();
-        }),
+        toggleChip("Errors only", s, "errorsOnly", reload, true),
+        toggleChip("Last hour", s, "lastHour", reload),
         t.span({ className: "muted", style: "font-size:12px;margin:0 4px", textContent: "Level" }),
         ...LEVELS.map((l) => chip(l.label, () => s.levels.includes(l.value), () => toggleLevel(l.value))),
       ),

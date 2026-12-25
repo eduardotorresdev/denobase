@@ -8,6 +8,7 @@ import {
   onUnmount,
   page,
   pager,
+  searchBar,
   toast,
   toastError,
 } from "../ui.js";
@@ -130,8 +131,7 @@ export async function render(route) {
     load(1);
   }
 
-  function applyFilter(e) {
-    e?.preventDefault();
+  function applyFilter() {
     state.filter = state.draft.trim();
     load(1);
   }
@@ -196,26 +196,7 @@ export async function render(route) {
         ? null
         : t.a({ className: "btn btn-sm btn-primary", href: `#/records/${col.name}/new`, textContent: "New" }),
     ],
-    t.form(
-      { className: "searchbar", onsubmit: applyFilter },
-      t.input({
-        className: "input",
-        placeholder: `Filter, e.g. id != "" && created > "2024-01-01"`,
-        value: () => state.draft,
-        oninput: (e) => state.draft = e.target.value,
-      }),
-      t.button({ className: "btn btn-sm", type: "submit", textContent: "Search" }),
-      t.button({
-        className: "btn btn-sm btn-ghost",
-        type: "button",
-        textContent: "Clear",
-        hidden: () => !state.filter,
-        onclick: () => {
-          state.draft = "";
-          applyFilter();
-        },
-      }),
-    ),
+    searchBar(state, `Filter, e.g. id != "" && created > "2024-01-01"`, applyFilter),
     () => {
       if (state.error) return errorState(state.error, () => load());
       if (state.loading && !state.items.length) return loading();

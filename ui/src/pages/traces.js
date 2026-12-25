@@ -3,6 +3,7 @@
 
 import {
   badge,
+  chip,
   confirm,
   copyButton,
   empty,
@@ -15,8 +16,10 @@ import {
   page,
   pager,
   pbDate,
+  searchBar,
   table,
   toast,
+  toggleChip,
 } from "../ui.js";
 import { showLog, statsChart } from "./logs.js";
 
@@ -164,8 +167,7 @@ function listPage(route) {
     load();
   }
 
-  function search(e) {
-    e.preventDefault();
+  function search() {
     const v = s.draft.trim();
     if (TRACE_ID.test(v)) {
       globalThis.location.hash = `#/traces/${v.toLowerCase()}`;
@@ -174,14 +176,6 @@ function listPage(route) {
     s.filter = v;
     reload();
   }
-
-  const chip = (label, active, onclick, black = false) =>
-    t.button({
-      type: "button",
-      className: () => `chip ${active() ? "active" : ""} ${black ? "chip-black" : ""}`,
-      textContent: label,
-      onclick,
-    });
 
   const chartBox = t.div({ className: "card" });
   const tableBox = t.div({ className: "stack" });
@@ -243,37 +237,11 @@ function listPage(route) {
     ),
     t.div(
       { className: "card stack" },
-      t.form(
-        { className: "searchbar", onsubmit: search },
-        t.input({
-          className: "input",
-          placeholder: 'Trace id, or filter e.g. name~"/api/collections" && duration>100',
-          value: () => s.draft,
-          oninput: (e) => (s.draft = e.target.value),
-        }),
-        t.button({ className: "btn btn-sm", type: "submit", textContent: "Search" }),
-        t.button({
-          className: "btn btn-sm btn-ghost",
-          type: "button",
-          textContent: "Clear",
-          hidden: () => !s.filter,
-          onclick: () => {
-            s.draft = "";
-            s.filter = "";
-            reload();
-          },
-        }),
-      ),
+      searchBar(s, 'Trace id, or filter e.g. name~"/api/collections" && duration>100', search),
       t.div(
         { className: "chips" },
-        chip("Errors only", () => s.errorsOnly, () => {
-          s.errorsOnly = !s.errorsOnly;
-          reload();
-        }, true),
-        chip(() => `Slow (≥${slowMs()}ms)`, () => s.slowOnly, () => {
-          s.slowOnly = !s.slowOnly;
-          reload();
-        }),
+        toggleChip("Errors only", s, "errorsOnly", reload, true),
+        toggleChip(() => `Slow (≥${slowMs()}ms)`, s, "slowOnly", reload),
         t.span({ className: "muted", style: "font-size:12px;margin:0 4px", textContent: "Type" }),
         ...[["http", "HTTP"], ["cron", "Cron"], ["worker", "Jobs"]].map(([k, label]) =>
           chip(label, () => s.kind === k, () => {

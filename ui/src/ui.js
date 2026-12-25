@@ -258,6 +258,54 @@ export function badge(text, kind = "neutral") {
   return t.span({ className: `badge badge-${kind}`, textContent: text });
 }
 
+/** Filter form of a list: `state.draft` is what is typed, `state.filter` what is applied, by `apply()`. */
+export function searchBar(state, placeholder, apply) {
+  return t.form(
+    {
+      className: "searchbar",
+      onsubmit: (e) => {
+        e.preventDefault();
+        apply();
+      },
+    },
+    t.input({
+      className: "input",
+      placeholder,
+      value: () => state.draft,
+      oninput: (e) => state.draft = e.target.value,
+    }),
+    t.button({ className: "btn btn-sm", type: "submit", textContent: "Search" }),
+    t.button({
+      className: "btn btn-sm btn-ghost",
+      type: "button",
+      textContent: "Clear",
+      hidden: () => !state.filter,
+      onclick: () => {
+        state.draft = "";
+        apply();
+      },
+    }),
+  );
+}
+
+/** Filter chip; `active` is a function. */
+export function chip(label, active, onclick, black = false) {
+  return t.button({
+    type: "button",
+    className: () => `chip ${active() ? "active" : ""} ${black ? "chip-black" : ""}`,
+    textContent: label,
+    onclick,
+  });
+}
+
+/** Chip that turns `state[key]` on and off and reloads the list. */
+export function toggleChip(label, state, key, reload, black) {
+  return chip(label, () => state[key], () => {
+    state[key] = !state[key];
+    reload();
+  }, black);
+}
+
 /**
  * Pager for list results. state is a store with { page, perPage, totalItems, totalPages };
  * onchange(page) is called on navigation. totalItems -1 (skipTotal) shows only prev/next.
