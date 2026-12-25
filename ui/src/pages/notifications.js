@@ -2,9 +2,8 @@ import {
   badge,
   confirm,
   empty,
-  errorState,
   formatDate,
-  loading,
+  loaded,
   loadInto,
   onUnmount,
   page,
@@ -173,36 +172,35 @@ export function render(_route) {
   const el = page(
     "Notifications",
     t.button({ className: "btn btn-sm btn-ghost", textContent: "Refresh", onclick: load }),
-    () => {
-      if (data.loading) return loading();
-      if (data.error) return errorState(data.error, load);
-      if (!data.providers.length) return empty("No notification provider registered.");
-      return t.div(
-        {},
-        whatsappCard(),
-        table(["Provider", "Channels", "State", {}], data.providers.map(providerRow)),
-        t.div(
-          { className: "page-actions" },
-          t.strong({ textContent: "Send log" }),
-          t.select(
-            {
-              value: () => data.status,
-              onchange: (e) => {
-                data.status = e.target.value;
-                loadLog(1).catch(toastError);
+    () =>
+      loaded(data, load, () => {
+        if (!data.providers.length) return empty("No notification provider registered.");
+        return t.div(
+          {},
+          whatsappCard(),
+          table(["Provider", "Channels", "State", {}], data.providers.map(providerRow)),
+          t.div(
+            { className: "page-actions" },
+            t.strong({ textContent: "Send log" }),
+            t.select(
+              {
+                value: () => data.status,
+                onchange: (e) => {
+                  data.status = e.target.value;
+                  loadLog(1).catch(toastError);
+                },
               },
-            },
-            ["", "queued", "sent", "delivered", "read", "failed"].map((s) =>
-              t.option({ value: s, textContent: s || "All statuses" })
+              ["", "queued", "sent", "delivered", "read", "failed"].map((s) =>
+                t.option({ value: s, textContent: s || "All statuses" })
+              ),
             ),
           ),
-        ),
-        data.log.items.length
-          ? table(["Created", "Provider", "To", "Message", "Status", "Attempts", {}], data.log.items.map(logRow))
-          : empty("Nothing sent yet."),
-        pager(data.log, (p) => loadLog(p).catch(toastError)),
-      );
-    },
+          data.log.items.length
+            ? table(["Created", "Provider", "To", "Message", "Status", "Attempts", {}], data.log.items.map(logRow))
+            : empty("Nothing sent yet."),
+          pager(data.log, (p) => loadLog(p).catch(toastError)),
+        );
+      }),
   );
   return onUnmount(el, () => clearInterval(timer));
 }

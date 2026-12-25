@@ -1,4 +1,4 @@
-import { badge, confirm, empty, errorState, loading, onUnmount, page, table, toast, toastError } from "../ui.js";
+import { badge, confirm, empty, loaded, onUnmount, page, table, toast, toastError } from "../ui.js";
 import { alarms, timeCell } from "../alerts.js";
 import { age, shortNode } from "./queue.js";
 
@@ -151,38 +151,39 @@ export function render() {
       },
       t.button({ className: "btn btn-sm btn-ghost", textContent: "Refresh", onclick: load }),
     ),
-    () => {
-      if (s.loading) return loading();
-      if (s.error) return errorState(s.error, load);
-      const items = s.items.filter((v) => s.dead || v.alive !== false);
-      if (!items.length) return empty("No long services.");
-      return t.div(
-        { className: "stack" },
-        alarms([
-          ...schedulerAlarm(s.items),
-          ...[...new Set(s.items.filter((v) => v.alive !== false && v.socketOutside).map((v) => v.node))].map((n) => ({
-            severity: "warning",
-            title: `Socket of ${shortNode(n)} is outside pb_data`,
-            detail: "pb_data's path is too long for a socket address, so it listens in the system temp dir: " +
-              "workers in another container or host sharing pb_data cannot call its services. Use a shorter pb_data path.",
-          })),
-        ]),
-        table(
-          [
-            "Service",
-            "Node",
-            "State",
-            "Up",
-            { textContent: "Crashes", title: "Crashes in a row" },
-            { textContent: "Last crash", title: "When and why it last went down" },
-            { textContent: "Calls / errors", title: "Calls served on that node since it started" },
-            {},
-          ],
-          items.map(row),
-          "table table-dense svc-table",
-        ),
-      );
-    },
+    () =>
+      loaded(s, load, () => {
+        const items = s.items.filter((v) => s.dead || v.alive !== false);
+        if (!items.length) return empty("No long services.");
+        return t.div(
+          { className: "stack" },
+          alarms([
+            ...schedulerAlarm(s.items),
+            ...[...new Set(s.items.filter((v) => v.alive !== false && v.socketOutside).map((v) => v.node))].map((
+              n,
+            ) => ({
+              severity: "warning",
+              title: `Socket of ${shortNode(n)} is outside pb_data`,
+              detail: "pb_data's path is too long for a socket address, so it listens in the system temp dir: " +
+                "workers in another container or host sharing pb_data cannot call its services. Use a shorter pb_data path.",
+            })),
+          ]),
+          table(
+            [
+              "Service",
+              "Node",
+              "State",
+              "Up",
+              { textContent: "Crashes", title: "Crashes in a row" },
+              { textContent: "Last crash", title: "When and why it last went down" },
+              { textContent: "Calls / errors", title: "Calls served on that node since it started" },
+              {},
+            ],
+            items.map(row),
+            "table table-dense svc-table",
+          ),
+        );
+      }),
   );
   onUnmount(el, () => clearInterval(timer));
   return el;

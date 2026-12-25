@@ -1,16 +1,4 @@
-import {
-  badge,
-  confirm,
-  empty,
-  errorState,
-  formatDate,
-  loading,
-  loadInto,
-  page,
-  table,
-  toast,
-  toastError,
-} from "../ui.js";
+import { badge, confirm, empty, formatDate, loaded, loadInto, page, table, toast, toastError } from "../ui.js";
 
 const api = (path, opts = {}) => app.pb.send(path, { method: "GET", ...opts });
 
@@ -231,10 +219,6 @@ export function render(route) {
         })
       ),
     ),
-    () => {
-      if (data.loading) return loading();
-      if (data.error) return errorState(data.error, load);
-      return data.tab === "clients" ? clients() : grants();
-    },
+    () => loaded(data, load, () => data.tab === "clients" ? clients() : grants()),
   );
 }

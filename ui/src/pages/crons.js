@@ -1,5 +1,5 @@
 import { humanizeCron, lastRun, nextRun } from "../cron.js";
-import { badge, empty, errorState, formatDate, loading, loadInto, page, table, toastError } from "../ui.js";
+import { badge, empty, formatDate, loaded, loadInto, page, table, toastError } from "../ui.js";
 import { healthAlarms, jobsTable, openJob, statusKind } from "./queue.js";
 import { alarms, timeCell, tzTip } from "../alerts.js";
 
@@ -145,18 +145,17 @@ export function render(_route) {
   return page(
     "Crons",
     t.button({ className: "btn btn-sm btn-ghost", textContent: "Refresh", onclick: load }),
-    () => {
-      if (data.loading) return loading();
-      if (data.error) return errorState(data.error, load);
-      if (!data.jobs.length) return empty("No schedules.");
-      const top = data.health ? alarms(healthAlarms(data.health).filter((a) => /^Scheduler/.test(a.title))) : null;
-      return [
-        top,
-        table(["Id", "Expression", { textContent: "Next run", title: tzTip() }, "Last", {
-          textContent: "24h",
-          title: "runs / failed, or failed only",
-        }, {}], data.jobs.flatMap(row)),
-      ];
-    },
+    () =>
+      loaded(data, load, () => {
+        if (!data.jobs.length) return empty("No schedules.");
+        const top = data.health ? alarms(healthAlarms(data.health).filter((a) => /^Scheduler/.test(a.title))) : null;
+        return [
+          top,
+          table(["Id", "Expression", { textContent: "Next run", title: tzTip() }, "Last", {
+            textContent: "24h",
+            title: "runs / failed, or failed only",
+          }, {}], data.jobs.flatMap(row)),
+        ];
+      }),
   );
 }

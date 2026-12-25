@@ -247,6 +247,12 @@ export function errorState(err, retry) {
   );
 }
 
+/** What a page shows while and after loadInto: the spinner, the error with its retry, or `view()`. */
+export function loaded(state, load, view) {
+  if (state.loading) return loading();
+  return state.error ? errorState(state.error, load) : view();
+}
+
 /** Colored pill. kind: "neutral" | "info" | "success" | "warning" | "danger" | "accent". */
 export function badge(text, kind = "neutral") {
   return t.span({ className: `badge badge-${kind}`, textContent: text });

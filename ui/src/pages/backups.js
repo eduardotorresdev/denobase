@@ -2,11 +2,10 @@ import { errMessage, fieldErrors } from "../pb.js";
 import {
   confirm,
   empty,
-  errorState,
   field,
   formatBytes,
   formattedDate,
-  loading,
+  loaded,
   loadInto,
   modal,
   page,
@@ -405,36 +404,35 @@ export function render(_route) {
       }),
       t.button({ className: "btn btn-sm btn-primary", textContent: "Create backup", onclick: openCreate }),
     ],
-    t.div({ className: "stack" }, () => {
-      if (data.loading) return loading();
-      if (data.error) return errorState(data.error, load);
-      if (!data.items.length) {
-        return empty(
-          "No backups yet.",
-          t.button({ className: "btn btn-sm btn-primary", textContent: "Create backup", onclick: openCreate }),
+    t.div({ className: "stack" }, () =>
+      loaded(data, load, () => {
+        if (!data.items.length) {
+          return empty(
+            "No backups yet.",
+            t.button({ className: "btn btn-sm btn-primary", textContent: "Create backup", onclick: openCreate }),
+          );
+        }
+        return table(
+          ["Name", "Size", "Date", {}],
+          data.items.map((b) =>
+            t.tr(
+              { rid: b.key },
+              t.td({ className: "mono", textContent: b.key }),
+              t.td({ className: "muted", textContent: formatBytes(b.size) }),
+              t.td({}, formattedDate(b.modified)),
+              t.td(
+                { className: "actions" },
+                t.button({
+                  className: "btn btn-xs btn-ghost",
+                  textContent: "Download",
+                  onclick: () => download(b.key),
+                }),
+                t.button({ className: "btn btn-xs btn-ghost", textContent: "Restore", onclick: () => restore(b.key) }),
+                t.button({ className: "btn btn-xs btn-danger", textContent: "Delete", onclick: () => remove(b.key) }),
+              ),
+            )
+          ),
         );
-      }
-      return table(
-        ["Name", "Size", "Date", {}],
-        data.items.map((b) =>
-          t.tr(
-            { rid: b.key },
-            t.td({ className: "mono", textContent: b.key }),
-            t.td({ className: "muted", textContent: formatBytes(b.size) }),
-            t.td({}, formattedDate(b.modified)),
-            t.td(
-              { className: "actions" },
-              t.button({
-                className: "btn btn-xs btn-ghost",
-                textContent: "Download",
-                onclick: () => download(b.key),
-              }),
-              t.button({ className: "btn btn-xs btn-ghost", textContent: "Restore", onclick: () => restore(b.key) }),
-              t.button({ className: "btn btn-xs btn-danger", textContent: "Delete", onclick: () => remove(b.key) }),
-            ),
-          )
-        ),
-      );
-    }),
+      })),
   );
 }
