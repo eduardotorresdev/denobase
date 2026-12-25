@@ -4,7 +4,7 @@ import { ApiError, badRequest, forbidden } from "../core/errors.ts";
 import { tx } from "../core/db.ts";
 import { getCollection } from "../core/registry.ts";
 import { findOne } from "../store/sqlite.ts";
-import { formEntries, JSON_PAYLOAD, required, uploadLimit, validate } from "./form.ts";
+import { formEntries, JSON_PAYLOAD, required, str, uploadLimit, validate } from "./form.ts";
 import { allFields } from "../engine/fields.ts";
 import { boundaryOf, multipartBody, spoolMultipart } from "../files/spool.ts";
 
@@ -19,12 +19,8 @@ interface InternalRequest {
 }
 
 /** PB apis.ValidBatchActions: only record writes may be batched. */
-const ACTIONS: { re: RegExp; method: string }[] = [
-  { re: /^PUT \/api\/collections\/(?<collection>[^/?]+)\/records(?<query>\?.*)?$/, method: "PUT" },
-  { re: /^POST \/api\/collections\/(?<collection>[^/?]+)\/records(\?.*)?$/, method: "POST" },
-  { re: /^PATCH \/api\/collections\/(?<collection>[^/?]+)\/records\/(?<id>[^/?]+)(\?.*)?$/, method: "PATCH" },
-  { re: /^DELETE \/api\/collections\/(?<collection>[^/?]+)\/records\/(?<id>[^/?]+)(\?.*)?$/, method: "DELETE" },
-];
+const ON_RECORD = /^(PATCH|DELETE) \/api\/collections\/([^/?]+)\/records\/[^/?]+(\?.*)?$/;
+const ON_COLLECTION = /^(PUT|POST) \/api\/collections\/([^/?]+)\/records(\?.*)?$/;
 
 /** A failed sub-request: rolls the batch back and carries the sub-response PB nests under requests.<i>. */
 class SubRequestFailed extends Error {
@@ -57,17 +53,10 @@ export function batchRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
       return c.json(results);
     } catch (e) {
       if (!(e instanceof SubRequestFailed)) throw badRequest("Batch transaction failed.");
+      const failed = { code: "batch_request_failed", message: "Batch request failed.", response: e.response.toJSON() };
       throw badRequest(
         "Batch transaction failed.",
-        {
-          requests: {
-            [String(e.index)]: {
-              code: "batch_request_failed",
-              message: "Batch request failed.",
-              response: e.response.toJSON(),
-            },
-          },
-        } as unknown as ApiError["data"],
+        { requests: { [e.index]: failed } } as unknown as ApiError["data"],
       );
     }
   });
@@ -135,21 +124,18 @@ async function readBatch(c: Context<AppEnv>, ctx: Ctx): Promise<{ requests?: unk
 function resolve(ctx: Ctx, r: InternalRequest): { method: string; url: string } | null {
   if (!r || typeof r.method !== "string" || typeof r.url !== "string") return null;
   const full = `${r.method.toUpperCase()} ${r.url}`;
-  for (const a of ACTIONS) {
-    const m = full.match(a.re);
-    if (!m) continue;
-    if (a.method !== "PUT") return { method: a.method, url: r.url };
-    const id = typeof r.body?.id === "string" ? r.body.id : "";
-    const { collection, query = "" } = m.groups!;
-    let exists = false;
-    try {
-      exists = !!id && !!findOne(ctx.db, getCollection(collection, ctx.collections), id);
-    } catch { /* unknown collection: the POST answers its 404 */ }
-    return exists
-      ? { method: "PATCH", url: `/api/collections/${collection}/records/${id}${query}` }
-      : { method: "POST", url: `/api/collections/${collection}/records${query}` };
-  }
-  return null;
+  const m = full.match(ON_RECORD) ?? full.match(ON_COLLECTION);
+  if (!m) return null;
+  const [, method, collection, query = ""] = m;
+  if (method !== "PUT") return { method, url: r.url };
+  const id = str(r.body?.id);
+  let exists = false;
+  try {
+    exists = !!id && !!findOne(ctx.db, getCollection(collection, ctx.collections), id);
+  } catch { /* unknown collection: the POST answers its 404 */ }
+  return exists
+    ? { method: "PATCH", url: `/api/collections/${collection}/records/${id}${query}` }
+    : { method: "POST", url: `/api/collections/${collection}/records${query}` };
 }
 
 async function withTimeout<T>(p: Promise<T>, seconds: number): Promise<T> {
