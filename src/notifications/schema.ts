@@ -2,7 +2,16 @@
  * The module's collections with their literal types, for the module's own typed store calls. The public names
  * (collections.ts) are the same objects typed as CollectionConfig, which is what JSR documents.
  */
+import type { z } from "zod";
 import { defineCollection } from "../core/define.ts";
+import { badRequest } from "../core/errors.ts";
+
+/** raw as the schema reads it; a 400 with the first problem found when it does not fit. */
+export function parsed<T>(schema: z.ZodType<T>, raw: unknown): T {
+  const r = schema.safeParse(raw);
+  if (!r.success) throw badRequest(r.error.issues[0].message);
+  return r.data;
+}
 
 const denyAll = { read: () => false, create: () => false, update: () => false, delete: () => false };
 
