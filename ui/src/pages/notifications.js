@@ -48,10 +48,7 @@ export function render(_route) {
     data.log = await api(`?${q}`);
   }
 
-  const load = () =>
-    loadInto(data, async () => {
-      await Promise.all([loadProviders(), loadLog()]);
-    });
+  const load = () => loadInto(data, () => Promise.all([loadProviders(), loadLog()]));
 
   async function act(fn, ok) {
     data.busy = true;
@@ -66,14 +63,15 @@ export function render(_route) {
     }
   }
 
-  const toggle = (p) => act(() => api(`/providers/${p.id}`, { method: "PATCH", body: { enabled: !p.enabled } }), null);
+  const toggle = (p) => act(() => api(`/providers/${p.id}`, { method: "PATCH", body: { enabled: !p.enabled } }));
   const logout = async () => {
-    if (
-      !(await confirm("Unlink this WhatsApp number? Pairing again needs the phone.", { danger: true, yes: "Logout" }))
-    ) return;
-    await act(() => api("/whatsapp/logout", { method: "POST" }), "WhatsApp session removed.");
+    const ok = await confirm("Unlink this WhatsApp number? Pairing again needs the phone.", {
+      danger: true,
+      yes: "Logout",
+    });
+    if (ok) await act(() => api("/whatsapp/logout", { method: "POST" }), "WhatsApp session removed.");
   };
-  const groups = () => act(async () => data.groups = await api("/whatsapp/groups"), null);
+  const groups = () => act(async () => data.groups = await api("/whatsapp/groups"));
   const retry = (id) =>
     act(async () => {
       await api(`/${id}/retry`, { method: "POST" });

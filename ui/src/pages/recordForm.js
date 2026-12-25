@@ -285,8 +285,8 @@ export async function render(route) {
     ],
     t.form(
       { className: "stack", onsubmit: save },
-      groupFields(fields, col.type).map((g) =>
-        card(g.title, `${g.fields.length} field${g.fields.length === 1 ? "" : "s"}`, g.fields.map(input))
+      groupFields(fields, col.type).map(([title, list]) =>
+        card(title, `${list.length} field${list.length === 1 ? "" : "s"}`, list.map(input))
       ),
       isAuth
         ? card(

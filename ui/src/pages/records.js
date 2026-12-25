@@ -40,15 +40,17 @@ export async function render(route) {
   let seq = 0;
   let unsub = null;
 
+  const coll = app.pb.collection(col.name);
+  // An empty filter or sort stays out of the URL.
+  const filter = () => state.filter || undefined;
+
   async function load(p = state.page) {
     const mine = ++seq;
     state.loading = true;
     state.error = null;
     try {
-      const opts = { skipTotal: true, requestKey: null };
-      if (state.filter) opts.filter = state.filter;
-      if (state.sort) opts.sort = state.sort;
-      const res = await app.pb.collection(col.name).getList(p, PER_PAGE, opts);
+      const sort = state.sort || undefined;
+      const res = await coll.getList(p, PER_PAGE, { skipTotal: true, requestKey: null, filter: filter(), sort });
       if (mine !== seq) return;
       state.items = res.items;
       state.page = p;
@@ -66,9 +68,7 @@ export async function render(route) {
   // Total in the background (PB UI's separate count request), so the list paints first.
   async function count(mine) {
     try {
-      const opts = { fields: "id", skipTotal: false, requestKey: null };
-      if (state.filter) opts.filter = state.filter;
-      const res = await app.pb.collection(col.name).getList(1, 1, opts);
+      const res = await coll.getList(1, 1, { fields: "id", skipTotal: false, requestKey: null, filter: filter() });
       if (mine !== seq) return;
       state.totalItems = res.totalItems;
       state.totalPages = Math.max(1, Math.ceil(res.totalItems / PER_PAGE));
@@ -89,12 +89,8 @@ export async function render(route) {
     const i = state.items.findIndex((x) => x.id === r.id);
     if (e.action === "delete") {
       if (i >= 0) state.items = state.items.filter((x) => x.id !== r.id);
-      return;
-    }
-    if (i >= 0) {
-      const items = state.items.slice();
-      items[i] = r;
-      state.items = items;
+    } else if (i >= 0) {
+      state.items = state.items.with(i, r);
       flash(r.id, "updated");
     } else if (e.action === "create" && state.page === 1 && !state.filter) {
       state.items = [r, ...state.items].slice(0, PER_PAGE);
@@ -105,7 +101,7 @@ export async function render(route) {
 
   async function subscribe() {
     try {
-      unsub = await app.pb.collection(col.name).subscribe("*", onEvent);
+      unsub = await coll.subscribe("*", onEvent);
     } catch (err) {
       state.live = false;
       toastError(err);
@@ -145,13 +141,7 @@ export async function render(route) {
 
   async function remove(rec, ev) {
     ev.stopPropagation();
-    if (
-      await confirmDelete(
-        `Delete record ${rec.id}?`,
-        () => app.pb.collection(col.name).delete(rec.id),
-        "Record deleted",
-      )
-    ) load();
+    if (await confirmDelete(`Delete record ${rec.id}?`, () => coll.delete(rec.id), "Record deleted")) load();
   }
 
   function header(f) {
@@ -238,7 +228,7 @@ export async function render(route) {
         ),
       );
     },
-    pager(state, (p) => load(p)),
+    pager(state, load),
   );
 
   onUnmount(el, () => {
