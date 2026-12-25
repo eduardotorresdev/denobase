@@ -1,4 +1,4 @@
-import { badge, confirm, empty, errorState, formatDate, loading, page, toast, toastError } from "../ui.js";
+import { badge, confirm, empty, errorState, formatDate, loading, page, table, toast, toastError } from "../ui.js";
 
 const api = (path, opts = {}) => app.pb.send(path, { method: "GET", ...opts });
 
@@ -109,21 +109,10 @@ export function render(route) {
     );
   }
 
-  function table(head, rows) {
-    return t.div(
-      { className: "table-wrap" },
-      t.table(
-        { className: "table" },
-        t.thead({}, t.tr({}, head.map((h) => t.th({ textContent: h })), t.th({}))),
-        t.tbody({}, rows),
-      ),
-    );
-  }
-
   function clients() {
     if (!data.clients.length) return empty("No client has registered yet.");
     return table(
-      ["Name", "Type", "Redirects to", "Active", "Created", "Last used"],
+      ["Name", "Type", "Redirects to", "Active", "Created", "Last used", {}],
       data.clients.map((c) =>
         t.tr(
           { rid: c.id },
@@ -179,7 +168,7 @@ export function render(route) {
       const rows = visibleGrants();
       return rows.length
         ? table(
-          ["User", "Client", "Scopes", "Resource", "Created", "Last used"],
+          ["User", "Client", "Scopes", "Resource", "Created", "Last used", {}],
           rows.map((g) =>
             t.tr(
               { rid: g.id },

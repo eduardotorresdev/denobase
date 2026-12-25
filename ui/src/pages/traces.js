@@ -14,6 +14,7 @@ import {
   page,
   pager,
   pbDate,
+  table,
   toast,
 } from "../ui.js";
 import { showLog, statsChart } from "./logs.js";
@@ -60,62 +61,45 @@ const slowFilter = () => `(root=1&&duration>=${slowMs()})`;
 
 function tracesTable(items, onOpen) {
   const max = Math.max(...items.map((x) => x.duration), 1);
-  return t.div(
-    { className: "table-wrap" },
-    t.table(
-      { className: "table table-dense" },
-      t.thead(
-        null,
-        t.tr(
+  return table(
+    ["Status", "Name", "HTTP", { textContent: "Duration", style: "width:180px" }, "Spans", "Trace id", "Started"],
+    items.map((tr) =>
+      t.tr(
+        {
+          className: "clickable",
+          onclick: () => onOpen(tr),
+        },
+        t.td(null, statusBadge(tr.status)),
+        t.td({ className: "mono ellipsis", title: tr.name, textContent: tr.name }),
+        t.td(null, httpStatus(tr.attributes)),
+        t.td(
           null,
-          t.th({ textContent: "Status" }),
-          t.th({ textContent: "Name" }),
-          t.th({ textContent: "HTTP" }),
-          t.th({ textContent: "Duration", style: "width:180px" }),
-          t.th({ textContent: "Spans" }),
-          t.th({ textContent: "Trace id" }),
-          t.th({ textContent: "Started" }),
-        ),
-      ),
-      t.tbody(
-        null,
-        ...items.map((tr) =>
-          t.tr(
-            { className: "clickable", onclick: () => onOpen(tr) },
-            t.td(null, statusBadge(tr.status)),
-            t.td({ className: "mono ellipsis", title: tr.name, textContent: tr.name }),
-            t.td(null, httpStatus(tr.attributes)),
-            t.td(
-              null,
-              t.div(
-                { className: "row", style: "flex-wrap:nowrap;gap:6px" },
-                t.div(
-                  { className: "trace-bar-track", style: "flex:1;margin:0" },
-                  t.i({
-                    className: `trace-bar ${tr.status === 2 ? "root" : ""}`,
-                    style: `left:0;width:${Math.max(1, (tr.duration / max) * 100).toFixed(2)}%`,
-                  }),
-                ),
-                t.span({
-                  className: "mono muted",
-                  style: "min-width:58px;text-align:right",
-                  textContent: ms(tr.duration),
-                }),
-              ),
+          t.div(
+            { className: "row", style: "flex-wrap:nowrap;gap:6px" },
+            t.div(
+              { className: "trace-bar-track", style: "flex:1;margin:0" },
+              t.i({
+                className: `trace-bar ${tr.status === 2 ? "root" : ""}`,
+                style: `left:0;width:${Math.max(1, (tr.duration / max) * 100).toFixed(2)}%`,
+              }),
             ),
-            t.td(
-              { className: "mono muted" },
-              `${tr.spanCount}`,
-              tr.errorCount
-                ? t.span({ style: "color:var(--danger, #c00)", textContent: ` · ${tr.errorCount} err` })
-                : null,
-            ),
-            t.td({ className: "mono muted", textContent: tr.traceId.slice(0, 12) }),
-            t.td(null, formattedDate(tr.created || startDate(tr.start))),
-          )
+            t.span({
+              className: "mono muted",
+              style: "min-width:58px;text-align:right",
+              textContent: ms(tr.duration),
+            }),
+          ),
         ),
-      ),
+        t.td(
+          { className: "mono muted" },
+          `${tr.spanCount}`,
+          tr.errorCount ? t.span({ style: "color:var(--danger, #c00)", textContent: ` · ${tr.errorCount} err` }) : null,
+        ),
+        t.td({ className: "mono muted", textContent: tr.traceId.slice(0, 12) }),
+        t.td(null, formattedDate(tr.created || startDate(tr.start))),
+      )
     ),
+    "table table-dense",
   );
 }
 

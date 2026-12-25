@@ -1,5 +1,5 @@
 import { errMessage } from "../pb.js";
-import { badge, errorState, field, loading, modal, onUnmount, page, toast, toastError } from "../ui.js";
+import { badge, errorState, field, loading, modal, onUnmount, page, table, toast, toastError } from "../ui.js";
 import { collectionRow } from "./collections.js";
 import { spring } from "../spring.js";
 import { isTimeZone, offsetLabel } from "../time.js";
@@ -467,32 +467,16 @@ export function render(route) {
         badge(rl.enabled ? "enabled" : "disabled", rl.enabled ? "success" : "neutral"),
       ),
       rules.length
-        ? t.div(
-          { className: "table-wrap" },
-          t.table(
-            { className: "table" },
-            t.thead(
+        ? table(
+          ["Label", "Audience", "Max requests", "Duration (s)"],
+          rules.map((r) =>
+            t.tr(
               {},
-              t.tr(
-                {},
-                t.th({ textContent: "Label" }),
-                t.th({ textContent: "Audience" }),
-                t.th({ textContent: "Max requests" }),
-                t.th({ textContent: "Duration (s)" }),
-              ),
-            ),
-            t.tbody(
-              {},
-              rules.map((r) =>
-                t.tr(
-                  {},
-                  t.td({ className: "mono", textContent: r.label }),
-                  t.td({ textContent: r.audience || "all" }),
-                  t.td({ textContent: String(r.maxRequests) }),
-                  t.td({ textContent: String(r.duration) }),
-                )
-              ),
-            ),
+              t.td({ className: "mono", textContent: r.label }),
+              t.td({ textContent: r.audience || "all" }),
+              t.td({ textContent: String(r.maxRequests) }),
+              t.td({ textContent: String(r.duration) }),
+            )
           ),
         )
         : t.p({ className: "muted", textContent: "No rules." }),

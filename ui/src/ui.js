@@ -166,6 +166,18 @@ export function empty(text = "Nothing here yet.", action = null) {
   );
 }
 
+/** Table in its scroll box. A head cell is its text, or the props of its <th>. */
+export function table(head, rows, className = "table") {
+  return t.div(
+    { className: "table-wrap" },
+    t.table(
+      { className },
+      t.thead({}, t.tr({}, head.map((h) => t.th(typeof h === "string" ? { textContent: h } : h)))),
+      t.tbody({}, rows),
+    ),
+  );
+}
+
 /** Big number + label (+ optional delta text). value/label may be functions. */
 export function stat(value, label, delta = "") {
   return t.div(

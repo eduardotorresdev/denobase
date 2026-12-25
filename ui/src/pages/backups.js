@@ -9,6 +9,7 @@ import {
   loading,
   modal,
   page,
+  table,
   toast,
   toastError,
 } from "../ui.js";
@@ -173,46 +174,6 @@ export function render(_route) {
   load();
 
   const fileInput = t.input({ type: "file", accept: ".zip,application/zip", hidden: true, onchange: upload });
-
-  function table() {
-    return t.div(
-      { className: "table-wrap" },
-      t.table(
-        { className: "table" },
-        t.thead(
-          {},
-          t.tr(
-            {},
-            t.th({ textContent: "Name" }),
-            t.th({ textContent: "Size" }),
-            t.th({ textContent: "Date" }),
-            t.th({}),
-          ),
-        ),
-        t.tbody(
-          {},
-          data.items.map((b) =>
-            t.tr(
-              { rid: b.key },
-              t.td({ className: "mono", textContent: b.key }),
-              t.td({ className: "muted", textContent: formatBytes(b.size) }),
-              t.td({}, formattedDate(b.modified)),
-              t.td(
-                { className: "actions" },
-                t.button({
-                  className: "btn btn-xs btn-ghost",
-                  textContent: "Download",
-                  onclick: () => download(b.key),
-                }),
-                t.button({ className: "btn btn-xs btn-ghost", textContent: "Restore", onclick: () => restore(b.key) }),
-                t.button({ className: "btn btn-xs btn-danger", textContent: "Delete", onclick: () => remove(b.key) }),
-              ),
-            )
-          ),
-        ),
-      ),
-    );
-  }
 
   const settings = () => app.store.settings?.backups || {};
   const CLOCK =
@@ -459,7 +420,27 @@ export function render(_route) {
           t.button({ className: "btn btn-sm btn-primary", textContent: "Create backup", onclick: openCreate }),
         );
       }
-      return table();
+      return table(
+        ["Name", "Size", "Date", {}],
+        data.items.map((b) =>
+          t.tr(
+            { rid: b.key },
+            t.td({ className: "mono", textContent: b.key }),
+            t.td({ className: "muted", textContent: formatBytes(b.size) }),
+            t.td({}, formattedDate(b.modified)),
+            t.td(
+              { className: "actions" },
+              t.button({
+                className: "btn btn-xs btn-ghost",
+                textContent: "Download",
+                onclick: () => download(b.key),
+              }),
+              t.button({ className: "btn btn-xs btn-ghost", textContent: "Restore", onclick: () => restore(b.key) }),
+              t.button({ className: "btn btn-xs btn-danger", textContent: "Delete", onclick: () => remove(b.key) }),
+            ),
+          )
+        ),
+      );
     }),
   );
 }

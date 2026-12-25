@@ -1,5 +1,5 @@
 import { humanizeCron, lastRun, nextRun } from "../cron.js";
-import { badge, empty, errorState, formatDate, loading, page, toastError } from "../ui.js";
+import { badge, empty, errorState, formatDate, loading, page, table, toastError } from "../ui.js";
 import { healthAlarms, jobsTable, openJob, statusKind } from "./queue.js";
 import { alarms, timeCell, tzTip } from "../alerts.js";
 
@@ -159,25 +159,10 @@ export function render(_route) {
       const top = data.health ? alarms(healthAlarms(data.health).filter((a) => /^Scheduler/.test(a.title))) : null;
       return [
         top,
-        t.div(
-          { className: "table-wrap" },
-          t.table(
-            { className: "table" },
-            t.thead(
-              {},
-              t.tr(
-                {},
-                t.th({ textContent: "Id" }),
-                t.th({ textContent: "Expression" }),
-                t.th({ textContent: "Next run", title: tzTip() }),
-                t.th({ textContent: "Last" }),
-                t.th({ textContent: "24h", title: "runs / failed, or failed only" }),
-                t.th({}),
-              ),
-            ),
-            t.tbody({}, data.jobs.flatMap(row)),
-          ),
-        ),
+        table(["Id", "Expression", { textContent: "Next run", title: tzTip() }, "Last", {
+          textContent: "24h",
+          title: "runs / failed, or failed only",
+        }, {}], data.jobs.flatMap(row)),
       ];
     },
   );

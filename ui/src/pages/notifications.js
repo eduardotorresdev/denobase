@@ -8,6 +8,7 @@ import {
   onUnmount,
   page,
   pager,
+  table,
   toast,
   toastError,
 } from "../ui.js";
@@ -185,23 +186,7 @@ export function render(_route) {
       return t.div(
         {},
         whatsappCard(),
-        t.div(
-          { className: "table-wrap" },
-          t.table(
-            { className: "table" },
-            t.thead(
-              {},
-              t.tr(
-                {},
-                t.th({ textContent: "Provider" }),
-                t.th({ textContent: "Channels" }),
-                t.th({ textContent: "State" }),
-                t.th({}),
-              ),
-            ),
-            t.tbody({}, data.providers.map(providerRow)),
-          ),
-        ),
+        table(["Provider", "Channels", "State", {}], data.providers.map(providerRow)),
         t.div(
           { className: "page-actions" },
           t.strong({ textContent: "Send log" }),
@@ -219,22 +204,7 @@ export function render(_route) {
           ),
         ),
         data.log.items.length
-          ? t.div(
-            { className: "table-wrap" },
-            t.table(
-              { className: "table" },
-              t.thead(
-                {},
-                t.tr(
-                  {},
-                  ["Created", "Provider", "To", "Message", "Status", "Attempts", ""].map((h) =>
-                    t.th({ textContent: h })
-                  ),
-                ),
-              ),
-              t.tbody({}, data.log.items.map(logRow)),
-            ),
-          )
+          ? table(["Created", "Provider", "To", "Message", "Status", "Attempts", {}], data.log.items.map(logRow))
           : empty("Nothing sent yet."),
         pager(data.log, (p) => loadLog(p).catch(toastError)),
       );

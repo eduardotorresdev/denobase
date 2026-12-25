@@ -9,6 +9,7 @@ import {
   onUnmount,
   page,
   pager,
+  table,
   toast,
   toastError,
 } from "../ui.js";
@@ -140,24 +141,19 @@ function healthView(h, showDead) {
   // Live nodes only, unless asked: every deploy leaves a dead row for a day. The dead ones faded, below.
   const nodes = h.nodes.filter((n) => showDead || n.alive)
     .sort((a, b) => Number(b.alive) - Number(a.alive) || b.started - a.started);
-  const table = t.div(
-    { className: "table-wrap" },
-    t.table(
-      { className: "table table-dense" },
-      t.thead(
-        {},
-        t.tr(
-          {},
-          t.th({ textContent: "Node" }),
-          t.th({ textContent: "Kind" }),
-          t.th({ textContent: "Queues", title: "Queues it claims from; its handlers in each row's tooltip" }),
-          t.th({ textContent: "Running", title: "Jobs running there now" }),
-          t.th({ textContent: "Up", title: "Since the process started" }),
-          t.th({ textContent: "Beat", title: "Its last heartbeat; a node silent 15 s is dead" }),
-        ),
-      ),
-      t.tbody(
-        {},
+  return t.div(
+    { className: "stack" },
+    t.div({ className: "queue-grid" }, cards),
+    nodes.length
+      ? table(
+        [
+          "Node",
+          "Kind",
+          { textContent: "Queues", title: "Queues it claims from; its handlers in each row's tooltip" },
+          { textContent: "Running", title: "Jobs running there now" },
+          { textContent: "Up", title: "Since the process started" },
+          { textContent: "Beat", title: "Its last heartbeat; a node silent 15 s is dead" },
+        ],
         nodes.map((n) =>
           t.tr(
             { style: n.alive ? "" : "opacity:.5" },
@@ -172,14 +168,8 @@ function healthView(h, showDead) {
             t.td({}, timeCell(new Date(n.beat).toISOString(), h.now)),
           )
         ),
-      ),
-    ),
-  );
-  return t.div(
-    { className: "stack" },
-    t.div({ className: "queue-grid" }, cards),
-    nodes.length
-      ? table
+        "table table-dense",
+      )
       : h.nodes.length
       ? null
       : t.p({ className: "muted", textContent: "In memory: jobs run in this process." }),
@@ -396,16 +386,10 @@ function columns(status, now) {
 /** A jobs table; `status` picks the columns of that tab (none: a mixed list with a status column). */
 export function jobsTable(items, onopen, status = null) {
   const cols = columns(status, Date.now());
-  return t.div(
-    { className: "table-wrap" },
-    t.table(
-      { className: "table table-dense" },
-      t.thead({}, t.tr({}, cols.map((c) => t.th({ textContent: c.h, title: c.tip || "" })))),
-      t.tbody(
-        {},
-        items.map((j) => t.tr({ className: "clickable", onclick: () => onopen(j.id) }, cols.map((c) => c.c(j)))),
-      ),
-    ),
+  return table(
+    cols.map((c) => ({ textContent: c.h, title: c.tip || "" })),
+    items.map((j) => t.tr({ className: "clickable", onclick: () => onopen(j.id) }, cols.map((c) => c.c(j)))),
+    "table table-dense",
   );
 }
 

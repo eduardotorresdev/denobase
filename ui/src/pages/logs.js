@@ -11,6 +11,7 @@ import {
   page,
   pager,
   pbDate,
+  table,
 } from "../ui.js";
 
 // PB slog levels.
@@ -201,41 +202,24 @@ export function render(route) {
     if (s.loading && !s.items.length) return tableBox.replaceChildren(loading());
     if (!s.items.length) return tableBox.replaceChildren(empty("No logs match the filter."));
     tableBox.replaceChildren(
-      t.div(
-        { className: "table-wrap" },
-        t.table(
-          { className: "table table-dense" },
-          t.thead(
-            null,
-            t.tr(
-              null,
-              t.th({ textContent: "Level" }),
-              t.th({ textContent: "Method" }),
-              t.th({ textContent: "Status" }),
-              t.th({ textContent: "URL / message" }),
-              t.th({ textContent: "Time" }),
-              t.th({ textContent: "Created" }),
-            ),
-          ),
-          t.tbody(
-            null,
-            ...s.items.map((log) => {
-              const d = log.data || {};
-              return t.tr(
-                { className: "clickable", onclick: () => showLog(log) },
-                t.td(null, levelBadge(log.level)),
-                t.td({ className: "mono", textContent: d.method || "" }),
-                t.td(null, d.status ? badge(String(d.status), statusKind(d.status)) : null),
-                t.td({ className: "mono ellipsis", title: d.url || log.message, textContent: d.url || log.message }),
-                t.td({
-                  className: "muted mono",
-                  textContent: d.execTime != null ? `${Number(d.execTime).toFixed(1)}ms` : "",
-                }),
-                t.td(null, formattedDate(log.created)),
-              );
+      table(
+        ["Level", "Method", "Status", "URL / message", "Time", "Created"],
+        s.items.map((log) => {
+          const d = log.data || {};
+          return t.tr(
+            { className: "clickable", onclick: () => showLog(log) },
+            t.td(null, levelBadge(log.level)),
+            t.td({ className: "mono", textContent: d.method || "" }),
+            t.td(null, d.status ? badge(String(d.status), statusKind(d.status)) : null),
+            t.td({ className: "mono ellipsis", title: d.url || log.message, textContent: d.url || log.message }),
+            t.td({
+              className: "muted mono",
+              textContent: d.execTime != null ? `${Number(d.execTime).toFixed(1)}ms` : "",
             }),
-          ),
-        ),
+            t.td(null, formattedDate(log.created)),
+          );
+        }),
+        "table table-dense",
       ),
       pager(s, (p) => {
         s.page = p;

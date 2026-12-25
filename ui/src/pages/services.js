@@ -1,4 +1,4 @@
-import { badge, confirm, empty, errorState, loading, onUnmount, page, toast, toastError } from "../ui.js";
+import { badge, confirm, empty, errorState, loading, onUnmount, page, table, toast, toastError } from "../ui.js";
 import { alarms, timeCell } from "../alerts.js";
 import { age, shortNode } from "./queue.js";
 
@@ -167,26 +167,19 @@ export function render() {
               "workers in another container or host sharing pb_data cannot call its services. Use a shorter pb_data path.",
           })),
         ]),
-        t.div(
-          { className: "table-wrap" },
-          t.table(
-            { className: "table table-dense svc-table" },
-            t.thead(
-              {},
-              t.tr(
-                {},
-                t.th({ textContent: "Service" }),
-                t.th({ textContent: "Node" }),
-                t.th({ textContent: "State" }),
-                t.th({ textContent: "Up" }),
-                t.th({ textContent: "Crashes", title: "Crashes in a row" }),
-                t.th({ textContent: "Last crash", title: "When and why it last went down" }),
-                t.th({ textContent: "Calls / errors", title: "Calls served on that node since it started" }),
-                t.th({}),
-              ),
-            ),
-            t.tbody({}, items.map(row)),
-          ),
+        table(
+          [
+            "Service",
+            "Node",
+            "State",
+            "Up",
+            { textContent: "Crashes", title: "Crashes in a row" },
+            { textContent: "Last crash", title: "When and why it last went down" },
+            { textContent: "Calls / errors", title: "Calls served on that node since it started" },
+            {},
+          ],
+          items.map(row),
+          "table table-dense svc-table",
         ),
       );
     },

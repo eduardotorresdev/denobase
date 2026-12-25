@@ -1,5 +1,5 @@
 // "API preview" dialog of a collection: operations on the left, params/body/responses and SDK snippets on the right.
-import { badge, copyButton, modal } from "../ui.js";
+import { badge, copyButton, modal, table } from "../ui.js";
 
 const LANG_KEY = "denobase_api_lang";
 const LANGS = ["JavaScript", "Dart", "curl", "Python", "Go"];
@@ -385,54 +385,36 @@ function snippets(op, baseUrl) {
 function paramsTable(query) {
   const keys = Object.keys(query);
   if (!keys.length) return null;
-  return t.div(
-    { className: "table-wrap" },
-    t.table(
-      { className: "table api-table" },
-      t.thead(
+  return table(
+    ["Param", "Type", "Description"],
+    keys.map((k) =>
+      t.tr(
         {},
-        t.tr({}, t.th({ textContent: "Param" }), t.th({ textContent: "Type" }), t.th({ textContent: "Description" })),
-      ),
-      t.tbody(
-        {},
-        keys.map((k) =>
-          t.tr(
-            {},
-            t.td({ className: "mono", textContent: k }),
-            t.td({}, badge(query[k][0], "info")),
-            t.td({ className: "api-desc", textContent: query[k][1] }),
-          )
-        ),
-      ),
+        t.td({ className: "mono", textContent: k }),
+        t.td({}, badge(query[k][0], "info")),
+        t.td({ className: "api-desc", textContent: query[k][1] }),
+      )
     ),
+    "table api-table",
   );
 }
 
 function bodyTable(fields) {
   if (!fields?.length) return t.p({ className: "muted", textContent: "No body fields." });
-  return t.div(
-    { className: "table-wrap" },
-    t.table(
-      { className: "table api-table" },
-      t.thead(
+  return table(
+    ["Field", "Type", "Required"],
+    fields.map((f) =>
+      t.tr(
         {},
-        t.tr({}, t.th({ textContent: "Field" }), t.th({ textContent: "Type" }), t.th({ textContent: "Required" })),
-      ),
-      t.tbody(
-        {},
-        fields.map((f) =>
-          t.tr(
-            {},
-            t.td({ className: "mono", textContent: f.name }),
-            t.td({}, badge(f.type, "info")),
-            t.td(
-              {},
-              f.required ? badge("required", "warning") : t.span({ className: "muted", textContent: "optional" }),
-            ),
-          )
+        t.td({ className: "mono", textContent: f.name }),
+        t.td({}, badge(f.type, "info")),
+        t.td(
+          {},
+          f.required ? badge("required", "warning") : t.span({ className: "muted", textContent: "optional" }),
         ),
-      ),
+      )
     ),
+    "table api-table",
   );
 }
 

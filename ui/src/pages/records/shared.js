@@ -1,6 +1,6 @@
 // Helpers shared by the collections, records and recordForm pages.
 import { findCollection, loadCollections } from "../../store.js";
-import { badge, formatDate, jsonView, modal } from "../../ui.js";
+import { badge, formatDate, jsonView, modal, table } from "../../ui.js";
 import { thumbsEditor } from "../../thumbs.js";
 
 /** Badge kind per collection type. */
@@ -16,25 +16,15 @@ export function openSchema(col) {
   modal(
     t.div(
       { className: "stack" },
-      t.div(
-        { className: "table-wrap" },
-        t.table(
-          { className: "table" },
-          t.thead(
+      table(
+        ["Field", "Type", "Flags"],
+        (col.fields || []).map((f) =>
+          t.tr(
             {},
-            t.tr({}, t.th({ textContent: "Field" }), t.th({ textContent: "Type" }), t.th({ textContent: "Flags" })),
-          ),
-          t.tbody(
-            {},
-            (col.fields || []).map((f) =>
-              t.tr(
-                {},
-                t.td({ className: "mono", textContent: f.name }),
-                t.td({ textContent: f.type }),
-                t.td({ className: "muted", textContent: flags(f) }),
-              )
-            ),
-          ),
+            t.td({ className: "mono", textContent: f.name }),
+            t.td({ textContent: f.type }),
+            t.td({ className: "muted", textContent: flags(f) }),
+          )
         ),
       ),
       // Thumbs are edited where they can be: the declaration in code. The editor checks them like the server does.
