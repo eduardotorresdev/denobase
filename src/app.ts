@@ -217,23 +217,14 @@ export function createApp(opts: AppOptions): App {
     span: (name, attrs, fn) => tracer.span(name, attrs as Attrs, () => fn()),
     query: ({ limit, filter }) => Promise.resolve(traces.listTraces({ filter, perPage: limit })),
   });
+  const parts = { db, store, mailer, realtime, settings, logs, tracer, traces, queue, backups, filesMigration };
   const ctx: Ctx = {
-    db,
-    store,
-    mailer,
+    ...parts,
     collections: opts.collections ?? registry,
     s,
-    realtime,
-    settings,
     onSettingsChange,
-    logs,
-    tracer,
-    traces,
     requests,
-    queue,
     services: () => services,
-    backups,
-    filesMigration,
     adminUi: opts.adminUiDir === false
       ? undefined
       : typeof opts.adminUiDir === "string"
@@ -264,20 +255,10 @@ export function createApp(opts: AppOptions): App {
       requests.flush();
     })();
   const app: App = {
-    db,
-    store,
-    mailer,
-    realtime,
-    settings,
-    logs,
-    tracer,
-    traces,
-    queue,
+    ...parts,
     services,
     setup: opts.setup === undefined ? undefined : String(opts.setup),
     role,
-    backups,
-    filesMigration,
     http,
     fetch: http.fetch,
     mcp,
