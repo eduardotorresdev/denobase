@@ -15,11 +15,6 @@ export function isSuperuser() {
   return app.pb.authStore.isValid && app.pb.authStore.record?.collectionName === "_superusers";
 }
 
-/** Error message from an SDK ClientResponseError (or anything thrown). */
-export function errMessage(err) {
-  return err?.response?.message || err?.message || String(err);
-}
-
 /** Field errors of a 400 (`{ field: message }`), for forms. */
 export function fieldErrors(err) {
   const out = {};

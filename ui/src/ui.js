@@ -17,10 +17,15 @@ export function dismissToast(id) {
   if (i >= 0) app.store.toasts.splice(i, 1);
 }
 
+/** Error message from an SDK ClientResponseError (or anything thrown). */
+export function errMessage(err) {
+  return err?.response?.message || err?.message || String(err);
+}
+
 /** Toast for a thrown SDK error (ignores autocancelled requests). */
 export function toastError(err) {
   if (err?.isAbort) return;
-  toast(err?.response?.message || err?.message || String(err), "error", 6000);
+  toast(errMessage(err), "error", 6000);
 }
 
 /**
@@ -222,7 +227,7 @@ export async function loadInto(state, fn) {
 export function errorState(err, retry) {
   return t.div(
     { className: "state state-error" },
-    t.span({ textContent: err?.response?.message || err?.message || String(err) }),
+    t.span({ textContent: errMessage(err) }),
     retry ? t.button({ className: "btn btn-sm", textContent: "Retry", onclick: retry }) : null,
   );
 }

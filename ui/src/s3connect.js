@@ -3,8 +3,7 @@
  * paste any bucket URL to fill the form, pick the provider by name, and watch a staged check of the unsaved draft
  * (reach, sign in, bucket, write, read back, clean up) with one-click fixes for what the server points out.
  */
-import { field, onUnmount, switchButton } from "./ui.js";
-import { errMessage } from "./pb.js";
+import { errMessage, field, onUnmount, switchButton } from "./ui.js";
 import {
   checkable,
   detectProvider,

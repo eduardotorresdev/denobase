@@ -1,8 +1,9 @@
-import { errMessage, fieldErrors } from "../pb.js";
+import { fieldErrors } from "../pb.js";
 import {
   confirmDelete,
   dialogActions,
   empty,
+  errMessage,
   field,
   formatBytes,
   formattedDate,
@@ -90,9 +91,7 @@ export function render(_route) {
   async function download(key) {
     try {
       const token = await app.pb.files.getToken();
-      const a = document.createElement("a");
-      a.href = app.pb.backups.getDownloadURL(token, key);
-      a.download = key;
+      const a = t.a({ href: app.pb.backups.getDownloadURL(token, key), download: key });
       document.body.appendChild(a);
       a.click();
       a.remove();
