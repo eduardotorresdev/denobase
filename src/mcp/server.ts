@@ -142,12 +142,7 @@ async function visibleKind(
   const templates = reads ? await pick(sorted(reg.templates)) : [];
   return () => [
     ...resources.map((def) =>
-      server.registerResource(
-        def.name,
-        def.uri,
-        { title: def.title ?? def.name, description: def.description, mimeType: def.mimeType, ...cache(def.ttlMs) },
-        async (uri) => readContents(uri.href, await guardRead(uri.href, () => def.read(ctx)), def.mimeType),
-      )
+      server.registerResource(def.name, def.uri, metadata(def), (uri) => read(uri, def, () => def.read(ctx)))
     ),
     ...templates.map((def) => registerTemplate(server, def, ctx)),
   ];
@@ -166,33 +161,38 @@ function registerTemplate(server: McpServer, def: McpResourceTemplateDef, ctx: M
   return server.registerResource(
     def.name,
     template,
-    { title: def.title ?? def.name, description: def.description, mimeType: def.mimeType, ...cache(def.ttlMs) },
-    async (uri, vars) =>
-      readContents(uri.href, await guardRead(uri.href, () => def.read(uri, flatVars(vars), ctx)), def.mimeType),
+    metadata(def),
+    (uri, vars) => read(uri, def, () => def.read(uri, flatVars(vars), ctx)),
   );
 }
 
 function registerPrompt(server: McpServer, def: McpPromptDef, ctx: McpCtx): Handle {
-  const render = async (args: Record<string, unknown>) => {
-    const out = await guardPrompt(async () => await def.render(args as never, ctx));
+  const render = async (args: unknown) => {
+    // The same contract as a resource read: a 4xx is the caller's arguments (invalid params), the rest internal.
+    const out = await protocolErrors(
+      () => def.render((def.args ? args : {}) as never, ctx),
+      (status) => status < 500 ? ProtocolErrorCode.InvalidParams : ProtocolErrorCode.InternalError,
+    );
     const messages: McpPromptMessage[] = typeof out === "string"
       ? [{ role: "user", content: { type: "text", text: out } }]
       : out;
     return { description: def.description, messages };
   };
-  if (def.args) {
-    return server.registerPrompt(
-      def.name,
-      { title: def.title, description: def.description, argsSchema: def.args },
-      (args) => render(args),
-    );
-  }
-  return server.registerPrompt(def.name, { title: def.title, description: def.description }, () => render({}));
+  return server.registerPrompt(
+    def.name,
+    { title: def.title, description: def.description, argsSchema: def.args },
+    render,
+  );
 }
 
-function cache(ttlMs?: number) {
-  return ttlMs ? { cacheHint: { ttlMs, cacheScope: "private" as const } } : {};
-}
+type ResourceDef = Pick<McpResourceTemplateDef, "name" | "title" | "description" | "mimeType" | "ttlMs">;
+
+const metadata = ({ name, title = name, description, mimeType, ttlMs }: ResourceDef) => ({
+  title,
+  description,
+  mimeType,
+  ...(ttlMs ? { cacheHint: { ttlMs, cacheScope: "private" as const } } : {}),
+});
 
 function flatVars(vars: Record<string, string | string[]>): Record<string, string> {
   return Object.fromEntries(Object.entries(vars).map(([k, v]) => [k, Array.isArray(v) ? v.join(",") : v]));
@@ -203,31 +203,24 @@ function flatVars(vars: Record<string, string | string[]>): Record<string, strin
  * data) plus the uri: 404 (and 403, which access answers for what the caller may not see) is resource not found
  * (the SDK sends it as -32602 with data.uri, the 2026-07-28 rule), 400 is invalid params, the rest internal.
  */
-async function guardRead(uri: string, fn: () => Promise<McpReadResult>): Promise<McpReadResult> {
-  try {
-    return await fn();
-  } catch (e) {
-    if (!(e instanceof ApiError)) throw e;
-    const data = { uri, ...apiErrorBody(e) };
-    if (e.status === 404 || e.status === 403) {
-      throw new ProtocolError(ProtocolErrorCode.ResourceNotFound, e.message, data);
-    }
-    throw new ProtocolError(
-      e.status === 400 ? ProtocolErrorCode.InvalidParams : ProtocolErrorCode.InternalError,
-      e.message,
-      data,
-    );
-  }
+async function read(uri: URL, def: ResourceDef, fn: () => Promise<McpReadResult>) {
+  const value = await protocolErrors(fn, (status) => {
+    if (status === 404 || status === 403) return ProtocolErrorCode.ResourceNotFound;
+    return status === 400 ? ProtocolErrorCode.InvalidParams : ProtocolErrorCode.InternalError;
+  }, { uri: uri.href });
+  return readContents(uri.href, value, def.mimeType);
 }
 
-/** The same contract for prompts: a 4xx is the caller's arguments (invalid params), the rest internal. */
-async function guardPrompt<T>(fn: () => Promise<T>): Promise<T> {
+async function protocolErrors<T>(
+  fn: () => T | Promise<T>,
+  codeOf: (status: number) => ProtocolErrorCode,
+  extra: { uri?: string } = {},
+): Promise<T> {
   try {
     return await fn();
   } catch (e) {
     if (!(e instanceof ApiError)) throw e;
-    const code = e.status < 500 ? ProtocolErrorCode.InvalidParams : ProtocolErrorCode.InternalError;
-    throw new ProtocolError(code, e.message, apiErrorBody(e));
+    throw new ProtocolError(codeOf(e.status), e.message, { ...extra, ...apiErrorBody(e) });
   }
 }
 
@@ -239,7 +232,7 @@ function registerTool(server: McpServer, host: McpHost, def: McpToolDef, ctx: Mc
       title: def.title,
       description: def.description,
       inputSchema: def.input,
-      ...(def.output ? { outputSchema: def.output } : {}),
+      outputSchema: def.output,
       annotations: {
         title: def.title,
         readOnlyHint: a.readOnly,

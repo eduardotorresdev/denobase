@@ -158,7 +158,7 @@ export class McpHost implements Mcp {
       description: "Recent traces from the plugged telemetry provider.",
       visibility: "superuser",
       annotations: { readOnly: true },
-      input: zTraces(),
+      input: z.object({ limit: z.number().int().min(1).max(500).optional(), filter: z.string().optional() }),
       handler: (args) => query({ limit: args.limit ?? 50, filter: args.filter }),
     });
   }
@@ -179,11 +179,4 @@ export class McpHost implements Mcp {
 /** The RFC 8707 resource id of this server: <base>/api/mcp (base without a trailing slash). */
 export function mcpResource(base: string): string {
   return `${base.replace(/\/+$/, "")}${MCP_PATH}`;
-}
-
-function zTraces() {
-  return z.object({
-    limit: z.number().int().min(1).max(500).optional(),
-    filter: z.string().optional(),
-  });
 }
