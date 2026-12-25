@@ -1,6 +1,5 @@
 import { SOCKET_PREFIX } from "../services/socket.ts";
-import { backup, type DatabaseSync } from "node:sqlite";
-import { Inflate, zipSync } from "fflate";
+import { Inflate } from "fflate";
 import { crc32 } from "node:zlib";
 
 /** The zip a backup is: data.db and auxiliary.db snapshots plus the rest of pb_data, as PB lays it out. */
@@ -14,45 +13,6 @@ export function excluded(topLevelName: string): boolean {
   return topLevelName === "backups" || topLevelName === ".pb_temp_to_delete" || topLevelName === ".restoring" ||
     topLevelName === ".restoring.tmp" || topLevelName.startsWith(SOCKET_PREFIX) ||
     /^(data|auxiliary)\.db(-wal|-shm|-journal)?$/.test(topLevelName);
-}
-
-/** Every file under dir as "rel/path" -> bytes, skipping the excluded top-level entries. */
-export async function collect(
-  dir: string,
-  prefix: string,
-  files: Record<string, Uint8Array>,
-  includeStorage = true,
-): Promise<void> {
-  for await (const e of Deno.readDir(dir)) {
-    if (!prefix && (excluded(e.name) || (!includeStorage && e.name === "storage"))) continue;
-    const rel = prefix + e.name;
-    if (e.isDirectory) await collect(`${dir}/${e.name}`, `${rel}/`, files, includeStorage);
-    else if (e.isFile) files[rel] = await Deno.readFile(`${dir}/${e.name}`);
-  }
-}
-
-/**
- * Zips a consistent copy of pb_data: each db through SQLite's online backup API (Deno's sqlite refuses VACUUM INTO
- * and ATTACH on other files), then the other files as they are on disk.
- */
-export async function archive(
-  dataDir: string,
-  dbs: Record<string, DatabaseSync>,
-  includeStorage = true,
-): Promise<Uint8Array> {
-  const tmp = await Deno.makeTempDir();
-  try {
-    const files: Record<string, Uint8Array> = {};
-    for (const [name, db] of Object.entries(dbs)) {
-      const path = `${tmp}/${name}`;
-      await backup(db, path);
-      files[name] = await Deno.readFile(path);
-    }
-    await collect(dataDir, "", files, includeStorage);
-    return zipSync(files);
-  } finally {
-    await Deno.remove(tmp, { recursive: true });
-  }
 }
 
 /** Compressed bytes per Inflate push: deflate expands at most ~1032x, so one push yields at most ~8 MiB. */

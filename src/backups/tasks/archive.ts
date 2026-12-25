@@ -40,6 +40,7 @@ const STAGE_PREFIX = "pb_backup_stage_";
  * - The online backup copies each db in ONE step (rate -1), under one read snapshot: in WAL a reader blocks no one,
  *   while a stepped backup restarts from page one whenever another connection commits (the main thread writes the
  *   auxiliary db on every request), re-reading the file over and over.
+ *   (Deno's sqlite refuses VACUUM INTO and ATTACH on other files, so the online backup is the way to copy.)
  * - The zip is streamed a MiB at a time to the backups store (a local file, or an S3 multipart upload): the dbs
  *   never sit whole in memory.
  */

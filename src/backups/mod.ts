@@ -1,5 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
-import { archive } from "./archive.ts";
+import { backup, type DatabaseSync } from "node:sqlite";
 import { dbPath, runTask } from "../workers/mod.ts";
 import archiveTask, { type ArchiveInput } from "./tasks/archive.ts";
 import type { ExtractInput } from "./tasks/extract.ts";
@@ -87,23 +86,30 @@ export class Backups {
     const dbs: Record<string, DatabaseSync> = this.#withAux
       ? { "data.db": this.db, "auxiliary.db": this.auxDb }
       : { "data.db": this.db };
-    const paths = Object.entries(dbs).map(([name, db]) => [name, dbPath(db)] as const);
-    if (paths.some(([, p]) => !p)) {
-      // An in-memory db only exists on this connection, so it is snapshotted here.
-      await this.#store.write(key, await archive(this.dataDir, dbs, this.#filesLocal));
-      if (prune) await this.prune(prune.prefix, prune.maxKeep);
-      return;
-    }
     const input: ArchiveInput = {
       dataDir: this.dataDir,
-      dbPaths: Object.fromEntries(paths) as Record<string, string>,
+      dbPaths: {},
       store: { dir: this.#store.dir, s3: this.#store.s3 },
       key,
       includeStorage: this.#filesLocal,
       prune,
     };
-    if (ctx) await archiveTask(input, ctx);
-    else await runTask(new URL("./tasks/archive.ts", import.meta.url), input);
+    // An in-memory db only exists on this connection, so it is copied to a file here first.
+    let tmp: string | undefined;
+    try {
+      for (const [name, db] of Object.entries(dbs)) {
+        let path = dbPath(db);
+        if (!path) {
+          tmp ??= await Deno.makeTempDir();
+          await backup(db, path = `${tmp}/${name}`);
+        }
+        input.dbPaths[name] = path;
+      }
+      if (ctx) await archiveTask(input, ctx);
+      else await runTask(new URL("./tasks/archive.ts", import.meta.url), input);
+    } finally {
+      if (tmp) await Deno.remove(tmp, { recursive: true });
+    }
   }
 
   /**
