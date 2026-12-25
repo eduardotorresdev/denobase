@@ -6,7 +6,8 @@ import { randomToken, sha256 } from "./pkce.ts";
 import { splitScope } from "./scopes.ts";
 import { csrfValid, endSession, loadSession, sameOrigin } from "./session.ts";
 import { clientLabel, type Flow, formOf } from "./flow.ts";
-import type { OAuthClient, OAuthGrant, OAuthRequest, OAuthSession } from "./types.ts";
+import { grantOf, insert } from "./tables.ts";
+import type { OAuthClient, OAuthRequest, OAuthSession } from "./types.ts";
 
 /** onAuthorize's last word: the scopes to grant, or null (access_denied). */
 export async function decide(f: Flow, t: OAuthRequest, client: OAuthClient, user: AuthUser): Promise<string[] | null> {
@@ -29,49 +30,35 @@ export async function decide(f: Flow, t: OAuthRequest, client: OAuthClient, user
 
 /** Records the grant (scopes merged, consent remembered) and returns a fresh code for the client. */
 export async function issueCode(f: Flow, t: OAuthRequest, s: OAuthSession, scopes: string[]): Promise<string> {
-  const o = f.o;
+  const { db, settings } = f.o;
   const now = new Date().toISOString();
-  const db = o.db;
-  let g = db.prepare(
-    `SELECT * FROM _oauth_grants WHERE clientId = ? AND collection = ? AND recordId = ? AND resource = ?`,
-  ).get(t.clientId, s.collection, s.recordId, t.resource) as OAuthGrant | undefined;
+  let g = grantOf(db, t, s);
   if (g?.revokedAt) {
     // A revoked grant never comes back to life: its gid stays dead, the new authorization gets a new one.
     db.prepare(`DELETE FROM _oauth_grants WHERE id = ?`).run(g.id);
     g = undefined;
   }
-  const remember = o.settings.rememberConsent ? 1 : 0;
-  let grantId: string;
+  const { clientId, resource } = t;
+  const { collection, recordId } = s;
+  const given = { clientId, collection, recordId, resource, scope: scopes.join(" ") };
+  const remember = settings.rememberConsent ? 1 : 0;
+  const grantId = g?.id ?? randomToken(16);
   if (g) {
-    grantId = g.id;
     const merged = [...new Set([...splitScope(g.scope), ...scopes])].join(" ");
     db.prepare(`UPDATE _oauth_grants SET scope = ?, rememberConsent = ?, lastUsed = ? WHERE id = ?`)
-      .run(merged, remember, now, g.id);
-  } else {
-    grantId = randomToken(16);
-    db.prepare(
-      `INSERT INTO _oauth_grants (id, clientId, collection, recordId, resource, scope, rememberConsent, created,
-        lastUsed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(grantId, t.clientId, s.collection, s.recordId, t.resource, scopes.join(" "), remember, now, now);
-  }
+      .run(merged, remember, now, grantId);
+  } else insert(db, "_oauth_grants", { id: grantId, ...given, rememberConsent: remember, created: now, lastUsed: now });
   const code = randomToken();
-  db.prepare(
-    `INSERT INTO _oauth_codes (codeHash, grantId, clientId, redirectUri, codeChallenge, resource, scope, collection,
-      recordId, expires, redirectUriSent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    await sha256(code),
+  insert(db, "_oauth_codes", {
+    codeHash: await sha256(code),
     grantId,
-    t.clientId,
-    t.redirectUri,
-    t.codeChallenge,
-    t.resource,
-    scopes.join(" "),
-    s.collection,
-    s.recordId,
-    Date.now() + o.settings.codeTTL * 1000,
-    t.redirectUriSent,
-  );
-  touchClient(db, t.clientId);
+    ...given,
+    redirectUri: t.redirectUri,
+    codeChallenge: t.codeChallenge,
+    expires: Date.now() + settings.codeTTL * 1000,
+    redirectUriSent: t.redirectUriSent,
+  });
+  touchClient(db, clientId);
   return code;
 }
 

@@ -3,6 +3,7 @@ import type { AppEnv } from "../http/app.ts";
 import { realIp } from "../http/logs.ts";
 import type { OAuthCtx } from "./context.ts";
 import { randomToken, safeEqual, sha256 } from "./pkce.ts";
+import { insert } from "./tables.ts";
 import type { OAuthSession } from "./types.ts";
 
 const NAME = "denobase_oauth";
@@ -76,20 +77,11 @@ export async function startSession(
     created: now,
     expires: now + ttl * 1000,
   };
-  o.db.prepare(
-    `INSERT INTO _oauth_sessions (idHash, collection, recordId, csrf, keyHash, userAgent, ipHash, created, expires)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    s.idHash,
-    collection,
-    recordId,
-    s.csrf,
-    s.keyHash,
-    (c.req.header("user-agent") ?? "").slice(0, 200),
-    await sha256(realIp(c, o.http)),
-    now,
-    s.expires,
-  );
+  insert(o.db, "_oauth_sessions", {
+    ...s,
+    userAgent: (c.req.header("user-agent") ?? "").slice(0, 200),
+    ipHash: await sha256(realIp(c, o.http)),
+  });
   setSessionCookie(c, issuer, id, ttl);
   return s;
 }

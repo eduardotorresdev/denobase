@@ -5,7 +5,7 @@ import { MCP_PATH, mcpResource } from "./host.ts";
 import type { McpHost } from "./host.ts";
 import type { OAuthCtx } from "../oauth/context.ts";
 import { METADATA_PATH, protectedResourceRoutes } from "../oauth/metadata.ts";
-import { grantActive } from "../oauth/tables.ts";
+import { liveGrant } from "../oauth/tables.ts";
 import { splitScope, toolAllowed } from "../oauth/scopes.ts";
 const SUPERUSERS = "_superusers";
 const LOCAL = new Set(["localhost", "127.0.0.1", "[::1]"]);
@@ -50,7 +50,7 @@ export function mcpRoutes(app: Hono<AppEnv>, ctx: Ctx, oauth: OAuthCtx | null = 
     if (host.options.requireAudience && claims.aud !== resource) {
       return refuse("Token not issued for this MCP server.");
     }
-    if (claims.gid && !grantActive(ctx.db, claims.gid)) return refuse("The authorization was revoked.");
+    if (claims.gid && !liveGrant(ctx.db, claims.gid)) return refuse("The authorization was revoked.");
     // After the token checks, so a wrong or revoked token still says 401 and the client refreshes.
     if (user.collection !== SUPERUSERS) {
       return c.json(

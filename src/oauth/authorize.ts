@@ -6,8 +6,9 @@ import { resolveRequestedScopes, splitScope } from "./scopes.ts";
 import { bindBrowser, loadSession, sameBrowser, startSession } from "./session.ts";
 import { type ConsentData, renderPage } from "./pages.ts";
 import { type C, canonicalResource, clientLabel, type Flow } from "./flow.ts";
+import { grantOf, insert } from "./tables.ts";
 import { decide, issueCode } from "./consent.ts";
-import type { OAuthClient, OAuthGrant, OAuthRequest, OAuthSession } from "./types.ts";
+import type { OAuthClient, OAuthRequest, OAuthSession } from "./types.ts";
 
 const TXN_TTL_MS = 10 * 60 * 1000;
 const CHALLENGE = /^[A-Za-z0-9._~-]{43,128}$/;
@@ -31,9 +32,7 @@ export function authorizeRoutes(app: Hono<AppEnv>, f: Flow): void {
     if (!o.settings.rememberConsent || splitScope(t.prompt).includes("consent")) return false;
     if (isLoopback(new URL(t.redirectUri))) return false;
     if (client.kind !== "static" && client.authMethod === "none") return false;
-    const g = o.db.prepare(
-      `SELECT * FROM _oauth_grants WHERE clientId = ? AND collection = ? AND recordId = ? AND resource = ?`,
-    ).get(t.clientId, s.collection, s.recordId, t.resource) as OAuthGrant | undefined;
+    const g = grantOf(o.db, t, s);
     if (!g || g.revokedAt || !g.rememberConsent) return false;
     const have = splitScope(g.scope);
     return splitScope(t.scope).every((x) => have.includes(x));
@@ -152,25 +151,7 @@ export function authorizeRoutes(app: Hono<AppEnv>, f: Flow): void {
       collection: col.slug,
       webTried: 0,
     };
-    o.db.prepare(
-      `INSERT INTO _oauth_requests (id, clientId, redirectUri, state, codeChallenge, resource, scope, prompt, created,
-        expires, redirectUriSent, csrf, bindHash, collection) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      row.id,
-      row.clientId,
-      row.redirectUri,
-      row.state,
-      row.codeChallenge,
-      row.resource,
-      row.scope,
-      row.prompt,
-      row.created,
-      row.expires,
-      row.redirectUriSent,
-      row.csrf,
-      row.bindHash,
-      row.collection,
-    );
+    insert(o.db, "_oauth_requests", row);
     return row;
   };
 

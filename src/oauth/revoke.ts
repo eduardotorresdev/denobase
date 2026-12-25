@@ -4,12 +4,12 @@ import { tokenClaims, verifyToken } from "../auth/jwt.ts";
 import type { OAuthCtx } from "./context.ts";
 import { authenticateClient } from "./clients.ts";
 import { sha256 } from "./pkce.ts";
-import { grantActive, revokeGrant } from "./tables.ts";
+import { liveGrant, revokeGrant } from "./tables.ts";
 import { formOf } from "./flow.ts";
 import { realIp } from "../http/logs.ts";
 import { LIMITS } from "./ratelimit.ts";
 import { oauthErrorResponse } from "./token.ts";
-import { type OAuthClient, OAuthError, type OAuthGrant } from "./types.ts";
+import { type OAuthClient, OAuthError } from "./types.ts";
 
 const NO_STORE = { "Cache-Control": "no-store" };
 
@@ -78,8 +78,8 @@ async function introspect(o: OAuthCtx, token: string, iss: string): Promise<Reco
     | { grantId: string; scope: string; expires: number; consumedAt: number | null }
     | undefined;
   if (r) {
-    if (r.consumedAt !== null || r.expires < Date.now() || !grantActive(o.db, r.grantId)) return inactive;
-    const g = o.db.prepare(`SELECT * FROM _oauth_grants WHERE id = ?`).get(r.grantId) as unknown as OAuthGrant;
+    const g = liveGrant(o.db, r.grantId);
+    if (r.consumedAt !== null || r.expires < Date.now() || !g) return inactive;
     return {
       active: true,
       token_type: "refresh_token",
@@ -92,7 +92,7 @@ async function introspect(o: OAuthCtx, token: string, iss: string): Promise<Reco
     };
   }
   const v = await verifyToken(o.db, token, "auth");
-  if (!v?.claims.gid || !grantActive(o.db, v.claims.gid)) return inactive;
+  if (!v?.claims.gid || !liveGrant(o.db, v.claims.gid)) return inactive;
   return {
     active: true,
     token_type: "Bearer",

@@ -6,7 +6,7 @@ import type { OAuthCtx } from "./context.ts";
 import { authenticateClient, touchClient } from "./clients.ts";
 import { randomToken, safeEqual, sha256, verifyS256 } from "./pkce.ts";
 import { OFFLINE_ACCESS, splitScope } from "./scopes.ts";
-import { grantActive, revokeGrant } from "./tables.ts";
+import { insert, liveGrant, revokeGrant } from "./tables.ts";
 import { canonicalResource, formOf } from "./flow.ts";
 import { LIMITS } from "./ratelimit.ts";
 import { type OAuthClient, OAuthError, type OAuthGrant } from "./types.ts";
@@ -147,8 +147,9 @@ async function byRefresh(o: OAuthCtx, client: OAuthClient, form: URLSearchParams
 }
 
 function activeGrant(o: OAuthCtx, id: string): OAuthGrant {
-  if (!grantActive(o.db, id)) throw invalidGrant("The authorization was revoked.");
-  return o.db.prepare(`SELECT * FROM _oauth_grants WHERE id = ?`).get(id) as unknown as OAuthGrant;
+  const grant = liveGrant(o.db, id);
+  if (!grant) throw invalidGrant("The authorization was revoked.");
+  return grant;
 }
 
 /**
@@ -180,18 +181,15 @@ async function issue(
   const now = Date.now();
   if (wantsRefresh) {
     refresh = randomToken();
-    o.db.prepare(
-      `INSERT INTO _oauth_refresh_tokens (hash, grantId, familyId, scope, keyHash, expires, created)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      await sha256(refresh),
-      grant.id,
+    insert(o.db, "_oauth_refresh_tokens", {
+      hash: await sha256(refresh),
+      grantId: grant.id,
       familyId,
-      refreshScope.join(" "),
-      await sha256(cred.tokenKey),
-      now + o.settings.refreshTokenTTL * 1000,
-      now,
-    );
+      scope: refreshScope.join(" "),
+      keyHash: await sha256(cred.tokenKey),
+      expires: now + o.settings.refreshTokenTTL * 1000,
+      created: now,
+    });
   }
   o.db.prepare(`UPDATE _oauth_grants SET lastUsed = ? WHERE id = ?`).run(new Date(now).toISOString(), grant.id);
   touchClient(o.db, client.id);

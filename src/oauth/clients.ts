@@ -4,6 +4,7 @@ import type { OAuthCtx } from "./context.ts";
 import { randomToken, safeEqual, sha256 } from "./pkce.ts";
 import { resolveRequestedScopes } from "./scopes.ts";
 import { type OAuthClient, OAuthError } from "./types.ts";
+import { insert } from "./tables.ts";
 import { resolveCimdClient } from "./cimd.ts";
 
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
@@ -197,22 +198,20 @@ export async function registerClient(o: OAuthCtx, body: unknown): Promise<Record
   const id = randomToken(16);
   const secret = method === "none" ? "" : randomToken(32);
   const now = new Date();
-  o.db.prepare(
-    `INSERT INTO _oauth_clients (id, kind, name, uri, logoUri, redirectUris, grantTypes, scope, authMethod, secretHash,
-      metadataJSON, created) VALUES (?, 'dcr', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
+  insert(o.db, "_oauth_clients", {
     id,
+    kind: "dcr",
     name,
     uri,
-    logo,
-    JSON.stringify(uris),
-    JSON.stringify(grants),
+    logoUri: logo,
+    redirectUris: JSON.stringify(uris),
+    grantTypes: JSON.stringify(grants),
     scope,
-    method,
-    secret ? await sha256(secret) : "",
-    JSON.stringify(b).slice(0, 10_000),
-    now.toISOString(),
-  );
+    authMethod: method,
+    secretHash: secret ? await sha256(secret) : "",
+    metadataJSON: JSON.stringify(b).slice(0, 10_000),
+    created: now.toISOString(),
+  });
   return {
     client_id: id,
     client_id_issued_at: Math.floor(now.getTime() / 1000),
