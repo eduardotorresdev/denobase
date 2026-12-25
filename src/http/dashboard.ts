@@ -1,6 +1,6 @@
 import type { Hono } from "hono";
 import type { AppEnv, Ctx } from "./app.ts";
-import { requireSuperuser } from "./guards.ts";
+import { superuser } from "./guards.ts";
 import { stamp } from "../core/time.ts";
 import { selectRows } from "../sql/read.ts";
 import { statsPayload } from "./stats.ts";
@@ -14,7 +14,7 @@ import type { JobRow } from "../queue/types.ts";
  * tracing and request counting skip /api/_denobase/*, so the home never shows up in its own figures.
  */
 export function dashboardRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
-  app.use("/api/_denobase/*", async (c, next) => (requireSuperuser(c), await next()));
+  app.use("/api/_denobase/*", superuser);
   app.get("/api/_denobase/traffic", (c) => c.json(cached(ctx, "traffic", () => ctx.requests.overview(new Date()))));
   app.get("/api/_denobase/traces", (c) => c.json(cached(ctx, "traces", () => tracesPayload(ctx))));
   app.get("/api/_denobase/jobs", async (c) => c.json(await jobsPayload(ctx)));

@@ -1,6 +1,6 @@
 import type { Hono } from "hono";
 import type { AppEnv } from "../http/app.ts";
-import { requireSuperuser } from "../http/guards.ts";
+import { superuser } from "../http/guards.ts";
 import { badRequest, notFound } from "../core/errors.ts";
 import { quoteIdent, tableName } from "../schema/mod.ts";
 import type { OAuthCtx } from "./context.ts";
@@ -10,7 +10,7 @@ import type { OAuthGrant } from "./types.ts";
 
 /** Superuser API of the admin UI: clients (remove = revoke their grants) and grants (revoke). */
 export function adminRoutes(app: Hono<AppEnv>, o: OAuthCtx): void {
-  app.use("/api/oauth/*", async (c, next) => (requireSuperuser(c), await next()));
+  app.use("/api/oauth/*", superuser);
 
   app.get("/api/oauth/clients", (c) => {
     const counts = new Map(

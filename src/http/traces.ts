@@ -1,7 +1,7 @@
 import type { Hono } from "hono";
 import type { AppEnv, Ctx } from "./app.ts";
 import { notFound } from "../core/errors.ts";
-import { requireSuperuser } from "./guards.ts";
+import { superuser } from "./guards.ts";
 
 const int = (v: string | undefined) => (v && /^\d+$/.test(v) ? Number(v) : undefined);
 const TRACE_ID = /^[0-9a-f]{32}$/;
@@ -14,8 +14,7 @@ const since = (v: string | undefined) =>
  * The tracing middleware skips these paths, so reading traces never records new ones.
  */
 export function traceRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
-  app.use("/api/traces", async (c, next) => (requireSuperuser(c), await next()));
-  app.use("/api/traces/*", async (c, next) => (requireSuperuser(c), await next()));
+  app.use("/api/traces/*", superuser);
   app.get("/api/traces", (c) => {
     const q = c.req.query();
     return c.json(

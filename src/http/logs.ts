@@ -2,7 +2,7 @@ import type { Context, Hono, MiddlewareHandler } from "hono";
 import type { AppEnv, Ctx } from "./app.ts";
 import { ApiError, notFound } from "../core/errors.ts";
 import { LEVEL } from "../logs/mod.ts";
-import { requireSuperuser } from "./guards.ts";
+import { superuser } from "./guards.ts";
 import { parseFields, pickFields } from "../query/helpers.ts";
 import { clientIp } from "./routes.ts";
 import { redactQuery } from "../telemetry/instrument/http.ts";
@@ -79,8 +79,7 @@ const int = (v: string | undefined) => (v && /^\d+$/.test(v) ? Number(v) : undef
 
 /** PB logs routes: superuser-only list, stats, view and truncate. */
 export function logsRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
-  app.use("/api/logs", async (c, next) => (requireSuperuser(c), await next()));
-  app.use("/api/logs/*", async (c, next) => (requireSuperuser(c), await next()));
+  app.use("/api/logs/*", superuser);
   app.get("/api/logs", (c) => {
     const q = c.req.query();
     const out = ctx.logs.list({

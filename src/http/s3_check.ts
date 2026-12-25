@@ -1,6 +1,6 @@
 import type { Hono } from "hono";
 import type { AppEnv, Ctx } from "./app.ts";
-import { requireSuperuser } from "./guards.ts";
+import { superuser } from "./guards.ts";
 import { readBody } from "./form.ts";
 import { badRequest, type ErrorData } from "../core/errors.ts";
 import { checkS3 } from "../files/s3/check.ts";
@@ -14,7 +14,7 @@ const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
  */
 export function s3CheckRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
   const path = "/api/_denobase/s3/check";
-  app.use(path, async (c, next) => (requireSuperuser(c), await next()));
+  app.use(path, superuser);
   app.post(path, async (c) => {
     let b: Record<string, unknown>;
     try {

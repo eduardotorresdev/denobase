@@ -1,6 +1,6 @@
 import type { Hono } from "hono";
 import type { AppEnv, Ctx } from "./app.ts";
-import { requireSuperuser } from "./guards.ts";
+import { superuser } from "./guards.ts";
 import { readBody } from "./form.ts";
 import { badRequest } from "../core/errors.ts";
 
@@ -10,8 +10,7 @@ import { badRequest } from "../core/errors.ts";
  */
 export function filesMigrationRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
   const base = "/api/_denobase/files-migration";
-  app.use(base, async (c, next) => (requireSuperuser(c), await next()));
-  app.use(`${base}/*`, async (c, next) => (requireSuperuser(c), await next()));
+  app.use(`${base}/*`, superuser);
 
   app.get(base, (c) => c.json(ctx.filesMigration.status()));
   // Lists the old storage and stats the new one: slow on a big bucket, so only asked for when the dialog opens.

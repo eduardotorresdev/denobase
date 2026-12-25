@@ -12,6 +12,7 @@ import { sendInBackground } from "../auth/mailer.ts";
 import { LEVEL } from "../logs/mod.ts";
 import { verifyPassword } from "../auth/password.ts";
 import { ownRecord } from "./routes.ts";
+import { requireSuperuser } from "./guards.ts";
 
 /**
  * PB verification, password reset and email change flows, auth-methods and impersonate. Messages, codes
@@ -289,9 +290,7 @@ export function authFlowRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
   });
 
   app.post(`${BASE}/impersonate/:id`, async (c) => {
-    const user = c.get("user");
-    if (!user) throw unauthorized("The request requires superuser authorization token.");
-    if (user.collection !== SUPERUSERS) throw forbidden("The authorized record is not allowed to perform this action.");
+    requireSuperuser(c);
     const col = authCol(c);
     const row = byId(col, c.req.param("id") ?? "");
     if (!row) throw notFound();

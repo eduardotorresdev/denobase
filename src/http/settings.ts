@@ -4,7 +4,7 @@ import { badRequest } from "../core/errors.ts";
 import { mergeSettings, publicSettings, saveSettings, type Settings, validateSettings } from "../settings/mod.ts";
 import { renderTemplate, TEMPLATES } from "../auth/templates.ts";
 import { readBody } from "./form.ts";
-import { requireSuperuser } from "./guards.ts";
+import { superuser } from "./guards.ts";
 import { S3Storage } from "../files/s3/storage.ts";
 
 const ALNUM = "abcdefghijklmnopqrstuvwxyz0123456789";
@@ -24,8 +24,7 @@ const TEST_TEMPLATES: Record<string, keyof typeof TEMPLATES | undefined> = {
 
 /** PB settings routes: superuser-only GET/PATCH /api/settings and the test endpoints. */
 export function settingsRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
-  app.use("/api/settings", async (c, next) => (requireSuperuser(c), await next()));
-  app.use("/api/settings/*", async (c, next) => (requireSuperuser(c), await next()));
+  app.use("/api/settings/*", superuser);
 
   app.get("/api/settings", (c) => c.json(publicSettings(ctx.settings)));
 
