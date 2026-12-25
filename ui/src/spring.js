@@ -3,7 +3,8 @@
  * the target.
  */
 
-const reduced = () => globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+import { reducedMotion } from "./ui.js";
+
 const PRECISION = 0.01;
 
 /** Calls `onchange` with `initial` now and with every step toward the target; returns the function that sets it. */
@@ -31,7 +32,7 @@ export function spring(initial, { stiffness, damping }, onchange) {
 
   return (next) => {
     target = next;
-    if (reduced()) {
+    if (reducedMotion()) {
       cancelAnimationFrame(frame);
       frame = 0;
       value = last = target;

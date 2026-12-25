@@ -1,5 +1,5 @@
 // "API preview" dialog of a collection: operations on the left, params/body/responses and SDK snippets on the right.
-import { badge, copyButton, modal, table } from "../ui.js";
+import { badge, copyButton, modal, remember, stored, table } from "../ui.js";
 
 const LANG_KEY = "denobase_api_lang";
 
@@ -393,23 +393,9 @@ function responses(map) {
   );
 }
 
-function readLang() {
-  try {
-    return localStorage.getItem(LANG_KEY);
-  } catch {
-    return null;
-  }
-}
-
-function writeLang(v) {
-  try {
-    localStorage.setItem(LANG_KEY, v);
-  } catch { /* storage blocked: keep the in-memory choice */ }
-}
-
 /** Tabbed snippets with the chosen language persisted in localStorage. */
 function langTabs(list) {
-  const s = store({ lang: readLang() });
+  const s = store({ lang: stored(LANG_KEY) });
   const current = () => list.find((x) => x.label === s.lang) || list[0];
   return t.div(
     { className: "code-tabs" },
@@ -422,7 +408,7 @@ function langTabs(list) {
           textContent: x.label,
           onclick: () => {
             s.lang = x.label;
-            writeLang(x.label);
+            remember(LANG_KEY, x.label);
           },
         })
       ),

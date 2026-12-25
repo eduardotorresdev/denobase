@@ -300,6 +300,23 @@ export function page(title, actions, ...children) {
   );
 }
 
+export const reducedMotion = () => globalThis.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/** A choice kept in this browser; null when there is none or the storage is blocked. */
+export function stored(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+export function remember(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch { /* storage blocked: the choice lasts until the page closes */ }
+}
+
 /** Runs `fn` when `el` unmounts, chained before shablon's own hook (which releases the element watchers). */
 export function onUnmount(el, fn) {
   const prev = el.onunmount;

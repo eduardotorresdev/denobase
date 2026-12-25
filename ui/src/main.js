@@ -3,10 +3,7 @@ import "./store.js";
 import { layout } from "./layout.js";
 import { initRouter } from "./router.js";
 
-app.store.authEmail = app.pb.authStore.record?.email || "";
-app.pb.authStore.onChange(() => {
-  app.store.authEmail = app.pb.authStore.record?.email || "";
-});
+app.pb.authStore.onChange((_token, record) => app.store.authEmail = record?.email || "", true);
 
 document.body.prepend(layout());
 initRouter();

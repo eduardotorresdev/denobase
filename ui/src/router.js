@@ -24,10 +24,6 @@ const ROUTES = {
   "#/settings": () => import("./pages/settings.js"),
 };
 
-const GUEST = {
-  "#/login": () => import("./pages/login.js"),
-};
-
 let bootstrapped = false;
 
 /** Loads what the shell needs once per session (collections for the sidebar, settings for the app name). */
@@ -70,24 +66,16 @@ export function initRouter() {
   const defs = {};
   for (const [path, load] of Object.entries(ROUTES)) {
     defs[path] = (route) => {
-      if (!isSuperuser()) {
-        globalThis.location.hash = "#/login";
-        return;
-      }
-      show(load, route, false);
+      if (isSuperuser()) show(load, route, false);
+      else go("#/login");
     };
   }
   // The old collections list is gone (each collection page links its API and schema): send it home.
   defs["#/collections"] = () => go("#/");
-  for (const [path, load] of Object.entries(GUEST)) {
-    defs[path] = (route) => {
-      if (isSuperuser()) {
-        globalThis.location.hash = "#/";
-        return;
-      }
-      show(load, route, true);
-    };
-  }
+  defs["#/login"] = (route) => {
+    if (isSuperuser()) go("#/");
+    else show(() => import("./pages/login.js"), route, true);
+  };
   // Opened by GET /oauth/authorize with or without a session here: no shell, no bootstrap, no login redirect; the
   // page itself decides (hand the session over, or go straight back).
   defs["#/oauth-handoff"] = (route) => show(() => import("./pages/oauthHandoff.js"), route, true);
@@ -95,6 +83,6 @@ export function initRouter() {
 }
 
 /** Navigate to a hash route, e.g. go("#/records/users"). */
-export function go(path) {
+function go(path) {
   globalThis.location.hash = path;
 }
