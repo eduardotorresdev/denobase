@@ -1,7 +1,7 @@
 import { z } from "zod";
 import * as engine from "../../engine/mod.ts";
 import { notFound } from "../../core/errors.ts";
-import { getCollection } from "../../core/registry.ts";
+import { collectionType, getCollection } from "../../core/registry.ts";
 import { type CollectionConfig, LOCKED } from "../../core/types.ts";
 import { exportCollection } from "../../collections/export.ts";
 import type { McpHost } from "../host.ts";
@@ -16,13 +16,11 @@ export async function readable(c: CollectionConfig, ctx: McpCtx): Promise<boolea
   return r !== false && r !== LOCKED;
 }
 
-const kind = (c: CollectionConfig) => (c.view ? "view" : c.auth ? "auth" : "base");
-
 /** What a non-superuser learns of a collection: name, type and the fields it can see (hidden ones never). */
 function summary(c: CollectionConfig) {
   return {
     name: c.slug,
-    type: kind(c),
+    type: collectionType(c),
     fields: c.fields.filter((f) => !f.hidden).map((f) => ({
       name: f.name,
       type: f.type,
@@ -42,12 +40,8 @@ export function schemaTools(host: McpHost, p: string): void {
     return out;
   };
   const one = async (name: string, ctx: McpCtx, full: boolean) => {
-    let c: CollectionConfig;
-    try {
-      c = getCollection(name, all());
-    } catch {
-      throw notFound("Missing collection context.");
-    }
+    const c = getCollection(name, all());
+    // The same answer as for a name that does not exist.
     if (!(await readable(c, ctx))) throw notFound("Missing collection context.");
     return full && ctx.superuser ? exportCollection(c, all()) : summary(c);
   };
@@ -66,7 +60,7 @@ export function schemaTools(host: McpHost, p: string): void {
       if (a.name) return await one(a.name, ctx, !!a.full);
       const items = (await visibleCollections(ctx)).map((c) => ({
         name: c.slug,
-        type: kind(c),
+        type: collectionType(c),
         fields: c.fields.filter((f) => !f.hidden).length,
       }));
       return { items };

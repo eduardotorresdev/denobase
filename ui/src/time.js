@@ -1,5 +1,8 @@
 // Times are stored and sent in UTC (PB); crons run and the UI displays in the app timezone (settings.meta.timezone).
 
+/** Two digits: 7 -> "07". */
+export const pad = (n) => String(n).padStart(2, "0");
+
 const cache = new Map();
 function fmt(tz, opts) {
   const key = tz + JSON.stringify(opts);
@@ -67,11 +70,9 @@ export function offsetMinutes(tz = appTimeZone(), d = new Date()) {
 export function offsetLabel(tz = appTimeZone(), d = new Date()) {
   const m = offsetMinutes(tz, d);
   if (m === 0) return "UTC";
-  const a = Math.abs(m), p = (n) => String(n).padStart(2, "0");
-  return `UTC${m < 0 ? "−" : "+"}${p(Math.floor(a / 60))}:${p(a % 60)}`;
+  const a = Math.abs(m);
+  return `UTC${m < 0 ? "−" : "+"}${pad(Math.floor(a / 60))}:${pad(a % 60)}`;
 }
-
-const p2 = (n) => String(n).padStart(2, "0");
 
 /** "YYYY-MM-DD HH:MM:SS" in the app timezone; with `opts`, Intl en-GB formatting in it instead. "" when empty. */
 export function formatDateTime(value, opts) {
@@ -80,12 +81,7 @@ export function formatDateTime(value, opts) {
   const tz = appTimeZone();
   if (opts) return fmt(tz, opts).format(d);
   const w = wallClock(d, tz);
-  return `${w.year}-${p2(w.month)}-${p2(w.day)} ${p2(w.hour)}:${p2(w.minute)}:${p2(w.second)}`;
-}
-
-/** "YYYY-MM-DD" in the app timezone. */
-export function formatDate(value) {
-  return formatDateTime(value).slice(0, 10);
+  return `${w.year}-${pad(w.month)}-${pad(w.day)} ${pad(w.hour)}:${pad(w.minute)}:${pad(w.second)}`;
 }
 
 /** "HH:MM:SS" in the app timezone. */

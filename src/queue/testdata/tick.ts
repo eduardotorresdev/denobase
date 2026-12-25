@@ -14,15 +14,5 @@ enqueueDue(db, defs, Number(Deno.args[1]), "UTC", () => ({
   backoffMs: 0,
   leaseMs: 60_000,
   timeoutMs: 60_000,
-}), (fn) => {
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const r = fn();
-    db.exec("COMMIT");
-    return r;
-  } catch (e) {
-    db.exec("ROLLBACK");
-    throw e;
-  }
-});
+}));
 db.close();

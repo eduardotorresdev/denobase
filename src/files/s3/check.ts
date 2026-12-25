@@ -3,7 +3,7 @@
  * (network, credentials, bucket, write, read, clean up) and, when the server's answer tells, what to change.
  */
 import type { S3Config } from "../../settings/model.ts";
-import { S3Client, xmlOne } from "./client.ts";
+import { endpointUrl, S3Client, xmlOne } from "./client.ts";
 
 export type CheckStepId = "connect" | "auth" | "bucket" | "write" | "read" | "cleanup";
 
@@ -28,14 +28,7 @@ const ORDER: CheckStepId[] = ["connect", "auth", "bucket", "write", "read", "cle
 const TIMEOUT_MS = 8000;
 
 /** Hosts a bucket subdomain can't resolve on: virtual-host style never works there. */
-function needsPathStyle(endpoint: string): boolean {
-  try {
-    const host = new URL(/^https?:\/\//i.test(endpoint) ? endpoint : `https://${endpoint}`).hostname;
-    return host === "localhost" || /^[\d.]+$/.test(host) || host.startsWith("[") || !host.includes(".");
-  } catch {
-    return false;
-  }
-}
+const needsPathStyle = (host: string) => /^[\d.]+$/.test(host) || host.startsWith("[") || !host.includes(".");
 
 export async function checkS3(cfg: S3Config, fetcher: typeof fetch = fetch): Promise<CheckResult> {
   const timed: typeof fetch = (input, init) => fetcher(input, { ...init, signal: AbortSignal.timeout(TIMEOUT_MS) });
@@ -74,7 +67,7 @@ export async function checkS3(cfg: S3Config, fetcher: typeof fetch = fetch): Pro
   } catch (e) {
     const err = e as Error;
     const timeout = err.name === "TimeoutError";
-    if (!cfg.forcePathStyle && needsPathStyle(cfg.endpoint)) out.suggest = { forcePathStyle: true };
+    if (!cfg.forcePathStyle && needsPathStyle(endpointUrl(cfg).hostname)) out.suggest = { forcePathStyle: true };
     return fail(
       "connect",
       timeout ? "Timeout" : err.name,

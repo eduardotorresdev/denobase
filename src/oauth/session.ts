@@ -3,16 +3,17 @@ import type { AppEnv } from "../http/app.ts";
 import { realIp } from "../http/logs.ts";
 import type { OAuthCtx } from "./context.ts";
 import { randomToken, safeEqual, sha256 } from "./pkce.ts";
+import { insert } from "./tables.ts";
 import type { OAuthSession } from "./types.ts";
 
 const NAME = "denobase_oauth";
 
 /** __Host- needs Secure, so plain-http (local dev) issuers use the bare name. */
-export function cookieName(issuer: string): string {
-  return issuer.startsWith("https:") ? `__Host-${NAME}` : NAME;
+export function cookieName(issuer: string, name = NAME): string {
+  return issuer.startsWith("https:") ? `__Host-${name}` : name;
 }
 
-export function readCookie(c: Context<AppEnv>, name: string): string | null {
+function readCookie(c: Context<AppEnv>, name: string): string | null {
   const header = c.req.header("cookie") ?? "";
   for (const part of header.split(";")) {
     const i = part.indexOf("=");
@@ -21,107 +22,90 @@ export function readCookie(c: Context<AppEnv>, name: string): string | null {
   return null;
 }
 
-export function setSessionCookie(c: Context<AppEnv>, issuer: string, id: string, maxAge: number): void {
+/** Without maxAge, for the life of the browser session. */
+function setCookie(c: Context<AppEnv>, issuer: string, name: string, value: string, maxAge?: number): void {
+  const age = maxAge === undefined ? "" : `; Max-Age=${maxAge}`;
   const secure = issuer.startsWith("https:") ? "; Secure" : "";
-  c.header(
-    "Set-Cookie",
-    `${cookieName(issuer)}=${id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}`,
-    { append: true },
-  );
-}
-
-export function clearSessionCookie(c: Context<AppEnv>, issuer: string): void {
-  setSessionCookie(c, issuer, "", 0);
+  const cookie = `${cookieName(issuer, name)}=${value}; Path=/; HttpOnly; SameSite=Lax${age}${secure}`;
+  c.header("Set-Cookie", cookie, { append: true });
 }
 
 /**
  * The browser session of /oauth/*, or null: unknown or expired id, or the user is gone or changed tokenKey
  * (password change, logout everywhere). Only the id's hash is stored.
  */
-export async function loadSession(o: OAuthCtx, c: Context<AppEnv>, issuer: string): Promise<OAuthSession | null> {
+export function loadSession(o: OAuthCtx, c: Context<AppEnv>, issuer: string): OAuthSession | null {
   const id = readCookie(c, cookieName(issuer));
   if (!id || id.length > 100) return null;
-  const s = o.db.prepare(`SELECT * FROM _oauth_sessions WHERE idHash = ?`).get(await sha256(id)) as
+  const s = o.db.prepare(`SELECT * FROM _oauth_sessions WHERE idHash = ?`).get(sha256(id)) as
     | OAuthSession
     | undefined;
   if (!s || s.expires <= Date.now()) return null;
-  if (!o.collections().some((col) => col.slug === s.collection)) return null;
+  if (o.authCollection()?.slug !== s.collection) return null;
   const cred = o.http.s.credentials(o.db, s.collection, { id: s.recordId });
-  if (!cred || !safeEqual(await sha256(cred.tokenKey), s.keyHash)) return null;
+  if (!cred || !safeEqual(sha256(cred.tokenKey), s.keyHash)) return null;
   return s;
 }
 
 /**
  * A new session after a login, always under a fresh id (no fixation): the previous one, if any, is deleted.
  */
-export async function startSession(
+export function startSession(
   o: OAuthCtx,
   c: Context<AppEnv>,
   issuer: string,
   collection: string,
-  recordId: string,
-  tokenKey: string,
-): Promise<OAuthSession> {
+  cred: { id: string; tokenKey: string },
+): OAuthSession {
   const old = readCookie(c, cookieName(issuer));
-  if (old) o.db.prepare(`DELETE FROM _oauth_sessions WHERE idHash = ?`).run(await sha256(old));
+  if (old) o.db.prepare(`DELETE FROM _oauth_sessions WHERE idHash = ?`).run(sha256(old));
   const id = randomToken();
   const now = Date.now();
   const ttl = o.settings.sessionTTL;
   const s: OAuthSession = {
-    idHash: await sha256(id),
+    idHash: sha256(id),
     collection,
-    recordId,
+    recordId: cred.id,
     csrf: randomToken(),
-    keyHash: await sha256(tokenKey),
+    keyHash: sha256(cred.tokenKey),
     created: now,
     expires: now + ttl * 1000,
   };
-  o.db.prepare(
-    `INSERT INTO _oauth_sessions (idHash, collection, recordId, csrf, keyHash, userAgent, ipHash, created, expires)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    s.idHash,
-    collection,
-    recordId,
-    s.csrf,
-    s.keyHash,
-    (c.req.header("user-agent") ?? "").slice(0, 200),
-    await sha256(realIp(c, o.http)),
-    now,
-    s.expires,
-  );
-  setSessionCookie(c, issuer, id, ttl);
+  insert(o.db, "_oauth_sessions", {
+    ...s,
+    userAgent: (c.req.header("user-agent") ?? "").slice(0, 200),
+    ipHash: sha256(realIp(c, o.http)),
+  });
+  setCookie(c, issuer, NAME, id, ttl);
   return s;
 }
 
-export async function endSession(o: OAuthCtx, c: Context<AppEnv>, issuer: string): Promise<void> {
+export function endSession(o: OAuthCtx, c: Context<AppEnv>, issuer: string): void {
   const id = readCookie(c, cookieName(issuer));
-  if (id) o.db.prepare(`DELETE FROM _oauth_sessions WHERE idHash = ?`).run(await sha256(id));
-  clearSessionCookie(c, issuer);
+  if (id) o.db.prepare(`DELETE FROM _oauth_sessions WHERE idHash = ?`).run(sha256(id));
+  setCookie(c, issuer, NAME, "", 0);
 }
 
 const BIND = "denobase_oauth_b";
-const bindName = (issuer: string) => issuer.startsWith("https:") ? `__Host-${BIND}` : BIND;
 
 /**
  * The browser's binding id: a cookie for the life of the browser session, set the first time it opens
  * /oauth/authorize. A pending request remembers its hash, so only that browser can sign in to it (no login CSRF, no
  * handoff code used elsewhere).
  */
-export async function bindBrowser(c: Context<AppEnv>, issuer: string): Promise<string> {
-  let id = readCookie(c, bindName(issuer));
+export function bindBrowser(c: Context<AppEnv>, issuer: string): string {
+  let id = readCookie(c, cookieName(issuer, BIND));
   if (!id || id.length > 100) {
     id = randomToken();
-    const secure = issuer.startsWith("https:") ? "; Secure" : "";
-    c.header("Set-Cookie", `${bindName(issuer)}=${id}; Path=/; HttpOnly; SameSite=Lax${secure}`, { append: true });
+    setCookie(c, issuer, BIND, id);
   }
-  return await sha256(id);
+  return sha256(id);
 }
 
 /** Whether this request comes from the browser whose binding hash is `bindHash`. */
-export async function sameBrowser(c: Context<AppEnv>, issuer: string, bindHash: string): Promise<boolean> {
-  const id = readCookie(c, bindName(issuer));
-  return !!id && !!bindHash && id.length <= 100 && safeEqual(await sha256(id), bindHash);
+export function sameBrowser(c: Context<AppEnv>, issuer: string, bindHash: string): boolean {
+  const id = readCookie(c, cookieName(issuer, BIND));
+  return !!id && !!bindHash && id.length <= 100 && safeEqual(sha256(id), bindHash);
 }
 
 /**

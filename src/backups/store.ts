@@ -1,15 +1,5 @@
 import { stamp } from "../core/time.ts";
-import { validKey } from "./name.ts";
-import { CurrentStorage } from "../files/current.ts";
-import {
-  type BlobBody,
-  type BlobInfo,
-  type BlobObject,
-  type BlobRange,
-  type BlobStore,
-  FsStorage,
-} from "../files/storage.ts";
-import type { S3Config } from "../settings/model.ts";
+import type { BlobBody, BlobStore } from "../files/storage.ts";
 
 export interface BackupInfo {
   key: string;
@@ -46,62 +36,4 @@ export async function pruneBackups(store: BlobStore, prefix: string, maxKeep: nu
   const old = auto.slice(maxKeep);
   for (const b of old) await store.delete(b.key);
   return old.length;
-}
-
-/**
- * PB's backups filesystem: pb_data/backups, or the bucket settings.backups.s3 names. Behind a CurrentStorage so a
- * settings save swaps the backend without rebuilding Backups; a run in flight finishes where it started.
- */
-export class BackupStore {
-  readonly #current: CurrentStorage;
-  #s3: S3Config | null = null;
-
-  constructor(readonly dir: string) {
-    this.#current = new CurrentStorage(new FsStorage(dir));
-  }
-
-  /** Points at what settings.backups.s3 names. */
-  use(cfg: S3Config): void {
-    this.#s3 = cfg.enabled ? structuredClone(cfg) : null;
-    this.#current.use(cfg);
-  }
-
-  /** The config a worker rebuilds the same backend from (null: the local dir). */
-  get s3(): S3Config | null {
-    return this.#s3;
-  }
-
-  get blobs(): BlobStore {
-    return this.#current.target;
-  }
-
-  list(): Promise<BackupInfo[]> {
-    return listBackups(this.blobs);
-  }
-
-  async exists(key: string): Promise<boolean> {
-    if (!validKey(key)) return false;
-    try {
-      return (await this.blobs.stat(key)) !== null;
-    } catch {
-      return false;
-    }
-  }
-
-  get(key: string, opts?: { range?: BlobRange }): Promise<BlobObject | null> {
-    return this.blobs.get(key, opts);
-  }
-
-  stat(key: string): Promise<BlobInfo | null> {
-    return validKey(key) ? this.blobs.stat(key) : Promise.resolve(null);
-  }
-
-  /** Never overwrites: a taken key fails. */
-  write(key: string, body: BlobBody): Promise<void> {
-    return writeBackup(this.blobs, key, body);
-  }
-
-  delete(key: string): Promise<void> {
-    return this.blobs.delete(key);
-  }
 }

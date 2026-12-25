@@ -1,3 +1,4 @@
+import { encodeBase64 } from "@std/encoding/base64";
 import { traced } from "../telemetry/instrument/child.ts";
 import { tracedFetch } from "../telemetry/instrument/fetch.ts";
 import { SpanKind } from "../telemetry/span.ts";
@@ -56,15 +57,6 @@ export class MemoryMailer implements Mailer {
   }
 }
 
-const utf8 = new TextEncoder();
-
-/** Base64 in chunks: spreading a whole attachment into fromCharCode overflows the call stack. */
-function encodeBase64(bytes: Uint8Array): string {
-  let bin = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(bin);
-}
-
 /** Resend-style HTTP API; key from RESEND_API_KEY. */
 export class HttpMailer implements Mailer {
   constructor(
@@ -96,7 +88,7 @@ export class HttpMailer implements Mailer {
       headers: mail.headers && Object.keys(mail.headers).length ? mail.headers : undefined,
       attachments: mail.attachments?.map((a) => ({
         filename: a.filename,
-        content: encodeBase64(typeof a.content === "string" ? utf8.encode(a.content) : a.content),
+        content: encodeBase64(a.content),
         content_type: a.contentType,
       })),
     };

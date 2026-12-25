@@ -37,10 +37,6 @@ export async function access(
   return r && typeof r === "object" ? r : false;
 }
 
-export function loadRaw(req: Req, c: CollectionConfig, id: string, where: Where = {}): Doc | null {
-  return sql.findOne(req.db, c, id, where);
-}
-
 /** PB answers any write to a view collection with this 400, before access or validation. */
 export function writable(c: CollectionConfig): void {
   if (c.view) throw badRequest("Unsupported collection type.");
@@ -62,7 +58,7 @@ export async function readWhere(req: Req, c: CollectionConfig, override?: boolea
 export async function guarded(
   req: Req,
   c: CollectionConfig,
-  op: "update" | "delete",
+  op: "read" | "update" | "delete",
   id: string,
   override: boolean | undefined,
   data?: Record<string, unknown>,
@@ -74,7 +70,7 @@ export async function guarded(
     if (r === false) throw notFound();
     if (r !== true) where = r;
   }
-  const doc = loadRaw(req, c, id, where);
+  const doc = sql.findOne(req.db, c, id, where);
   if (!doc) throw notFound();
   return doc;
 }

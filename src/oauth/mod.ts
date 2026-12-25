@@ -14,7 +14,7 @@ import { authorizeRoutes } from "./authorize.ts";
 import { loginRoutes } from "./login.ts";
 import { consentRoutes } from "./consent.ts";
 import { Flow } from "./flow.ts";
-import { tokenRoutes } from "./token.ts";
+import { jsonEndpoint, tokenRoutes } from "./token.ts";
 import { revokeRoutes } from "./revoke.ts";
 import { adminRoutes } from "./admin.ts";
 import { registerClient } from "./clients.ts";
@@ -48,28 +48,21 @@ export function oauthRoutes(app: Hono<AppEnv>, ctx: Ctx): OAuthCtx | null {
   const o = new OAuthCtx(ctx, opts.oauth);
   authorizationServerRoutes(app, o);
 
-  app.post("/oauth/register", async (c) => {
-    const json = (body: unknown, status: number) => c.json(body, status as 201, NO_STORE);
-    if (!o.enabled || !o.settings.dcrEnabled) {
-      return json({ error: "invalid_request", error_description: "Registration is disabled." }, 403);
-    }
-    const [max, win] = LIMITS.register;
-    if (!o.limiter.hit(`register:${realIp(c, ctx)}`, max, win)) {
-      return json({ error: "slow_down", error_description: "Too many registrations." }, 429);
-    }
-    let body: unknown;
-    try {
-      body = await c.req.json();
-    } catch {
-      return json({ error: "invalid_client_metadata", error_description: "Body must be JSON." }, 400);
-    }
-    try {
-      return json(await registerClient(o, body), 201);
-    } catch (e) {
-      if (!(e instanceof OAuthError)) throw e;
-      return json({ error: e.error, error_description: e.description }, e.status);
-    }
-  });
+  app.post(
+    "/oauth/register",
+    jsonEndpoint(async (c) => {
+      if (!o.enabled || !o.settings.dcrEnabled) {
+        throw new OAuthError("invalid_request", "Registration is disabled.", 403);
+      }
+      if (!o.limiter.hit(`register:${realIp(c, ctx)}`, ...LIMITS.register)) {
+        throw new OAuthError("slow_down", "Too many registrations.", 429);
+      }
+      const body = await c.req.json().catch(() => {
+        throw new OAuthError("invalid_client_metadata", "Body must be JSON.");
+      });
+      return c.json(registerClient(o, body), 201, NO_STORE);
+    }, NO_STORE),
+  );
 
   const flow = new Flow(o);
   authorizeRoutes(app, flow);
@@ -79,33 +72,25 @@ export function oauthRoutes(app: Hono<AppEnv>, ctx: Ctx): OAuthCtx | null {
   revokeRoutes(app, o);
   adminRoutes(app, o);
 
-  // The pages' own stylesheet and logo (CSP style-src/img-src 'self'), served even without the admin UI.
+  // The pages' own files (CSP style-src/img-src/font-src 'self'), served even without the admin UI.
   app.get(`${ASSETS}/oauth.css`, async (c) => {
-    let css = await readUi("oauth.css") ?? "";
+    let css = new TextDecoder().decode((await UI.read("oauth.css"))?.data);
     const accent = o.opts.branding?.accentColor;
     if (accent && /^#[0-9a-fA-F]{3,8}$/.test(accent)) css += `\n:root { --oa-accent: ${accent}; }\n`;
     return c.body(css, 200, { "Content-Type": "text/css; charset=utf-8", "Cache-Control": "no-cache" });
   });
-  app.get(`${ASSETS}/tokens.css`, async (c) => {
-    const css = await readUi("css/tokens.css") ?? "";
-    return c.body(css, 200, { "Content-Type": "text/css; charset=utf-8", "Cache-Control": "no-cache" });
-  });
-  app.get(`${ASSETS}/logo.svg`, async (c) => {
-    const svg = await readUi("assets/logo.svg");
-    return svg === null
-      ? c.body(null, 404)
-      : c.body(svg, 200, { "Content-Type": "image/svg+xml", "Cache-Control": "no-cache" });
-  });
-  app.get(`${ASSETS}/font.woff2`, async (c) => {
-    const font = await UI.read("assets/fonts/instrument-sans.woff2");
-    return font
-      ? c.body(font.data, 200, { "Content-Type": "font/woff2", "Cache-Control": "public, max-age=86400" })
-      : c.body(null, 404);
-  });
+  for (
+    const [name, path, cache] of [
+      ["tokens.css", "css/tokens.css", "no-cache"],
+      ["logo.svg", "assets/logo.svg", "no-cache"],
+      ["font.woff2", "assets/fonts/instrument-sans.woff2", "public, max-age=86400"],
+    ]
+  ) {
+    app.get(`${ASSETS}/${name}`, async (c) => {
+      const file = await UI.read(path);
+      if (!file) return c.body(null, 404);
+      return c.body(file.data, 200, { "Content-Type": file.type, "Cache-Control": cache });
+    });
+  }
   return o;
-}
-
-async function readUi(path: string): Promise<string | null> {
-  const file = await UI.read(path);
-  return file ? new TextDecoder().decode(file.data) : null;
 }

@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { concat, indexOf } from "./bytes.ts";
 
 /**
  * Multipart uploads spooled to disk instead of `Request.formData()`, which holds every part in memory. A file part
@@ -29,25 +30,11 @@ export class SpooledFile extends File {
   }
 
   override stream(): ReadableStream<Uint8Array<ArrayBuffer>> {
-    let file: Deno.FsFile | undefined;
     const path = this.#path;
-    return new ReadableStream({
-      type: "bytes",
-      async pull(ctrl) {
-        file ??= await Deno.open(path, { read: true });
-        const buf = new Uint8Array(64 << 10);
-        const n = await file.read(buf);
-        if (n === null) {
-          file.close();
-          ctrl.close();
-          return;
-        }
-        ctrl.enqueue(buf.subarray(0, n));
-      },
-      cancel() {
-        file?.close();
-      },
-    });
+    // Opened by the first read: a stream nobody reads holds no file.
+    return ReadableStream.from((async function* () {
+      yield* (await Deno.open(path)).readable;
+    })());
   }
 
   override async arrayBuffer(): Promise<ArrayBuffer> {
@@ -85,24 +72,6 @@ const dec = new TextDecoder();
 const MAX_TEXT = (32 << 20) + (10 << 20);
 /** Go's default multipartmaxparts: every part costs headers and bookkeeping, file or not. */
 const MAX_PARTS = 1000;
-
-function indexOf(hay: Uint8Array, needle: Uint8Array, from = 0): number {
-  const first = needle[0];
-  outer: for (let i = from; i <= hay.length - needle.length; i++) {
-    if (hay[i] !== first) continue;
-    for (let j = 1; j < needle.length; j++) if (hay[i + j] !== needle[j]) continue outer;
-    return i;
-  }
-  return -1;
-}
-
-function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
-  if (!a.length) return b;
-  const out = new Uint8Array(a.length + b.length);
-  out.set(a);
-  out.set(b, a.length);
-  return out;
-}
 
 /** A Content-Disposition parameter; quoted values unescape \" and \\ like Go's mime.ParseMediaType. */
 function param(header: string, key: string): string | undefined {
@@ -147,7 +116,6 @@ export async function spoolMultipart(
     key: string;
     file?: { fh: Deno.FsFile; path: string; name: string; type: string; size: number; max: number };
     text?: Uint8Array[];
-    textLen: number;
   } | null = null;
   let dir: string | undefined;
   let seq = 0;
@@ -166,7 +134,6 @@ export async function spoolMultipart(
       f.size += chunk.length;
       return;
     }
-    part.textLen += chunk.length;
     textTotal += chunk.length;
     if (textTotal > MAX_TEXT) throw new Error("multipart: form text too large");
     part.text!.push(chunk.slice());
@@ -179,10 +146,7 @@ export async function spoolMultipart(
       f.fh.close();
       form.append(part.key, new SpooledFile(f.path, f.size, f.name, f.type));
     } else {
-      const all = new Uint8Array(part.textLen);
-      let off = 0;
-      for (const c of part.text!) all.set(c, off), off += c.length;
-      form.append(part.key, dec.decode(all));
+      form.append(part.key, dec.decode(concat(part.text!)));
     }
     part = null;
   };
@@ -237,8 +201,8 @@ export async function spoolMultipart(
             const path = `${dir}/${seq++}`;
             const fh = await Deno.open(path, { write: true, createNew: true });
             const type = h.get("content-type") || "application/octet-stream";
-            part = { key, textLen: 0, file: { fh, path, name: filename, type, size: 0, max: Math.max(0, limit(key)) } };
-          } else part = { key, text: [], textLen: 0 };
+            part = { key, file: { fh, path, name: filename, type, size: 0, max: Math.max(0, limit(key)) } };
+          } else part = { key, text: [] };
           state = "body";
           progressed = true;
         }
@@ -247,7 +211,7 @@ export async function spoolMultipart(
       if (eof) throw new Error("multipart: unexpected end of body");
       const r = await reader.read();
       if (r.done) eof = true;
-      else buf = concat(buf, r.value);
+      else buf = buf.length ? concat([buf, r.value]) : r.value;
     }
   } catch (e) {
     (part as { file?: { fh: Deno.FsFile } } | null)?.file?.fh.close();
@@ -277,35 +241,19 @@ export function multipartBody(
   const boundary = `denobase${crypto.randomUUID().replaceAll("-", "")}`;
   // WHATWG's multipart/form-data escaping, what FormData itself would send.
   const esc = (s: string) => s.replace(/\n/g, "%0A").replace(/\r/g, "%0D").replace(/"/g, "%22");
-  const it = fields[Symbol.iterator]();
-  let current: ReadableStreamDefaultReader<Uint8Array> | null = null;
-  let ended = false;
-  const body = new ReadableStream<Uint8Array>({
-    async pull(ctrl) {
-      if (current) {
-        const r = await current.read();
-        if (!r.done) return ctrl.enqueue(r.value);
-        current = null;
-        return ctrl.enqueue(enc.encode("\r\n"));
-      }
-      if (ended) return ctrl.close();
-      const n = it.next();
-      if (n.done) {
-        ended = true;
-        return ctrl.enqueue(enc.encode(`--${boundary}--\r\n`));
-      }
-      const [k, v] = n.value;
-      if (typeof v === "string") {
-        return ctrl.enqueue(
-          enc.encode(`--${boundary}\r\nContent-Disposition: form-data; name="${esc(k)}"\r\n\r\n${v}\r\n`),
+  async function* chunks() {
+    for (const [k, v] of fields) {
+      const head = `--${boundary}\r\nContent-Disposition: form-data; name="${esc(k)}"`;
+      if (typeof v === "string") yield enc.encode(`${head}\r\n\r\n${v}\r\n`);
+      else {
+        yield enc.encode(
+          `${head}; filename="${esc(v.name)}"\r\nContent-Type: ${v.type || "application/octet-stream"}\r\n\r\n`,
         );
+        yield* v.stream();
+        yield enc.encode("\r\n");
       }
-      current = v.stream().getReader();
-      ctrl.enqueue(enc.encode(
-        `--${boundary}\r\nContent-Disposition: form-data; name="${esc(k)}"; filename="${esc(v.name)}"\r\n` +
-          `Content-Type: ${v.type || "application/octet-stream"}\r\n\r\n`,
-      ));
-    },
-  });
-  return { body, contentType: `multipart/form-data; boundary=${boundary}` };
+    }
+    yield enc.encode(`--${boundary}--\r\n`);
+  }
+  return { body: ReadableStream.from(chunks()), contentType: `multipart/form-data; boundary=${boundary}` };
 }

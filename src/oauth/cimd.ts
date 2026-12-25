@@ -1,5 +1,6 @@
 import type { OAuthCtx } from "./context.ts";
-import { redirectUriProblem, rowToClient } from "./clients.ts";
+import { redirectUriProblem, rowToClient, storedClient } from "./clients.ts";
+import { insert } from "./tables.ts";
 import { safeFetch } from "./ssrf.ts";
 import type { OAuthClient } from "./types.ts";
 
@@ -73,25 +74,21 @@ export async function resolveCimdClient(o: OAuthCtx, id: string): Promise<OAuthC
     const s = text(v, 2000);
     return s && URL.canParse(s) && new URL(s).protocol === "https:" ? s : "";
   };
-  const created = cached ? String(cached.created) : new Date(now).toISOString();
-  o.db.prepare(
-    `INSERT OR REPLACE INTO _oauth_clients (id, kind, name, uri, logoUri, redirectUris, grantTypes, scope, authMethod,
-      secretHash, metadataJSON, fetchedAt, expiresAt, created, lastUsed)
-     VALUES (?, 'cimd', ?, ?, ?, ?, ?, ?, 'none', '', ?, ?, ?, ?, ?)`,
-  ).run(
+  insert(o.db, "_oauth_clients", {
     id,
-    text(doc.client_name, 200),
-    https(doc.client_uri),
-    https(doc.logo_uri),
-    JSON.stringify(uris),
-    JSON.stringify(["authorization_code", "refresh_token"]),
-    text(doc.scope, 1000),
-    JSON.stringify(doc).slice(0, 10_000),
-    now,
-    now + ttl * 1000,
-    created,
-    cached ? String(cached.lastUsed ?? "") : "",
-  );
-  const row = o.db.prepare(`SELECT * FROM _oauth_clients WHERE id = ?`).get(id) as Record<string, unknown>;
-  return rowToClient(row);
+    kind: "cimd",
+    name: text(doc.client_name, 200),
+    uri: https(doc.client_uri),
+    logoUri: https(doc.logo_uri),
+    redirectUris: JSON.stringify(uris),
+    grantTypes: JSON.stringify(["authorization_code", "refresh_token"]),
+    scope: text(doc.scope, 1000),
+    authMethod: "none",
+    metadataJSON: JSON.stringify(doc).slice(0, 10_000),
+    fetchedAt: now,
+    expiresAt: now + ttl * 1000,
+    created: String(cached?.created ?? new Date(now).toISOString()),
+    lastUsed: String(cached?.lastUsed ?? ""),
+  }, "INSERT OR REPLACE");
+  return storedClient(o.db, id);
 }

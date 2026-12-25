@@ -8,6 +8,7 @@ import {
   notificationProvidersCollection as notificationProviders,
   notificationsCollection as notifications,
   type NotificationStatus,
+  parsed,
 } from "./schema.ts";
 import {
   type InboundMessage,
@@ -108,9 +109,7 @@ export class Notifications {
    * send: a caller under a deadline that reports the failure itself asks for 1); resolves with the final row.
    */
   async send(input: NotificationMessage, opts: { maxAttempts?: number } = {}): Promise<NotificationRecord> {
-    const parsed = messageSchema.safeParse(input);
-    if (!parsed.success) throw badRequest(parsed.error.issues[0]?.message ?? "Invalid message.");
-    const msg = parsed.data;
+    const msg = parsed(messageSchema, input);
     const provider = this.get(msg.provider);
     const email = provider.channels[0] === "email";
     if (email && (!msg.subject?.trim() || msg.media)) {

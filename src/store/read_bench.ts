@@ -98,5 +98,5 @@ Deno.bench("stage: findMany (sql + decode)", { group: "stage" }, () => {
   sql.findMany(db, rb_rows);
 });
 Deno.bench("stage: present only", { group: "stage" }, async () => {
-  for (const d of decoded) await present(sysReq, rb_rows, d, { override: true, showHidden: true });
+  for (const d of decoded) await present(rb_rows, d, { req: sysReq, overrideAccess: true, showHidden: true });
 });

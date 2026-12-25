@@ -1,20 +1,14 @@
-import { badge, confirm, empty, errorState, formatDate, loading, page, toast, toastError } from "../ui.js";
+import { badge, confirm, empty, formatDate, loaded, loadInto, page, table, toast, toastError } from "../ui.js";
 
-const api = (path, opts = {}) => app.pb.send(path, { method: "GET", ...opts });
-
-const TABS = [
-  { id: "clients", label: "Clients" },
-  { id: "grants", label: "Access" },
-];
+const TABS = { clients: "Clients", grants: "Access" };
 
 const KIND = { dcr: "DCR", cimd: "CIMD", static: "Static" };
 
 /** OAuth (GET/DELETE /api/oauth/clients, /api/oauth/grants): who can reach the MCP, and revocation. */
 export function render(route) {
-  app.store.title = "OAuth";
   const initial = route?.query?.tab?.[0];
   const data = store({
-    tab: TABS.some((x) => x.id === initial) ? initial : "clients",
+    tab: Object.hasOwn(TABS, initial) ? initial : "clients",
     clients: [],
     grants: [],
     loading: true,
@@ -25,69 +19,68 @@ export function render(route) {
     query: "",
   });
 
-  async function load() {
-    data.loading = true;
-    data.error = null;
-    try {
-      const [c, g] = await Promise.all([api("/api/oauth/clients"), api("/api/oauth/grants")]);
+  const load = () =>
+    loadInto(data, async () => {
+      const [c, g] = await Promise.all(["clients", "grants"].map((k) => app.pb.send(`/api/oauth/${k}`, {})));
       data.clients = c.items;
       data.grants = g.items;
-    } catch (err) {
-      if (!err?.isAbort) data.error = err;
-    } finally {
-      data.loading = false;
-    }
-  }
+    });
 
-  async function remove(kind, item) {
-    const isClient = kind === "clients";
-    const ok = await confirm(
-      isClient
-        ? `Remove "${item.name || item.id}"? Every access it holds is revoked at once.`
-        : `Revoke the access of ${item.email || item.recordId} to "${item.clientName || item.clientId}"?`,
-      { title: isClient ? "Remove client" : "Revoke access", yes: isClient ? "Remove" : "Revoke", danger: true },
-    );
-    if (!ok) return;
-    data.busy[item.id] = true;
+  /** Asks, sends the DELETE and reloads; `id` is the row whose button waits meanwhile. */
+  async function revoke({ id = "", path, question, title, yes, done }) {
+    if (!(await confirm(question, { title, yes, danger: true }))) return;
+    data.busy[id] = true;
     try {
-      await api(`/api/oauth/${kind}/${encodeURIComponent(item.id)}`, { method: "DELETE" });
-      toast(isClient ? "Client removed." : "Access revoked.", "success");
+      await app.pb.send(path, { method: "DELETE" });
+      toast(done, "success");
       await load();
     } catch (err) {
       toastError(err);
     } finally {
-      data.busy[item.id] = false;
+      data.busy[id] = false;
     }
   }
 
-  /** Revokes every live access of one user (DELETE /api/oauth/grants?collection&recordId). */
-  async function revokeUser(g) {
+  const removeClient = (c) =>
+    revoke({
+      id: c.id,
+      path: `/api/oauth/clients/${encodeURIComponent(c.id)}`,
+      question: `Remove "${c.name || c.id}"? Every access it holds is revoked at once.`,
+      title: "Remove client",
+      yes: "Remove",
+      done: "Client removed.",
+    });
+
+  const revokeGrant = (g) =>
+    revoke({
+      id: g.id,
+      path: `/api/oauth/grants/${encodeURIComponent(g.id)}`,
+      question: `Revoke the access of ${g.email || g.recordId} to "${g.clientName || g.clientId}"?`,
+      title: "Revoke access",
+      yes: "Revoke",
+      done: "Access revoked.",
+    });
+
+  /** How many live accesses the user of `g` has. */
+  const activeOfUser = (g) =>
+    data.grants.filter((x) => x.collection === g.collection && x.recordId === g.recordId && !x.revokedAt).length;
+
+  function revokeUser(g) {
     const who = g.email || g.recordId;
-    const n = data.grants.filter((x) => sameUser(x, g) && !x.revokedAt).length;
-    const ok = await confirm(`Revoke all ${n} active access${n === 1 ? "" : "es"} of ${who}?`, {
+    const n = activeOfUser(g);
+    return revoke({
+      path: `/api/oauth/grants?${new URLSearchParams({ collection: g.collection, recordId: g.recordId })}`,
+      question: `Revoke all ${n} active access${n === 1 ? "" : "es"} of ${who}?`,
       title: "Revoke all of this user",
       yes: "Revoke all",
-      danger: true,
+      done: `Every access of ${who} was revoked.`,
     });
-    if (!ok) return;
-    try {
-      const q = new URLSearchParams({ collection: g.collection, recordId: g.recordId });
-      await api(`/api/oauth/grants?${q}`, { method: "DELETE" });
-      toast(`Every access of ${who} was revoked.`, "success");
-      await load();
-    } catch (err) {
-      toastError(err);
-    }
   }
-
-  const sameUser = (a, b) => a.collection === b.collection && a.recordId === b.recordId;
 
   function visibleGrants() {
     const q = data.query.trim().toLowerCase();
     return data.grants.filter((g) => {
-      if (data.status === "active" && g.revokedAt) return false;
-      if (data.status === "revoked" && !g.revokedAt) return false;
-      if (!q) return true;
+      if (data.status !== "all" && data.status !== (g.revokedAt ? "revoked" : "active")) return false;
       return [g.email, g.recordId, g.collection, g.clientName, g.clientId, g.scope]
         .some((v) => String(v || "").toLowerCase().includes(q));
     });
@@ -97,33 +90,10 @@ export function render(route) {
 
   const when = (v) => (v ? formatDate(v) : "—");
 
-  function action(kind, item, label) {
-    return t.td(
-      { className: "actions" },
-      t.button({
-        className: "btn btn-sm btn-danger",
-        disabled: () => !!data.busy[item.id],
-        textContent: label,
-        onclick: () => remove(kind, item),
-      }),
-    );
-  }
-
-  function table(head, rows) {
-    return t.div(
-      { className: "table-wrap" },
-      t.table(
-        { className: "table" },
-        t.thead({}, t.tr({}, head.map((h) => t.th({ textContent: h })), t.th({}))),
-        t.tbody({}, rows),
-      ),
-    );
-  }
-
   function clients() {
     if (!data.clients.length) return empty("No client has registered yet.");
     return table(
-      ["Name", "Type", "Redirects to", "Active", "Created", "Last used"],
+      ["Name", "Type", "Redirects to", "Active", "Created", "Last used", {}],
       data.clients.map((c) =>
         t.tr(
           { rid: c.id },
@@ -144,7 +114,15 @@ export function render(route) {
               title: "Static clients come from McpOptions.oauth.clients in the server's code; remove them there.",
               textContent: "Set in code",
             })
-            : action("clients", c, "Remove"),
+            : t.td(
+              { className: "actions" },
+              t.button({
+                className: "btn btn-sm btn-danger",
+                disabled: () => !!data.busy[c.id],
+                textContent: "Remove",
+                onclick: () => removeClient(c),
+              }),
+            ),
         )
       ),
     );
@@ -179,7 +157,7 @@ export function render(route) {
       const rows = visibleGrants();
       return rows.length
         ? table(
-          ["User", "Client", "Scopes", "Resource", "Created", "Last used"],
+          ["User", "Client", "Scopes", "Resource", "Created", "Last used", {}],
           rows.map((g) =>
             t.tr(
               { rid: g.id },
@@ -202,11 +180,11 @@ export function render(route) {
                   className: "btn btn-sm btn-danger",
                   disabled: () => !!g.revokedAt || !!data.busy[g.id],
                   textContent: "Revoke",
-                  onclick: () => remove("grants", g),
+                  onclick: () => revokeGrant(g),
                 }),
                 t.button({
                   className: "btn btn-sm btn-ghost",
-                  hidden: g.revokedAt || data.grants.filter((x) => sameUser(x, g) && !x.revokedAt).length < 2,
+                  hidden: g.revokedAt || activeOfUser(g) < 2,
                   title: "Revoke every active access of this user",
                   textContent: "All of user",
                   onclick: () => revokeUser(g),
@@ -229,18 +207,14 @@ export function render(route) {
     }),
     t.div(
       { className: "tabs" },
-      TABS.map((tab) =>
+      Object.entries(TABS).map(([id, label]) =>
         t.button({
-          className: () => `tab ${data.tab === tab.id ? "active" : ""}`,
-          textContent: tab.label,
-          onclick: () => (data.tab = tab.id),
+          className: () => `tab ${data.tab === id ? "active" : ""}`,
+          textContent: label,
+          onclick: () => (data.tab = id),
         })
       ),
     ),
-    () => {
-      if (data.loading) return loading();
-      if (data.error) return errorState(data.error, load);
-      return data.tab === "clients" ? clients() : grants();
-    },
+    () => loaded(data, load, () => data.tab === "clients" ? clients() : grants()),
   );
 }

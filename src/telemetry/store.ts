@@ -1,12 +1,13 @@
+import { txSync } from "../core/db.ts";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { CollectionConfig } from "../core/types.ts";
-import { type CompiledQuery, compilePb, parsePbSort } from "../query/pbfilter.ts";
 import { stamp } from "../core/time.ts";
 import { badRequest } from "../core/errors.ts";
+import { compileOver, paging } from "./aux_db.ts";
 import type { AttrValue, SpanEvent, SpanRecord } from "./span.ts";
 import { deleteInBatches, deleteOldestInBatches } from "../cron/tasks/batched_delete.ts";
 import type { Page } from "../logs/mod.ts";
-import { histIndex, histQuantile } from "./histogram.ts";
+import { type Hist, histAdd, histIndex, histParse, histQuantile, histText, hourWindow } from "./histogram.ts";
 import { ADMIN_UI_ATTR } from "./instrument/http.ts";
 
 /** _spans read like a collection, as _logs is, so PB filter/sort compile against it (attributes.* included). */
@@ -142,24 +143,22 @@ export interface TraceOverview {
   cronFailed: { current: number; previous: number; hours: { date: string; failed: number }[] };
 }
 
-type Rollup = { hour: string; name: string; total: number; errors: number; hist: Record<number, number> };
+type HBucket = { total: number; errors: number; hist: Hist };
+const hbucket = (): HBucket => ({ total: 0, errors: 0, hist: new Map() });
+function hmerge(b: HBucket, r: HBucket) {
+  b.total += r.total;
+  b.errors += r.errors;
+  for (const [k, n] of r.hist) histAdd(b.hist, k, n);
+}
+type RollupRow = { hour: string; name: string; total: number; errors: number; hist: string };
+type Rollup = HBucket & { hour: string; name: string };
 function roll(acc: Map<string, Rollup>, hour: string, name: string, status: number, ms: number) {
-  const key = `${hour}\u0000${name}`;
-  let r = acc.get(key);
-  if (!r) acc.set(key, r = { hour, name, total: 0, errors: 0, hist: {} });
+  const r = acc.getOrInsertComputed(`${hour}\u0000${name}`, () => ({ hour, name, ...hbucket() }));
   r.total++;
-  if (Number(status) === 2) r.errors++;
-  const k = histIndex(Number(ms));
-  r.hist[k] = (r.hist[k] ?? 0) + 1;
+  if (status === 2) r.errors++;
+  histAdd(r.hist, histIndex(ms));
 }
 
-type HBucket = { total: number; errors: number; hist: Map<number, number> };
-const hbucket = (): HBucket => ({ total: 0, errors: 0, hist: new Map() });
-function hmerge(b: HBucket, r: { total: number; errors: number }, hist: Record<string, number>) {
-  b.total += Number(r.total);
-  b.errors += Number(r.errors);
-  for (const [k, n] of Object.entries(hist)) b.hist.set(Number(k), (b.hist.get(Number(k)) ?? 0) + n);
-}
 function hfigures(b: HBucket): TraceFigures {
   return {
     total: b.total,
@@ -209,28 +208,21 @@ export class Spans {
    */
   #ensureRollup(): void {
     if (this.db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_spans_hourly'`).get()) return;
-    const own = !this.db.isTransaction;
-    if (own) this.db.exec("BEGIN IMMEDIATE");
-    try {
+    txSync(this.db, () => {
       // Another connection (the job worker) may have built it while this one waited for the lock.
-      if (!this.db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_spans_hourly'`).get()) {
-        this.db.exec(`CREATE TABLE _spans_hourly (hour TEXT NOT NULL, name TEXT NOT NULL, total INTEGER NOT NULL,
+      if (this.db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_spans_hourly'`).get()) return;
+      this.db.exec(`CREATE TABLE _spans_hourly (hour TEXT NOT NULL, name TEXT NOT NULL, total INTEGER NOT NULL,
           errors INTEGER NOT NULL, hist TEXT NOT NULL, PRIMARY KEY (hour, name)) WITHOUT ROWID`);
-        const roots = this.db.prepare(
-          `SELECT created, name, status, duration FROM "_spans"
+      const roots = this.db.prepare(
+        `SELECT created, name, status, duration FROM "_spans"
            WHERE root = 1 AND json_extract(attributes, '$."${ADMIN_UI_ATTR}"') IS NULL`,
-        );
-        const acc = new Map<string, Rollup>();
-        for (const r of roots.iterate() as Iterable<Record<string, unknown>>) {
-          roll(acc, String(r.created).slice(0, 13), String(r.name), Number(r.status), Number(r.duration));
-        }
-        this.#mergeRollup(acc);
+      );
+      const acc = new Map<string, Rollup>();
+      for (const r of roots.iterate() as Iterable<Record<string, unknown>>) {
+        roll(acc, String(r.created).slice(0, 13), String(r.name), Number(r.status), Number(r.duration));
       }
-      if (own) this.db.exec("COMMIT");
-    } catch (e) {
-      if (own) this.db.exec("ROLLBACK");
-      throw e;
-    }
+      this.#mergeRollup(acc);
+    });
   }
 
   /** Adds hour/name partials onto the stored rows (inside the caller's transaction). */
@@ -241,15 +233,9 @@ export class Spans {
       `INSERT OR REPLACE INTO _spans_hourly (hour, name, total, errors, hist) VALUES (?, ?, ?, ?, ?)`,
     );
     for (const r of acc.values()) {
-      const old = get.get(r.hour, r.name) as { total: number; errors: number; hist: string } | undefined;
-      if (old) {
-        r.total += Number(old.total);
-        r.errors += Number(old.errors);
-        for (const [k, n] of Object.entries(parse(old.hist, {}) as Record<string, number>)) {
-          r.hist[Number(k)] = (r.hist[Number(k)] ?? 0) + n;
-        }
-      }
-      put.run(r.hour, r.name, r.total, r.errors, JSON.stringify(r.hist));
+      const old = get.get(r.hour, r.name) as RollupRow | undefined;
+      if (old) hmerge(r, { ...old, hist: histParse(old.hist) });
+      put.run(r.hour, r.name, r.total, r.errors, histText(r.hist));
     }
   }
 
@@ -262,10 +248,8 @@ export class Spans {
       `INSERT OR REPLACE INTO _spans (id, "traceId", "parentId", name, kind, status, start, duration, root,
        "rootName", attributes, events, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
-    const own = !this.db.isTransaction;
     const acc = new Map<string, Rollup>();
-    if (own) this.db.exec("BEGIN");
-    try {
+    txSync(this.db, () => {
       for (const s of spans) {
         const created = stamp(new Date(Math.floor(s.start / 1000)));
         // The admin UI's own requests stay out of the home's figures (ADMIN_UI_ATTR, set by the HTTP middleware).
@@ -290,24 +274,7 @@ export class Spans {
         );
       }
       this.#mergeRollup(acc);
-      if (own) this.db.exec("COMMIT");
-    } catch (e) {
-      if (own) this.db.exec("ROLLBACK");
-      throw e;
-    }
-  }
-
-  #compile(filter?: string, sort?: string): CompiledQuery {
-    try {
-      return compilePb(SPANS, { filter: filter || undefined, sort: sort ? parsePbSort(sort) : undefined }, {
-        collections: [SPANS],
-        request: null,
-        allowHidden: true,
-        flatJsonKeys: true,
-      });
-    } catch {
-      throw badRequest("Invalid filter format.");
-    }
+    });
   }
 
   /**
@@ -317,7 +284,7 @@ export class Spans {
    */
   #roots(q: TraceQuery = {}): { sql: string; params: SQLInputValue[] } {
     const { filter, since } = typeof q === "string" ? { filter: q, since: undefined } : q;
-    const pb = this.#compile(filter);
+    const pb = compileOver(SPANS, filter, undefined, true);
     const params: SQLInputValue[] = [];
     let sql = `"_spans"."root" = 1`;
     if (since) {
@@ -339,10 +306,9 @@ export class Spans {
   listTraces(
     q: { filter?: string; since?: string; sort?: string; page?: number; perPage?: number } = {},
   ): Page<TraceSummary> {
-    const page = q.page && q.page > 0 ? q.page : 1;
-    const perPage = Math.min(q.perPage && q.perPage > 0 ? q.perPage : 30, 500);
+    const { page, perPage } = paging(q, 500);
     const where = this.#roots({ filter: q.filter, since: q.since });
-    const order = this.#compile(undefined, q.sort || "-start").orderBy;
+    const order = compileOver(SPANS, undefined, q.sort || "-start", true).orderBy;
     const totalItems = Number(
       (this.db.prepare(`SELECT COUNT(*) AS n FROM "_spans" WHERE ${where.sql}`).get(...where.params) as { n: number })
         .n,
@@ -378,109 +344,52 @@ export class Spans {
   }
 
   /**
-   * Traces per hour with errors and nearest-rank duration percentiles of their roots, computed in SQL by a window
-   * ordered by duration inside each hour.
+   * Count, errors and nearest-rank duration percentiles of the roots for each value of the SQL expression `by`
+   * (all of them together when null), computed in SQL by a window ordered by duration inside each group.
    */
-  stats(filter?: TraceQuery): TraceStats[] {
+  #figures(by: string | null, filter: TraceQuery | undefined, order: string, limit = -1) {
     const where = this.#roots(filter);
-    const hour = `strftime('%Y-%m-%d %H:00:00', "_spans"."created")`;
+    const partition = by ? `PARTITION BY ${by}` : "";
     const rows = this.db.prepare(
-      `WITH r AS (SELECT ${hour} AS date, "_spans".duration AS d, "_spans".status AS st,
-         ROW_NUMBER() OVER (PARTITION BY ${hour} ORDER BY "_spans".duration) AS rn,
-         COUNT(*) OVER (PARTITION BY ${hour}) AS n
+      `WITH r AS (SELECT ${by ?? "NULL"} AS value, "_spans".duration AS d, "_spans".status AS st,
+         ROW_NUMBER() OVER (${partition} ORDER BY "_spans".duration) AS rn,
+         COUNT(*) OVER (${partition}) AS n
        FROM "_spans" WHERE ${where.sql})
-       SELECT date, MAX(n) AS total, SUM(st = 2) AS errors,
-         MIN(CASE WHEN rn >= 0.50 * n THEN d END) AS p50,
-         MIN(CASE WHEN rn >= 0.95 * n THEN d END) AS p95,
-         MIN(CASE WHEN rn >= 0.99 * n THEN d END) AS p99
-       FROM r GROUP BY date ORDER BY date`,
-    ).all(...where.params) as Record<string, unknown>[];
-    return rows.map((r) => ({
-      date: `${r.date}.000Z`,
-      total: Number(r.total),
-      errors: Number(r.errors ?? 0),
-      p50: Number(r.p50 ?? 0),
-      p95: Number(r.p95 ?? 0),
-      p99: Number(r.p99 ?? 0),
-    }));
+       SELECT value, IFNULL(MAX(n), 0) AS total, IFNULL(SUM(st = 2), 0) AS errors,
+         IFNULL(MIN(CASE WHEN rn >= 0.50 * n THEN d END), 0) AS p50,
+         IFNULL(MIN(CASE WHEN rn >= 0.95 * n THEN d END), 0) AS p95,
+         IFNULL(MIN(CASE WHEN rn >= 0.99 * n THEN d END), 0) AS p99
+       FROM r ${by ? "GROUP BY value" : ""} ORDER BY ${order} LIMIT ?`,
+    ).all(...where.params, limit) as unknown as ({ value: AttrValue } & TraceFigures & { p99: number })[];
+    return rows.map(({ value, p99, ...figures }) => ({ value, p99, figures }));
+  }
+
+  /** Traces per hour. */
+  stats(filter?: TraceQuery): TraceStats[] {
+    return this.#figures(`strftime('%Y-%m-%d %H:00:00', "_spans"."created")`, filter, "value")
+      .map(({ value, figures, p99 }) => ({ date: `${value}.000Z`, ...figures, p99 }));
   }
 
   /** Whole-period figures of the roots (stats?groupBy=total): real percentiles, not the worst hourly ones. */
-  overall(filter?: TraceQuery): { total: number; errors: number; p50: number; p95: number; p99: number } {
-    const where = this.#roots(filter);
-    const r = this.db.prepare(
-      `WITH r AS (SELECT "_spans".duration AS d, "_spans".status AS st,
-         ROW_NUMBER() OVER (ORDER BY "_spans".duration) AS rn, COUNT(*) OVER () AS n
-       FROM "_spans" WHERE ${where.sql})
-       SELECT MAX(n) AS total, SUM(st = 2) AS errors,
-         MIN(CASE WHEN rn >= 0.50 * n THEN d END) AS p50,
-         MIN(CASE WHEN rn >= 0.95 * n THEN d END) AS p95,
-         MIN(CASE WHEN rn >= 0.99 * n THEN d END) AS p99
-       FROM r`,
-    ).get(...where.params) as Record<string, unknown>;
-    return {
-      total: Number(r.total ?? 0),
-      errors: Number(r.errors ?? 0),
-      p50: Number(r.p50 ?? 0),
-      p95: Number(r.p95 ?? 0),
-      p99: Number(r.p99 ?? 0),
-    };
+  overall(filter?: TraceQuery): TraceFigures & { p99: number } {
+    const [{ figures, p99 }] = this.#figures(null, filter, "value");
+    return { ...figures, p99 };
   }
 
   /** The slowest root names by p95 (stats?groupBy=name). */
-  slowest(
-    filter?: TraceQuery,
-    limit = 10,
-  ): { name: string; total: number; errors: number; p50: number; p95: number }[] {
-    const where = this.#roots(filter);
-    const rows = this.db.prepare(
-      `WITH r AS (SELECT "_spans".name AS name, "_spans".duration AS d, "_spans".status AS st,
-         ROW_NUMBER() OVER (PARTITION BY "_spans".name ORDER BY "_spans".duration) AS rn,
-         COUNT(*) OVER (PARTITION BY "_spans".name) AS n
-       FROM "_spans" WHERE ${where.sql})
-       SELECT name, MAX(n) AS total, SUM(st = 2) AS errors,
-         MIN(CASE WHEN rn >= 0.50 * n THEN d END) AS p50,
-         MIN(CASE WHEN rn >= 0.95 * n THEN d END) AS p95
-       FROM r GROUP BY name ORDER BY p95 DESC LIMIT ?`,
-    ).all(...where.params, limit) as Record<string, unknown>[];
-    return rows.map((r) => ({
-      name: String(r.name),
-      total: Number(r.total),
-      errors: Number(r.errors ?? 0),
-      p50: Number(r.p50 ?? 0),
-      p95: Number(r.p95 ?? 0),
-    }));
+  slowest(filter?: TraceQuery, limit = 10): ({ name: string } & TraceFigures)[] {
+    return this.#figures(`"_spans".name`, filter, "p95 DESC", limit)
+      .map(({ value, figures }) => ({ name: String(value), ...figures }));
   }
 
   /**
    * Roots grouped by the value of one of their attributes (stats?groupBy=attribute&key=assistente.origem), slowest
    * p95 first; roots without it group under null. key is a flat attribute name, checked before it reaches the SQL.
    */
-  byAttribute(
-    key: string,
-    filter?: TraceQuery,
-    limit = 50,
-  ): { value: AttrValue; total: number; errors: number; p50: number; p95: number }[] {
+  byAttribute(key: string, filter?: TraceQuery, limit = 50): ({ value: AttrValue } & TraceFigures)[] {
     if (!ATTR_KEY.test(key)) throw badRequest("Invalid attribute key.");
-    const where = this.#roots(filter);
-    const v = `json_extract("_spans".attributes, '$."${key}"')`;
-    const rows = this.db.prepare(
-      `WITH r AS (SELECT ${v} AS value, "_spans".duration AS d, "_spans".status AS st,
-         ROW_NUMBER() OVER (PARTITION BY ${v} ORDER BY "_spans".duration) AS rn,
-         COUNT(*) OVER (PARTITION BY ${v}) AS n
-       FROM "_spans" WHERE ${where.sql})
-       SELECT value, MAX(n) AS total, SUM(st = 2) AS errors,
-         MIN(CASE WHEN rn >= 0.50 * n THEN d END) AS p50,
-         MIN(CASE WHEN rn >= 0.95 * n THEN d END) AS p95
-       FROM r GROUP BY value ORDER BY p95 DESC LIMIT ?`,
-    ).all(...where.params, limit) as Record<string, unknown>[];
-    return rows.map((r) => ({
-      value: (r.value ?? null) as AttrValue,
-      total: Number(r.total),
-      errors: Number(r.errors ?? 0),
-      p50: Number(r.p50 ?? 0),
-      p95: Number(r.p95 ?? 0),
-    }));
+    return this.#figures(`json_extract("_spans".attributes, '$."${key}"')`, filter, "p95 DESC", limit)
+      .map(({ value, figures }) => ({ value, ...figures }));
   }
 
   /**
@@ -490,18 +399,16 @@ export class Spans {
    * Routes rank only with at least `minRoute` traces: a route seen 4 times has no p95 worth ranking.
    */
   overview(now: Date, hours = 24, minRoute = 20): TraceOverview {
-    const hourOf = (d: Date) => stamp(d).slice(0, 13);
-    const mid = hourOf(new Date(now.getTime() - (hours - 1) * 36e5));
-    const from = hourOf(new Date(now.getTime() - (2 * hours - 1) * 36e5));
+    const { mid, from } = hourWindow(now, hours);
     const rows = this.db.prepare(`SELECT hour, name, total, errors, hist FROM _spans_hourly WHERE hour >= ?`)
-      .all(from) as { hour: string; name: string; total: number; errors: number; hist: string }[];
+      .all(from) as RollupRow[];
     const cur = hbucket(), prev = hbucket(), byHour = new Map<string, HBucket>(), byName = new Map<string, HBucket>();
     const cronFailed = { current: 0, previous: 0, hours: new Map<string, number>() };
-    for (const r of rows) {
-      const hist = parse(r.hist, {}) as Record<string, number>;
-      const cronErrors = r.name.startsWith("cron ") ? Number(r.errors) : 0;
+    for (const row of rows) {
+      const r = { ...row, hist: histParse(row.hist) };
+      const cronErrors = r.name.startsWith("cron ") ? r.errors : 0;
       if (r.hour < mid) {
-        hmerge(prev, r, hist);
+        hmerge(prev, r);
         cronFailed.previous += cronErrors;
         continue;
       }
@@ -509,9 +416,9 @@ export class Spans {
         cronFailed.current += cronErrors;
         cronFailed.hours.set(r.hour, (cronFailed.hours.get(r.hour) ?? 0) + cronErrors);
       }
-      hmerge(cur, r, hist);
-      hmerge(byHour.get(r.hour) ?? byHour.set(r.hour, hbucket()).get(r.hour)!, r, hist);
-      hmerge(byName.get(r.name) ?? byName.set(r.name, hbucket()).get(r.name)!, r, hist);
+      hmerge(cur, r);
+      hmerge(byHour.getOrInsertComputed(r.hour, hbucket), r);
+      hmerge(byName.getOrInsertComputed(r.name, hbucket), r);
     }
     return {
       current: hfigures(cur),

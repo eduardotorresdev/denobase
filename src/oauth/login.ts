@@ -1,13 +1,15 @@
 import type { Hono } from "hono";
 import type { AppEnv } from "../http/app.ts";
-import { loginAlert, otpMailFailed } from "../http/routes.ts";
+import { loginAlert, otpEnabled, otpMailFailed } from "../http/routes.ts";
 import { realIp } from "../http/logs.ts";
-import { resolveClient } from "./clients.ts";
 import { randomToken, sha256 } from "./pkce.ts";
+import type { CollectionConfig } from "../core/types.ts";
 import { startSession } from "./session.ts";
-import { renderPage } from "./pages.ts";
+import { NO_STORE } from "./metadata.ts";
+import { jsonEndpoint } from "./token.ts";
+import { OAuthError } from "./types.ts";
 import { newId } from "../core/db.ts";
-import { type C, clientLabel, type Flow, formOf } from "./flow.ts";
+import { type C, clientLabel, type Flow, formOf, type FormPost } from "./flow.ts";
 import { failureDelayMs, LIMITS } from "./ratelimit.ts";
 
 const HANDOFF_TTL_MS = 60_000;
@@ -36,12 +38,16 @@ export function loginRoutes(app: Hono<AppEnv>, f: Flow): void {
     o.limiter.hit(`fail:${account}`, ...LIMITS.accountFail);
   };
 
+  const signedIn = (c: C, p: FormPost, col: CollectionConfig, cred: { id: string; tokenKey: string }) => {
+    startSession(o, c, p.iss, col.slug, cred);
+    loginAlert(c, o.http, col, cred.id);
+    return f.resume(c, p.t);
+  };
+
   app.post("/oauth/login", async (c) => {
-    const p = await f.post(c, true);
-    if (p.res) return p.res;
-    const { iss, form, t } = p;
-    const client = await resolveClient(o, t.clientId);
-    if (!client) return f.expired(c);
+    const p = await f.preSession(c);
+    if (p instanceof Response) return p;
+    const { form, t, client } = p;
     const email = (form.get("email") ?? "").trim();
     const password = form.get("password") ?? "";
     // The request's collection, never the form's: a "collection" field sent here is ignored.
@@ -59,17 +65,13 @@ export function loginRoutes(app: Hono<AppEnv>, f: Flow): void {
       failed(c, account);
       return fail(m.invalidCredentials);
     }
-    await startSession(o, c, iss, col.slug, cred.id, cred.tokenKey);
-    loginAlert(c, o.http, col, cred.id);
-    return f.resume(c, t);
+    return signedIn(c, p, col, cred);
   });
 
   app.post("/oauth/otp/request", async (c) => {
-    const p = await f.post(c, true);
-    if (p.res) return p.res;
-    const { form, t } = p;
-    const client = await resolveClient(o, t.clientId);
-    if (!client) return f.expired(c);
+    const p = await f.preSession(c);
+    if (p instanceof Response) return p;
+    const { form, t, client } = p;
     const email = (form.get("email") ?? "").trim();
     const col = f.collectionOf(t);
     if (!email) return f.loginPage(c, t, client, { error: m.enterEmail }, 400);
@@ -82,7 +84,7 @@ export function loginRoutes(app: Hono<AppEnv>, f: Flow): void {
     }
     // The same page whether or not the account exists in this collection (or it has codes at all); only then is a
     // code sent, and a made-up id simply never verifies.
-    const { otpId } = col && f.otpOn(col)
+    const { otpId } = col && otpEnabled(col)
       ? await o.http.s.requestOtp(
         o.db,
         o.http.mailer,
@@ -92,18 +94,8 @@ export function loginRoutes(app: Hono<AppEnv>, f: Flow): void {
         (e) => otpMailFailed(o.http, e),
       )
       : { otpId: newId() };
-    return f.page(
-      c,
-      renderPage(o.opts, "otp", {
-        appName: f.appName(),
-        clientName: clientLabel(client, m.someApp),
-        txn: t.id,
-        csrf: t.csrf,
-        otpId,
-        email,
-        error: "",
-      }),
-    );
+    const clientName = clientLabel(client, m.someApp);
+    return f.page(c, "otp", { clientName, txn: t.id, csrf: t.csrf, otpId, email, error: "" });
   });
 
   /** The account a code was sent to, for the failure counters; the code id itself when it is unknown. */
@@ -119,11 +111,9 @@ export function loginRoutes(app: Hono<AppEnv>, f: Flow): void {
   };
 
   app.post("/oauth/otp/verify", async (c) => {
-    const p = await f.post(c, true);
-    if (p.res) return p.res;
-    const { iss, form, t } = p;
-    const client = await resolveClient(o, t.clientId);
-    if (!client) return f.expired(c);
+    const p = await f.preSession(c);
+    if (p instanceof Response) return p;
+    const { form, t, client } = p;
     const col = f.collectionOf(t);
     const otpId = (form.get("otpId") ?? "").slice(0, 100);
     if (!o.limiter.hit(`login:ip:${ip(c)}`, ...LIMITS.login)) {
@@ -133,7 +123,7 @@ export function loginRoutes(app: Hono<AppEnv>, f: Flow): void {
     if (!(await mayTry(c, account))) return f.loginPage(c, t, client, { error: m.tooManyAttempts }, 429);
     let recordId: string;
     try {
-      if (!col || !f.otpOn(col)) throw new Error("no codes");
+      if (!col || !otpEnabled(col)) throw new Error("no codes");
       recordId = (await o.http.s.verifyOtp(o.db, col.slug, otpId, form.get("code") ?? "")).id;
     } catch {
       failed(c, account);
@@ -141,9 +131,7 @@ export function loginRoutes(app: Hono<AppEnv>, f: Flow): void {
     }
     const cred = o.http.s.credentials(o.db, col.slug, { id: recordId });
     if (!cred) return f.loginPage(c, t, client, { error: m.invalidCode }, 400);
-    await startSession(o, c, iss, col.slug, cred.id, cred.tokenKey);
-    loginAlert(c, o.http, col, cred.id);
-    return f.resume(c, t);
+    return signedIn(c, p, col, cred);
   });
 
   /**
@@ -151,35 +139,37 @@ export function loginRoutes(app: Hono<AppEnv>, f: Flow): void {
    * that session to the pending request `txn`. Answers the URL the app sends the browser to; the code in it works once,
    * for a minute, and only in the browser that opened the request.
    */
-  app.post("/oauth/handoff", async (c) => {
-    const json = (body: unknown, status: number) => c.json(body, status as 200, { "Cache-Control": "no-store" });
-    if (!o.enabled) return json({ error: "invalid_request", error_description: "Authorization is turned off." }, 404);
-    if (!o.limiter.hit(`handoff:${ip(c)}`, ...LIMITS.token)) {
-      return json({ error: "slow_down", error_description: "Too many requests." }, 429);
-    }
-    const user = c.get("user");
-    if (!user || !o.collections().some((col) => col.slug === user.collection)) {
-      return json({ error: "invalid_token", error_description: "Sign in with an account that may authorize." }, 401);
-    }
-    let txn: string | null = null;
-    if ((c.req.header("content-type") ?? "").startsWith("application/json")) {
-      const body = await c.req.json().catch(() => null) as { txn?: unknown } | null;
-      txn = typeof body?.txn === "string" ? body.txn : null;
-    } else {
-      txn = (await formOf(c)).get("txn");
-    }
-    const t = f.loadTxn(txn);
-    if (!t) return json({ error: "invalid_request", error_description: "Unknown or expired request." }, 400);
-    const now = Date.now();
-    if (f.handoffs.size > 1_000) { for (const [k, h] of f.handoffs) if (h.expires < now) f.handoffs.delete(k); }
-    const code = randomToken();
-    f.handoffs.set(await sha256(code), {
-      txn: t.id,
-      collection: user.collection,
-      recordId: user.id,
-      expires: now + HANDOFF_TTL_MS,
-    });
-    const url = `${o.issuer(c)}/oauth/authorize?txn=${encodeURIComponent(t.id)}&handoff=${code}`;
-    return json({ url }, 200);
-  });
+  app.post(
+    "/oauth/handoff",
+    jsonEndpoint(async (c) => {
+      if (!o.enabled) throw new OAuthError("invalid_request", "Authorization is turned off.", 404);
+      if (!o.limiter.hit(`handoff:${ip(c)}`, ...LIMITS.token)) {
+        throw new OAuthError("slow_down", "Too many requests.", 429);
+      }
+      const user = c.get("user");
+      if (!user || o.authCollection()?.slug !== user.collection) {
+        throw new OAuthError("invalid_token", "Sign in with an account that may authorize.", 401);
+      }
+      let txn: string | null = null;
+      if ((c.req.header("content-type") ?? "").startsWith("application/json")) {
+        const body = await c.req.json().catch(() => null) as { txn?: unknown } | null;
+        txn = typeof body?.txn === "string" ? body.txn : null;
+      } else {
+        txn = (await formOf(c)).get("txn");
+      }
+      const t = f.loadTxn(txn);
+      if (!t) throw new OAuthError("invalid_request", "Unknown or expired request.");
+      const now = Date.now();
+      if (f.handoffs.size > 1_000) { for (const [k, h] of f.handoffs) if (h.expires < now) f.handoffs.delete(k); }
+      const code = randomToken();
+      f.handoffs.set(sha256(code), {
+        txn: t.id,
+        collection: user.collection,
+        recordId: user.id,
+        expires: now + HANDOFF_TTL_MS,
+      });
+      const url = `${o.issuer(c)}/oauth/authorize?txn=${encodeURIComponent(t.id)}&handoff=${code}`;
+      return c.json({ url }, 200, NO_STORE);
+    }, NO_STORE),
+  );
 }

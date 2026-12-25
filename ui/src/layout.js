@@ -1,43 +1,31 @@
 import { resetBootstrap } from "./router.js";
-import { dismissToast } from "./ui.js";
+import { dismissToast, reducedMotion, remember, stored } from "./ui.js";
 
 /** 16px line icons, stroke 1.5, same grid for every nav item. */
 const svg = (paths) =>
   `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${paths}</svg>`;
 
-const ICONS = {
-  dashboard: svg(
-    '<rect x="2" y="2" width="5" height="5"/><rect x="9" y="2" width="5" height="5"/><rect x="2" y="9" width="5" height="5"/><rect x="9" y="9" width="5" height="5"/>',
-  ),
-  collections: svg(
-    '<ellipse cx="8" cy="4" rx="5.5" ry="2"/><path d="M2.5 4v8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2V4"/><path d="M2.5 8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2"/>',
-  ),
-  logs: svg('<path d="M3 3h10M3 6.5h7M3 10h10M3 13.5h5"/>'),
-  traces: svg('<path d="M2 4h6M5 8h7M8 12h6"/>'),
-  queue: svg('<path d="M3 4h10M3 8h10M3 12h6"/>'),
-  services: svg('<rect x="3" y="3" width="10" height="4" rx="1"/><rect x="3" y="9" width="10" height="4" rx="1"/>'),
-  crons: svg('<circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/>'),
-  backups: svg(
-    '<path d="M2.5 8a5.5 5.5 0 0 1 9.6-3.7L13.5 6"/><path d="M13.5 2.5V6H10"/><path d="M13.5 8a5.5 5.5 0 0 1-9.6 3.7L2.5 10"/><path d="M2.5 13.5V10H6"/>',
-  ),
-  notifications: svg('<path d="M4 6.5a4 4 0 0 1 8 0V10l1.5 2h-11L4 10z"/><path d="M6.5 14h3"/>'),
-  oauth: svg('<circle cx="5.5" cy="8" r="3"/><path d="M8.5 8H14M12 8v2.5M14 8v2"/>'),
-  settings: svg(
-    '<circle cx="8" cy="8" r="2"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"/>',
-  ),
-};
-
+/** Label (its route, but for the Dashboard at "#/") and icon. */
 const NAV = [
-  { href: "#/", label: "Dashboard", icon: "dashboard" },
-  { href: "#/logs", label: "Logs", icon: "logs" },
-  { href: "#/traces", label: "Traces", icon: "traces" },
-  { href: "#/queue", label: "Queue", icon: "queue" },
-  { href: "#/services", label: "Services", icon: "services" },
-  { href: "#/crons", label: "Crons", icon: "crons" },
-  { href: "#/backups", label: "Backups", icon: "backups" },
-  { href: "#/notifications", label: "Notifications", icon: "notifications" },
-  { href: "#/oauth", label: "OAuth", icon: "oauth" },
-  { href: "#/settings", label: "Settings", icon: "settings" },
+  [
+    "Dashboard",
+    '<rect x="2" y="2" width="5" height="5"/><rect x="9" y="2" width="5" height="5"/><rect x="2" y="9" width="5" height="5"/><rect x="9" y="9" width="5" height="5"/>',
+  ],
+  ["Logs", '<path d="M3 3h10M3 6.5h7M3 10h10M3 13.5h5"/>'],
+  ["Traces", '<path d="M2 4h6M5 8h7M8 12h6"/>'],
+  ["Queue", '<path d="M3 4h10M3 8h10M3 12h6"/>'],
+  ["Services", '<rect x="3" y="3" width="10" height="4" rx="1"/><rect x="3" y="9" width="10" height="4" rx="1"/>'],
+  ["Crons", '<circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/>'],
+  [
+    "Backups",
+    '<path d="M2.5 8a5.5 5.5 0 0 1 9.6-3.7L13.5 6"/><path d="M13.5 2.5V6H10"/><path d="M13.5 8a5.5 5.5 0 0 1-9.6 3.7L2.5 10"/><path d="M2.5 13.5V10H6"/>',
+  ],
+  ["Notifications", '<path d="M4 6.5a4 4 0 0 1 8 0V10l1.5 2h-11L4 10z"/><path d="M6.5 14h3"/>'],
+  ["OAuth", '<circle cx="5.5" cy="8" r="3"/><path d="M8.5 8H14M12 8v2.5M14 8v2"/>'],
+  [
+    "Settings",
+    '<circle cx="8" cy="8" r="2"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"/>',
+  ],
 ];
 
 function isActive(href) {
@@ -67,21 +55,12 @@ function collectionItem(c) {
 const SYS_KEY = "denobase.sidebar.system";
 const isSysRoute = () => (app.store.path || "").startsWith("#/records/_");
 
-function readSysOpen() {
-  try {
-    return localStorage.getItem(SYS_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
 /** FLIP: animate every sidebar child from its old box (First) to its new one (Last). */
 function flip(sidebar, mutate) {
-  const reduce = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
   const els = [...sidebar.querySelectorAll(".nav-system-toggle ~ *, .nav-system-toggle ~ * .nav-item")];
   const first = new Map(els.map((el) => [el, el.getBoundingClientRect()]));
   mutate();
-  if (reduce) return;
+  if (reducedMotion()) return;
   const opts = { duration: 220, easing: "cubic-bezier(.2,.7,.2,1)" };
   for (const el of sidebar.querySelectorAll(".nav-system-list .nav-item")) {
     const f = first.get(el);
@@ -97,7 +76,7 @@ function flip(sidebar, mutate) {
 }
 
 function systemSection() {
-  let open = readSysOpen() || isSysRoute();
+  let open = stored(SYS_KEY) === "1" || isSysRoute();
   const listId = "nav-system-list";
   const apply = (root) => {
     const btn = root.querySelector(".nav-system-toggle");
@@ -110,18 +89,15 @@ function systemSection() {
     const sb = e.currentTarget.closest(".sidebar");
     const list = sb.querySelector(".nav-system-list");
     open = !open;
-    try {
-      localStorage.setItem(SYS_KEY, open ? "1" : "0");
-    } catch { /* storage unavailable */ }
+    remember(SYS_KEY, open ? "1" : "0");
     if (open) {
       flip(sb, () => apply(sb));
     } else {
       // Collapse: play items into the toggle, then hide (Last state).
-      const reduce = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
       const btn = sb.querySelector(".nav-system-toggle");
       btn.setAttribute("aria-expanded", "false");
       btn.classList.remove("open");
-      if (reduce) return apply(sb);
+      if (reducedMotion()) return apply(sb);
       const top = btn.getBoundingClientRect().top;
       const anims = [...list.querySelectorAll(".nav-item")].map((el) =>
         el.animate([{ transform: "none", opacity: 1 }, {
@@ -137,12 +113,10 @@ function systemSection() {
       className: () => {
         // Auto-expand when navigating to a "_" collection.
         if (isSysRoute()) open = true;
-        {
-          queueMicrotask(() => {
-            const sb = document.querySelector(".sidebar");
-            if (sb) apply(sb);
-          });
-        }
+        queueMicrotask(() => {
+          const sb = document.querySelector(".sidebar");
+          if (sb) apply(sb);
+        });
         return "nav-system";
       },
     },
@@ -172,13 +146,14 @@ function sidebar() {
     ),
     t.nav(
       { className: "nav" },
-      NAV.map((n) =>
-        t.a(
-          { className: () => `nav-item ${isActive(n.href) ? "active" : ""}`, href: n.href, title: n.label },
-          t.span({ className: "nav-icon", innerHTML: ICONS[n.icon] }),
-          t.span({ className: "nav-label", textContent: n.label }),
-        )
-      ),
+      NAV.map(([label, icon]) => {
+        const href = label === "Dashboard" ? "#/" : `#/${label.toLowerCase()}`;
+        return t.a(
+          { className: () => `nav-item ${isActive(href) ? "active" : ""}`, href, title: label },
+          t.span({ className: "nav-icon", innerHTML: svg(icon) }),
+          t.span({ className: "nav-label", textContent: label }),
+        );
+      }),
     ),
     t.div({ className: "nav-section", textContent: "Collections" }),
     t.nav(

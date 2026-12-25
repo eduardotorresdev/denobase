@@ -48,16 +48,7 @@ export type Storage = BlobStore;
 /** Reads a whole body; for small blobs and tests only. */
 export async function readAll(body: BlobBody): Promise<Uint8Array<ArrayBuffer>> {
   if (body instanceof Uint8Array) return new Uint8Array(body);
-  return new Uint8Array(await new Response(body).arrayBuffer());
-}
-
-function streamOf(bytes: Uint8Array): ReadableStream<Uint8Array> {
-  return new ReadableStream({
-    start(ctl) {
-      if (bytes.byteLength) ctl.enqueue(bytes);
-      ctl.close();
-    },
-  });
+  return await new Response(body).bytes();
 }
 
 function clampRange(size: number, range?: BlobRange): [number, number] {
@@ -86,7 +77,7 @@ export class MemoryStorage implements BlobStore {
     const f = this.files.get(key);
     if (!f) return Promise.resolve(null);
     const [s, e] = clampRange(f.data.byteLength, opts?.range);
-    return Promise.resolve({ ...this.#info(key, f), body: streamOf(f.data.subarray(s, e)) });
+    return Promise.resolve({ ...this.#info(key, f), body: ReadableStream.from(e > s ? [f.data.subarray(s, e)] : []) });
   }
   stat(key: string): Promise<BlobInfo | null> {
     const f = this.files.get(key);
@@ -117,45 +108,39 @@ function safe(key: string): string {
 
 const ATTRS = ".attrs";
 
-/** Stream of [start, end) of an open file, closing it when done or cancelled. */
-function fileSlice(file: Deno.FsFile, start: number, end: number): ReadableStream<Uint8Array> {
-  let left = end - start;
-  let positioned = false;
+/** Stream of the next `left` bytes of an open file, closing it when done or cancelled. */
+function fileSlice(file: Deno.FsFile, left: number): ReadableStream<Uint8Array> {
+  const close = () => {
+    try {
+      file.close();
+    } catch { /* already closed */ }
+  };
   return new ReadableStream({
     type: "bytes",
     async pull(ctl) {
       try {
-        if (!positioned) {
-          await file.seek(start, Deno.SeekMode.Start);
-          positioned = true;
-        }
-        if (left <= 0) {
-          file.close();
-          ctl.close();
-          return;
-        }
         const buf = new Uint8Array(Math.min(left, 64 * 1024));
-        const n = await file.read(buf);
-        if (n === null || n === 0) {
-          file.close();
+        const n = left > 0 ? await file.read(buf) : 0;
+        if (!n) {
+          close();
           ctl.close();
           return;
         }
         left -= n;
         ctl.enqueue(buf.subarray(0, n));
       } catch (e) {
-        try {
-          file.close();
-        } catch { /* already closed */ }
+        close();
         ctl.error(e);
       }
     },
-    cancel() {
-      try {
-        file.close();
-      } catch { /* already closed */ }
-    },
+    cancel: close,
   });
+}
+
+/** For a read of what may not be there: null instead of NotFound. */
+function missing(e: unknown): null {
+  if (e instanceof Deno.errors.NotFound) return null;
+  throw e;
 }
 
 /**
@@ -190,24 +175,14 @@ export class FsStorage implements BlobStore {
   }
   async stat(key: string): Promise<BlobInfo | null> {
     const path = this.#path(key);
-    try {
-      const st = await Deno.stat(path);
-      if (!st.isFile) return null;
-      return { key, size: st.size, type: await this.#type(path), modified: st.mtime ?? new Date(0) };
-    } catch (e) {
-      if (e instanceof Deno.errors.NotFound) return null;
-      throw e;
-    }
+    const st = await Deno.stat(path).catch(missing);
+    if (!st?.isFile) return null;
+    return { key, size: st.size, type: await this.#type(path), modified: st.mtime ?? new Date(0) };
   }
   async get(key: string, opts?: { range?: BlobRange }): Promise<BlobObject | null> {
     const path = this.#path(key);
-    let file: Deno.FsFile;
-    try {
-      file = await Deno.open(path, { read: true });
-    } catch (e) {
-      if (e instanceof Deno.errors.NotFound) return null;
-      throw e;
-    }
+    const file = await Deno.open(path, { read: true }).catch(missing);
+    if (!file) return null;
     try {
       const st = await file.stat();
       if (!st.isFile) {
@@ -215,8 +190,9 @@ export class FsStorage implements BlobStore {
         return null;
       }
       const [s, e] = clampRange(st.size, opts?.range);
+      await file.seek(s, Deno.SeekMode.Start);
       const type = await this.#type(path);
-      return { key, size: st.size, type, modified: st.mtime ?? new Date(0), body: fileSlice(file, s, e) };
+      return { key, size: st.size, type, modified: st.mtime ?? new Date(0), body: fileSlice(file, e - s) };
     } catch (e) {
       file.close();
       throw e;
@@ -237,14 +213,8 @@ export class FsStorage implements BlobStore {
     yield* this.#walk(base, prefix);
   }
   async *#walk(dir: string, prefix: string): AsyncIterable<BlobInfo> {
-    let entries: Deno.DirEntry[];
-    try {
-      entries = await Array.fromAsync(Deno.readDir(dir ? `${this.root}/${dir}` : this.root));
-    } catch (e) {
-      if (e instanceof Deno.errors.NotFound) return;
-      throw e;
-    }
-    for (const ent of entries) {
+    const entries = await Array.fromAsync(Deno.readDir(dir ? `${this.root}/${dir}` : this.root)).catch(missing);
+    for (const ent of entries ?? []) {
       const key = dir ? `${dir}/${ent.name}` : ent.name;
       if (ent.isDirectory) {
         if (key.startsWith(prefix) || prefix.startsWith(`${key}/`)) yield* this.#walk(key, prefix);

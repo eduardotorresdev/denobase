@@ -118,26 +118,18 @@ export async function safeFetch(url: string, opts: SafeFetchOptions = {}): Promi
     throw new SsrfError("redirects are not followed");
   }
   const max = opts.maxBytes ?? 5 * 1024;
-  const reader = res.body?.getReader();
-  const chunks: Uint8Array[] = [];
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
   let size = 0;
   try {
-    while (reader) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.length;
-      if (size > max) {
-        await reader.cancel();
-        throw new SsrfError("document too large");
-      }
-      chunks.push(value);
+    // Leaving the loop by the throw cancels the rest of the body.
+    for await (const chunk of res.body ?? []) {
+      size += chunk.length;
+      if (size > max) throw new SsrfError("document too large");
+      chunks.push(chunk);
     }
   } catch (e) {
     if (e instanceof SsrfError) throw e;
     throw new SsrfError(signal.aborted ? "timeout" : "read failed");
   }
-  const bytes = new Uint8Array(size);
-  let off = 0;
-  for (const c of chunks) bytes.set(c, (off += c.length) - c.length);
-  return { status: res.status, headers: res.headers, bodyText: new TextDecoder().decode(bytes) };
+  return { status: res.status, headers: res.headers, bodyText: await new Blob(chunks).text() };
 }

@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { Schedule } from "../cron/schedule.ts";
+import { txSync } from "../core/db.ts";
 import { insertJob, type NewJob } from "./table.ts";
 import type { JobRow, ScheduleDef } from "./types.ts";
 
@@ -30,8 +31,7 @@ export type ScheduledJob = (def: ScheduleDef) => Omit<NewJob, "runAt" | "schedul
 /**
  * Enqueues every schedule due at the minute of `now`, each in one transaction with its lastSlot: two serves ticking
  * the same minute enqueue it once (§5). Not overlapping: `dedupe = cron:<id>` keeps one pending or running run per
- * schedule, so a slow run is never piled up. Returns what was enqueued. The caller owns the transaction boundary
- * (`inTx`): the supervisor's own connection, or tx() on a shared one.
+ * schedule, so a slow run is never piled up. Returns what was enqueued.
  */
 export function enqueueDue(
   db: DatabaseSync,
@@ -39,7 +39,6 @@ export function enqueueDue(
   now: number,
   tz: string,
   job: ScheduledJob,
-  inTx: (fn: () => JobRow | null) => JobRow | null,
 ): JobRow[] {
   const slot = now - (now % MINUTE);
   const out: JobRow[] = [];
@@ -52,7 +51,7 @@ export function enqueueDue(
       continue;
     }
     if (!s.isDue(new Date(slot), tz)) continue;
-    const r = inTx(() => {
+    const r = txSync(db, () => {
       db.prepare(`INSERT OR IGNORE INTO _queue_schedules (id, lastSlot) VALUES (?, 0)`).run(d.id);
       // A lastSlot ahead of the clock (it jumped forward, then back) would silence the schedule until the clock
       // catches up: clamp it (R9). One minute of slack keeps a node with a slightly fast clock from a double run.
@@ -77,11 +76,8 @@ export function enqueueDue(
   return out;
 }
 
-/** Whether a schedule of WAL maintenance is due now (the supervisor runs those itself). */
-export function walDue(now: number, tz: string): { checkpoint: boolean; truncate: boolean } {
-  const slot = new Date(now - (now % MINUTE));
-  return { checkpoint: true, truncate: schedule("50 5 * * *").isDue(slot, tz) };
-}
+/** Whether the daily WAL truncate is due now (the supervisor runs it itself). */
+export const truncateDue = (now: number) => schedule("50 5 * * *").isDue(new Date(now - (now % MINUTE)), "UTC");
 
 /** The long service that turns the scheduler on in a serve (src/queue/runtime.ts); its state is the health's alarm. */
 export const SCHEDULER_SERVICE = "scheduler";

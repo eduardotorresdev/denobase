@@ -5,13 +5,12 @@
  */
 import type { QueueOptions } from "./queue.ts";
 import { openDb } from "../core/db.ts";
-import { onRecordEvent } from "../engine/events.ts";
-import { selectRow } from "../store/sqlite.ts";
+import { sendRecordEvents } from "../engine/bus.ts";
 import { FsStorage } from "../files/storage.ts";
 import { type App, createApp, loadSetup } from "../app.ts";
 import { appendEvent } from "./nodes.ts";
 import { encode, type ExecutorArgs, type FromExecutor, lines, MARK, type ToExecutor } from "./protocol.ts";
-import { runJob } from "./run.ts";
+import { runJob, type RunResult } from "./run.ts";
 import { installFetchGate } from "./fetch_gate.ts";
 import { markExecutor } from "./context.ts";
 import { fileId, sameFileId } from "./restore_marker.ts";
@@ -35,23 +34,7 @@ function divertConsole(): void {
 
 /** Records and topics written here reach the serves' realtime through the outbox (§7). */
 function forwardEvents(app: App): void {
-  onRecordEvent({
-    changed: (e) => {
-      if (e.db !== app.db || e.remote) return;
-      appendEvent(app.logs.db, { kind: "record", slug: e.collection.slug, id: e.id, action: e.action }, Date.now());
-    },
-    deleting: (e) => {
-      if (e.db !== app.db || e.remote) return Promise.resolve();
-      const row = selectRow(app.db, e.collection.slug, e.id) ?? undefined;
-      return Promise.resolve(() =>
-        appendEvent(
-          app.logs.db,
-          { kind: "record", slug: e.collection.slug, id: e.id, action: "delete", row },
-          Date.now(),
-        )
-      );
-    },
-  });
+  sendRecordEvents(app.db, (e) => appendEvent(app.logs.db, { kind: "record", ...e }, Date.now()));
   app.realtime.forward((topic, data, access) =>
     appendEvent(app.logs.db, { kind: "topic", topic, data, access }, Date.now())
   );
@@ -113,30 +96,22 @@ export async function runExecutor(
   watchParent();
   const opened = fileId(a.db);
   const sameFile = () => sameFileId(a.db, opened);
+  const { keepDone } = app.queue.retention;
   type Entry = { ac: AbortController; done: Promise<void>; failed?: string; suspect?: string };
   const running = new Map<string, Entry>();
 
   const run = (m: Extract<ToExecutor, { t: "run" }>) => {
     const ac = new AbortController();
     const entry: Entry = { ac, done: Promise.resolve() };
+    const { id, leaseId } = m.job;
+    const done = (r: RunResult & { suspect?: string }) => send({ t: "done", id, leaseId: leaseId!, ...r, keepDone });
     entry.done = (async () => {
-      const ran = await runJob({ app, db: app.db, ac, thread: "executor", sameFile }, m.job);
-      const r = { ...ran, keepDone: app.queue.retention.keepDone };
+      const r = await runJob({ app, db: app.db, ac, thread: "executor", sameFile }, m.job);
       // A rejection nobody caught while it ran fails it, even when its handler returned (R6).
-      if (entry.suspect) send({ t: "done", id: m.job.id, leaseId: m.job.leaseId!, ...r, suspect: entry.suspect });
-      else if (r.ok && entry.failed) {
-        send({
-          t: "done",
-          id: m.job.id,
-          leaseId: m.job.leaseId!,
-          ...r,
-          ok: false,
-          error: entry.failed,
-          code: "handler",
-        });
-      } else send({ t: "done", id: m.job.id, leaseId: m.job.leaseId!, ...r });
+      if (entry.suspect) done({ ...r, suspect: entry.suspect });
+      else done(r.ok && entry.failed ? { ...r, ok: false, error: entry.failed, code: "handler" } : r);
     })().catch((e) => {
-      send({ t: "done", id: m.job.id, leaseId: m.job.leaseId!, ok: false, error: String(e), code: "handler" });
+      done({ ok: false, error: String(e), code: "handler" });
     }).finally(() => running.delete(m.job.id));
     running.set(m.job.id, entry);
     return entry.done;

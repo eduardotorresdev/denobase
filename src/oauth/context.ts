@@ -1,10 +1,10 @@
 import type { Context } from "hono";
 import type { DatabaseSync } from "node:sqlite";
 import type { AppEnv, Ctx } from "../http/app.ts";
-import { getCollection } from "../core/registry.ts";
 import type { CollectionConfig } from "../core/types.ts";
 import type { OAuthSettings } from "../settings/mod.ts";
 import { mcpResource } from "../mcp/host.ts";
+import { baseOf } from "./metadata.ts";
 import { sha256 } from "./pkce.ts";
 import { RateLimiter } from "./ratelimit.ts";
 import type { OAuthClient, OAuthScope, ResolvedOAuthOptions, StaticClient } from "./types.ts";
@@ -13,7 +13,7 @@ import type { OAuthClient, OAuthScope, ResolvedOAuthOptions, StaticClient } from
 export class OAuthCtx {
   readonly scopes: Map<string, OAuthScope>;
   readonly limiter: RateLimiter = new RateLimiter();
-  readonly #static = new Map<string, { client: StaticClient; secretHash: Promise<string> }>();
+  readonly #static = new Map<string, { client: StaticClient; secretHash: string }>();
 
   constructor(readonly http: Ctx, readonly opts: ResolvedOAuthOptions) {
     // One registry for the server and the MCP filter: the host built it from the same options.
@@ -37,9 +37,8 @@ export class OAuthCtx {
     return this.opts.enabled && this.settings.enabled;
   }
 
-  /** issuer = base: settings.meta.appURL, else the request's origin. No trailing slash. */
   issuer(c: Context<AppEnv>): string {
-    return (this.http.settings.meta.appURL || new URL(c.req.url).origin).replace(/\/+$/, "");
+    return baseOf(c, this.http);
   }
 
   resource(c: Context<AppEnv>): string {
@@ -51,24 +50,15 @@ export class OAuthCtx {
   }
 
   /**
-   * Who may authorize: superusers only. The MCP is an admin tool; app users sign in through the app's own auth
-   * (password, its OAuth2/OIDC providers), never through this server. A list, as the pages and session code ask.
+   * The collection every request signs in against: superusers only. The MCP is an admin tool; app users sign in through
+   * the app's own auth (password, its OAuth2/OIDC providers), never through this server. Undefined when the app does
+   * not serve it.
    */
-  collections(): CollectionConfig[] {
-    try {
-      const col = getCollection("_superusers", this.http.collections);
-      return col.auth ? [col] : [];
-    } catch {
-      return []; // not served by this app
-    }
+  authCollection(): CollectionConfig | undefined {
+    return this.http.collections.find((c) => c.slug === "_superusers" && c.auth);
   }
 
-  /** The collection every request signs in against (_superusers); null when the app does not serve it. */
-  authCollection(): CollectionConfig | null {
-    return this.collections()[0] ?? null;
-  }
-
-  staticClient(id: string): { client: OAuthClient; secretHash: Promise<string> } | null {
+  staticClient(id: string): { client: OAuthClient; secretHash: string } | null {
     const s = this.#static.get(id);
     if (!s) return null;
     const c = s.client;

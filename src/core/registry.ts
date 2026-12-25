@@ -1,3 +1,4 @@
+import * as zlib from "node:zlib";
 import type { CollectionConfig } from "./types.ts";
 import { superusers } from "./superusers.ts";
 import { notFound } from "./errors.ts";
@@ -29,18 +30,8 @@ export function isAuthCollection(slug: string): boolean {
   return collections.some((c) => c.slug === slug && !!c.auth);
 }
 
-const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
-  let c = n;
-  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-  return c >>> 0;
-});
-
 /** IEEE crc32, the checksum PB derives collection ids from. */
-export function crc32(s: string): number {
-  let c = 0xffffffff;
-  for (const b of new TextEncoder().encode(s)) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
+export const crc32 = (s: string): number => zlib.crc32(s);
 
 export function collectionType(c: CollectionConfig): "base" | "auth" | "view" {
   return c.view ? "view" : c.auth ? "auth" : "base";

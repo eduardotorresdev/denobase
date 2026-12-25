@@ -29,7 +29,7 @@ import { withSpoolScope } from "../files/spool.ts";
 import { collectionRoutes } from "./collections.ts";
 import type { UiSource } from "./ui_source.ts";
 import { adminUiRoutes } from "./admin_ui.ts";
-import { statsRoutes } from "./stats.ts";
+import { dashboardRoutes } from "./dashboard.ts";
 import type { Store } from "../store/mod.ts";
 import type { McpHost } from "../mcp/host.ts";
 import { audienceAllows, mcpRoutes } from "../mcp/http.ts";
@@ -166,7 +166,7 @@ export function createHttp(ctx: Ctx): Hono<AppEnv> {
   filesMigrationRoutes(app, ctx);
   s3CheckRoutes(app, ctx);
   collectionRoutes(app, ctx);
-  statsRoutes(app, ctx);
+  dashboardRoutes(app, ctx);
   // /oauth/* lives outside /api: its endpoints authenticate clients and browsers themselves, never by Bearer.
   mcpRoutes(app, ctx, oauthRoutes(app, ctx));
   if (ctx.adminUi) adminUiRoutes(app, ctx.adminUi);

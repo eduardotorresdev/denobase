@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import { type Mailer, sendInBackground } from "./mailer.ts";
 import { newId } from "../core/db.ts";
+import { nowStamp } from "../core/time.ts";
 import { quoteIdent } from "./jwt.ts";
 import { isAuthCollection } from "../core/registry.ts";
 import { renderTemplate, TEMPLATES } from "./templates.ts";
@@ -20,9 +21,6 @@ export function ensureAuthOriginsTable(db: DatabaseSync): void {
 const escapeHtml = (s: string) =>
   s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&#34;")
     .replaceAll("'", "&#39;");
-
-/** PB types.DateTime string: "2006-01-02 15:04:05.000Z". */
-const pbNow = () => new Date().toISOString().replace("T", " ");
 
 export interface AuthAlertInput {
   collection: string;
@@ -52,7 +50,7 @@ export function authAlert(db: DatabaseSync, mailer: Mailer, i: AuthAlertInput): 
   if (!record) return;
   const ua = i.userAgent.length > 200 ? i.userAgent.slice(0, 200) + "..." : i.userAgent;
   const fingerprint = createHash("md5").update(i.ip + ua).digest("hex");
-  const now = (i.now ?? pbNow)();
+  const now = (i.now ?? nowStamp)();
   const origins = db.prepare(
     `SELECT id, fingerprint FROM _authOrigins WHERE collectionRef = ? AND recordRef = ? ORDER BY updated DESC, rowid DESC`,
   ).all(i.collection, record.id) as { id: string; fingerprint: string }[];

@@ -4,8 +4,9 @@ import { badRequest, forbidden } from "../core/errors.ts";
 import { verifyToken } from "../auth/jwt.ts";
 import { backupName, isZip, validKey } from "../backups/mod.ts";
 import { backupInUse, createBackup, restoreBackup } from "../backups/ops.ts";
-import { requireSuperuser } from "./guards.ts";
+import { superuser } from "./guards.ts";
 import { serveContent } from "./serve_content.ts";
+import { str, validate } from "./form.ts";
 import { boundaryOf, spoolMultipart } from "../files/spool.ts";
 
 const NAME = /^[a-z0-9_-]+\.zip$/;
@@ -36,13 +37,9 @@ export function backupRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     return ctx.backups;
   };
 
-  app.get("/api/backups", async (c) => {
-    requireSuperuser(c);
-    return c.json(await fs().list());
-  });
+  app.get("/api/backups", superuser, async (c) => c.json(await fs().list()));
 
-  app.post("/api/backups", async (c) => {
-    requireSuperuser(c);
+  app.post("/api/backups", superuser, async (c) => {
     const b = fs();
     let body: { name?: unknown } = {};
     const text = await c.req.text();
@@ -53,26 +50,23 @@ export function backupRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
         throw badRequest("An error occurred while loading the submitted data.");
       }
     }
-    let name = typeof body.name === "string" ? body.name : "";
-    if (name) {
-      let error: { code: string; message: string } | null = null;
-      if (name.length > 150) {
-        error = { code: "validation_length_too_long", message: "The length must be no more than 150." };
-      } else if (!NAME.test(name)) error = { code: "validation_match_invalid", message: "Must be in a valid format." };
-      else if (await b.exists(name)) {
-        error = {
-          code: "validation_backup_name_exists",
-          message: "The backup file name is invalid or already exists.",
-        };
-      }
-      if (error) throw badRequest("An error occurred while validating the submitted data.", { name: error });
-    } else name = backupName(ctx.settings.meta.appName, "pb_backup_");
-    await createBackup(ctx.queue, b, name);
+    const name = str(body.name);
+    validate({
+      name: !name
+        ? null
+        : name.length > 150
+        ? { code: "validation_length_too_long", message: "The length must be no more than 150." }
+        : !NAME.test(name)
+        ? { code: "validation_match_invalid", message: "Must be in a valid format." }
+        : await b.exists(name)
+        ? { code: "validation_backup_name_exists", message: "The backup file name is invalid or already exists." }
+        : null,
+    });
+    await createBackup(ctx.queue, b, name || backupName(ctx.settings.meta.appName, "pb_backup_"));
     return c.body(null, 204);
   });
 
-  app.post("/api/backups/upload", async (c) => {
-    requireSuperuser(c);
+  app.post("/api/backups/upload", superuser, async (c) => {
     const b = fs();
     let file: File | undefined;
     // Spooled to a temp file as it arrives: formData() would hold a multi-GB zip in memory.
@@ -122,8 +116,7 @@ export function backupRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     });
   });
 
-  app.delete("/api/backups/:key", async (c) => {
-    requireSuperuser(c);
+  app.delete("/api/backups/:key", superuser, async (c) => {
     const key = c.req.param("key");
     const b = fs();
     if (backupInUse(ctx.queue, key)) throw badRequest("The backup is currently being used and cannot be deleted.");
@@ -132,8 +125,7 @@ export function backupRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     return c.body(null, 204);
   });
 
-  app.post("/api/backups/:key/restore", async (c) => {
-    requireSuperuser(c);
+  app.post("/api/backups/:key/restore", superuser, async (c) => {
     const b = fs();
     const key = c.req.param("key");
     if (!(await b.exists(key))) throw badRequest("Missing or invalid backup file.");

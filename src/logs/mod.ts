@@ -1,10 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { CollectionConfig } from "../core/types.ts";
 import { newId } from "../core/db.ts";
-import { compilePb, parsePbSort } from "../query/pbfilter.ts";
 import * as sql from "../store/sqlite.ts";
 import { nowStamp, stamp } from "../core/time.ts";
-import { badRequest } from "../core/errors.ts";
+import { compileOver, paging } from "../telemetry/aux_db.ts";
 import { currentTrace } from "../telemetry/context.ts";
 import { deleteInBatches } from "../cron/tasks/batched_delete.ts";
 
@@ -66,23 +65,10 @@ export class Logs {
       .run(newId(), level, message.slice(0, MAX_MESSAGE), json, now, now);
   }
 
-  #compile(filter?: string, sort?: string) {
-    try {
-      return compilePb(LOGS, { filter: filter || undefined, sort: sort ? parsePbSort(sort) : undefined }, {
-        collections: [LOGS],
-        request: null,
-        allowHidden: true,
-      });
-    } catch {
-      throw badRequest("Invalid filter format.");
-    }
-  }
-
   /** PB search provider shape: {page, perPage, totalItems, totalPages, items}. */
   list(q: { filter?: string; sort?: string; page?: number; perPage?: number; skipTotal?: boolean }): Page<Log> {
-    const page = q.page && q.page > 0 ? q.page : 1;
-    const perPage = Math.min(q.perPage && q.perPage > 0 ? q.perPage : 30, 1000);
-    const pb = this.#compile(q.filter, q.sort);
+    const { page, perPage } = paging(q, 1000);
+    const pb = compileOver(LOGS, q.filter, q.sort);
     const items = sql.findMany(this.db, LOGS, { limit: perPage, offset: (page - 1) * perPage }, pb).map(toLog);
     // PB's search provider answers -1 totals with skipTotal: the COUNT is a second full pass over the filter.
     if (q.skipTotal) return { page, perPage, totalItems: -1, totalPages: -1, items };
@@ -97,7 +83,7 @@ export class Logs {
 
   /** Requests per hour, PB LogsStats. */
   stats(filter?: string): { date: string; total: number }[] {
-    const pb = this.#compile(filter);
+    const pb = compileOver(LOGS, filter);
     const where = pb.where ? `WHERE ${pb.where}` : "";
     const rows = this.db.prepare(
       `SELECT COUNT("_logs"."id") AS total, strftime('%Y-%m-%d %H:00:00', "_logs"."created") AS date

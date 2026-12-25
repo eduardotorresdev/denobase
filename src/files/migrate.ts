@@ -6,9 +6,13 @@
  * with the same size is skipped, anything else is overwritten.
  */
 import type { DatabaseSync } from "node:sqlite";
+import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
 import { stableError } from "../core/errors.ts";
+import { newId } from "../core/db.ts";
 import { nowStamp } from "../core/time.ts";
 import type { S3Config } from "../settings/model.ts";
+import { concat } from "./bytes.ts";
+import { endpointUrl } from "./s3/client.ts";
 import { S3Storage } from "./s3/storage.ts";
 import type { BlobStore } from "./storage.ts";
 import { CurrentStorage } from "./current.ts";
@@ -51,7 +55,6 @@ export interface MigrationState {
 /** Realtime topic with every progress update, superusers only. */
 export const FILES_MIGRATION_TOPIC = "_denobase/files-migration";
 
-/** How long a run owns a job without renewing; a crashed process frees it after this. */
 /** Kept in the row; the counter still says how many failed. */
 const MAX_FAILURES = 200;
 /** Progress is persisted after every key but published at most this often. */
@@ -76,10 +79,9 @@ export function storageLabel(s3: S3Config): string {
  * spelled two ways is one label. Not the whole guard: run() also probes for the same storage before deleting.
  */
 function s3Label(c: S3Config): string {
-  const raw = c.endpoint.trim() || `https://s3.${c.region || "us-east-1"}.amazonaws.com`;
-  let ep = raw;
+  let ep = c.endpoint.trim();
   try {
-    const u = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+    const u = endpointUrl(c);
     ep = `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, "")}`;
   } catch { /* an unparsable endpoint keeps its spelling */ }
   return `s3:${c.bucket}@${ep}`;
@@ -118,12 +120,12 @@ async function sealKey(data: DatabaseSync): Promise<CryptoKey> {
     data.exec(`CREATE TABLE IF NOT EXISTS _params (id TEXT PRIMARY KEY NOT NULL, value JSON DEFAULT NULL,
       created TEXT DEFAULT '' NOT NULL, updated TEXT DEFAULT '' NOT NULL)`);
     const now = nowStamp();
-    const fresh = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))));
+    const fresh = encodeBase64(crypto.getRandomValues(new Uint8Array(32)));
     // INSERT OR IGNORE: two threads racing on the first seal agree on whichever key landed.
     data.prepare(`INSERT OR IGNORE INTO _params (id, value, created, updated) VALUES (?, ?, ?, ?)`)
       .run(KEY_PARAM, JSON.stringify(fresh), now, now);
     const row = data.prepare(`SELECT value FROM _params WHERE id = ?`).get(KEY_PARAM) as { value: string };
-    raw = Uint8Array.from(atob(JSON.parse(row.value)), (c) => c.charCodeAt(0));
+    raw = decodeBase64(JSON.parse(row.value));
   }
   return await crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
 }
@@ -137,15 +139,12 @@ export async function sealSource(data: DatabaseSync, src: MigrationSource): Prom
       new TextEncoder().encode(JSON.stringify(src)),
     ),
   );
-  const all = new Uint8Array(iv.length + ct.length);
-  all.set(iv);
-  all.set(ct, iv.length);
-  return `v1:${btoa(String.fromCharCode(...all))}`;
+  return `v1:${encodeBase64(concat([iv, ct]))}`;
 }
 
 export async function openSource(data: DatabaseSync, sealed: string): Promise<MigrationSource> {
   if (!sealed.startsWith("v1:")) throw new Error("unknown sealed source format");
-  const all = Uint8Array.from(atob(sealed.slice(3)), (c) => c.charCodeAt(0));
+  const all = decodeBase64(sealed.slice(3));
   const plain = await crypto.subtle.decrypt(
     { name: "AES-GCM", iv: all.slice(0, 12) },
     await sealKey(data),
@@ -186,30 +185,17 @@ export function ensureMigrationTable(aux: DatabaseSync): void {
   );
 }
 
-interface Row {
-  id: string;
-  status: MigrationStatus;
+/** The row as stored: the state's own columns, the sealed source, and the ones named or typed otherwise in the state. */
+type Row = Omit<MigrationState, "from" | "to" | "deleteSource" | "failures" | "stalled"> & {
   source: string;
   sourceLabel: string;
   target: string;
   deleteSource: number;
-  cursor: string;
-  total: number;
-  processed: number;
-  copied: number;
-  skipped: number;
-  failed: number;
-  bytes: number;
+  /** JSON. */
   failures: string;
-  error: string;
-  owner: string;
-  leaseUntil: number;
-  created: string;
-  updated: string;
-  finished: string;
-}
+};
 
-function toState(r: Row, owned: (id: string) => boolean): MigrationState {
+function toState(r: Row, owned: boolean): MigrationState {
   return {
     id: r.id,
     status: r.status,
@@ -225,7 +211,7 @@ function toState(r: Row, owned: (id: string) => boolean): MigrationState {
     cursor: r.cursor,
     failures: JSON.parse(r.failures),
     error: r.error,
-    stalled: r.status === "running" && !owned(r.id),
+    stalled: r.status === "running" && !owned,
     created: r.created,
     updated: r.updated,
     finished: r.finished,
@@ -241,11 +227,17 @@ function latest(aux: DatabaseSync, where = "1"): Row | undefined {
     .get() as Row | undefined;
 }
 
-function newId(): string {
-  return crypto.randomUUID().replaceAll("-", "").slice(0, 15);
-}
-
 const active = (msg = "A files migration is already running.") => stableError(409, "files_migration_active", msg);
+
+/** Runs the write that makes a row the running one; the unique index refuses it when another thread got there first. */
+function startRunning(write: () => void): void {
+  try {
+    write();
+  } catch (e) {
+    if (/UNIQUE/i.test((e as Error).message)) throw active();
+    throw e;
+  }
+}
 
 // --- the run ---------------------------------------------------------------------------------------------------
 
@@ -287,12 +279,9 @@ export async function runMigration(id: string, deps: RunDeps): Promise<boolean> 
   const { aux } = deps;
   ensureMigrationTable(aux);
   const owner = deps.owner ?? crypto.randomUUID();
-  if (
-    aux.prepare(`UPDATE _files_migrations SET owner = ? WHERE id = ? AND status = 'running'`).run(owner, id).changes ===
-      0
-  ) {
-    return false;
-  }
+  const taken = aux.prepare(`UPDATE _files_migrations SET owner = ? WHERE id = ? AND status = 'running'`)
+    .run(owner, id);
+  if (!taken.changes) return false;
   const currentS3 = () => (typeof deps.s3 === "function" ? deps.s3() : deps.s3);
 
   let r = row(aux, id)!;
@@ -301,7 +290,7 @@ export async function runMigration(id: string, deps: RunDeps): Promise<boolean> 
     if (!deps.progress || (!force && Date.now() - lastPublish < PUBLISH_MS)) return;
     lastPublish = Date.now();
     try {
-      await deps.progress(toState(row(aux, id)!, () => true));
+      await deps.progress(toState(row(aux, id)!, true));
     } catch {
       // Progress is a courtesy to the UI; the job's state is in the db either way.
     }
@@ -345,29 +334,25 @@ export async function runMigration(id: string, deps: RunDeps): Promise<boolean> 
       if (!stillMine()) return true;
       // The app reads from whatever settings.s3 names now: copying on into the old target would strand the files.
       if (await targetChanged()) return true;
-      let copied = 0, skipped = 0, failed = 0, bytes = 0;
+      let outcome: "copied" | "skipped" | "failed" = "skipped", bytes = 0;
       try {
         const there = await dst.stat(key);
-        if (there && there.size === size) skipped = 1;
-        else {
-          const obj = await src.get(key);
-          // Gone since the listing (a record deleted meanwhile): nothing left to move.
-          if (!obj) skipped = 1;
-          else {
-            await dst.put(key, obj.body, { type: obj.type });
-            copied = 1;
-            bytes = obj.size;
-          }
+        // Gone since the listing (a record deleted meanwhile): nothing left to move.
+        const obj = there?.size === size ? null : await src.get(key);
+        if (obj) {
+          await dst.put(key, obj.body, { type: obj.type });
+          outcome = "copied";
+          bytes = obj.size;
         }
       } catch (e) {
-        failed = 1;
+        outcome = "failed";
         if (failures.length < MAX_FAILURES) failures.push({ key, error: (e as Error).message });
       }
       save.run(
         key,
-        copied,
-        skipped,
-        failed,
+        Number(outcome === "copied"),
+        Number(outcome === "skipped"),
+        Number(outcome === "failed"),
         bytes,
         JSON.stringify(failures),
         nowStamp(),
@@ -416,7 +401,7 @@ export async function planMigration(src: BlobStore, dst: BlobStore): Promise<Mig
   for (const { key, size } of await listKeys(src)) {
     plan.total++;
     const there = await dst.stat(key);
-    if (there && there.size === size) plan.same++;
+    if (there?.size === size) plan.same++;
     else {
       plan.toCopy++;
       plan.bytes += size;
@@ -449,19 +434,20 @@ export class FilesMigrations {
 
   /** The most recent job (or proposal); null when there was never one. */
   status(): MigrationState | null {
-    const r = latest(this.deps.aux);
-    return r ? toState(r, (id) => this.#owned(id)) : null;
+    return this.#state(latest(this.deps.aux));
   }
 
   /** The running job, stalled or not. */
   active(): MigrationState | null {
-    const r = latest(this.deps.aux, `status = 'running'`);
-    return r ? toState(r, (id) => this.#owned(id)) : null;
+    return this.#state(latest(this.deps.aux, `status = 'running'`));
   }
 
   get(id: string): MigrationState | null {
-    const r = row(this.deps.aux, id);
-    return r ? toState(r, (id) => this.#owned(id)) : null;
+    return this.#state(row(this.deps.aux, id));
+  }
+
+  #state(r: Row | undefined): MigrationState | null {
+    return r ? toState(r, this.#owned(r.id)) : null;
   }
 
   /** settings.s3 went from prev to next: keep prev (sealed) as the proposal, replacing an older one. */
@@ -517,7 +503,7 @@ export class FilesMigrations {
     }
     const now = nowStamp();
     const id = proposal?.id ?? newId();
-    try {
+    startRunning(() => {
       if (proposal) {
         aux.prepare(
           `UPDATE _files_migrations SET status = 'running', target = ?, deleteSource = ?, created = ?, updated = ?
@@ -529,11 +515,7 @@ export class FilesMigrations {
            VALUES (?, 'running', ?, ?, ?, ?, ?, ?)`,
         ).run(id, sealed, label, target, opts.deleteSource ? 1 : 0, now, now);
       }
-    } catch (e) {
-      // The unique index lost a race with another thread starting one.
-      if (/UNIQUE/i.test((e as Error).message)) throw active();
-      throw e;
-    }
+    });
     return this.get(id)!;
   }
 
@@ -567,14 +549,11 @@ export class FilesMigrations {
       const reset = r.status === "failed"
         ? `, cursor = '', total = 0, processed = 0, copied = 0, skipped = 0, failed = 0, bytes = 0, failures = '[]'`
         : "";
-      try {
+      startRunning(() =>
         aux.prepare(
           `UPDATE _files_migrations SET status = 'running', error = '', finished = '', updated = ?${reset} WHERE id = ?`,
-        ).run(nowStamp(), r.id);
-      } catch (e) {
-        if (/UNIQUE/i.test((e as Error).message)) throw active();
-        throw e;
-      }
+        ).run(nowStamp(), r.id)
+      );
     }
     this.#launch(r.id);
     return this.get(r.id)!;

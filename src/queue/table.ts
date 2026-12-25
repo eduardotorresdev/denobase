@@ -1,7 +1,7 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { BACKUPS_KEY } from "../backups/auto.ts";
-import { newId, prepared } from "../core/db.ts";
-import type { JobAttempt, JobErrorCode, JobRow, JobStatus, QueueName } from "./types.ts";
+import { newId, prepared, txSync } from "../core/db.ts";
+import type { DefineOptions, JobAttempt, JobErrorCode, JobRow, JobStatus, QueueName } from "./types.ts";
 
 /**
  * _jobs, in the data db: an enqueue inside a store transaction commits or rolls back with it. Every statement is
@@ -117,6 +117,20 @@ export interface NewJob {
   traceparent?: string | null;
 }
 
+/** How a job runs, with the defaults in: what its definition says, or all of them for a job nobody here defined. */
+export function jobDefaults(o: DefineOptions<never> = {}) {
+  const queue: QueueName = o.queue ?? "normal";
+  return {
+    queue,
+    maxAttempts: Math.max(1, o.maxAttempts ?? 3),
+    backoffMs: o.backoffMs ?? 10_000,
+    leaseMs: o.leaseMs ?? 60_000,
+    timeoutMs: o.timeoutMs ?? (queue === "heavy" ? 6 * 3_600_000 : 15 * 60_000),
+    sensitive: !!o.sensitive,
+  };
+}
+export type JobDefaults = ReturnType<typeof jobDefaults>;
+
 /** What a job's onDeath enqueues, but for the payload and the hour. */
 export type OnDeath = Omit<NewJob, "payload" | "runAt">;
 export type Deaths = (name: string) => OnDeath | undefined;
@@ -137,51 +151,58 @@ function tellDeath(db: DatabaseSync, id: string, name: string, payload: string |
   );
 }
 
-const json = (v: unknown) => (v === undefined ? null : JSON.stringify(v));
+const rowOf = (r: unknown): JobRow | null => (r ? toRow(r as Record<string, unknown>) : null);
+
+/** Inserts a row; null, and nothing written, when another holds one of its unique keys. */
+function insertRow(db: DatabaseSync, row: Record<string, SQLInputValue>): JobRow | null {
+  const cols = Object.keys(row);
+  return rowOf(
+    prepared(
+      db,
+      `INSERT INTO _jobs (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})
+       ON CONFLICT DO NOTHING RETURNING *`,
+    ).get(...Object.values(row)),
+  );
+}
 
 /**
  * Inserts a job; on a dedupe/idem conflict nothing is written and the job already there comes back (`created`
  * false), so an enqueue inside a caller's transaction never throws for it.
  */
 export function insertJob(db: DatabaseSync, j: NewJob, now: number): { row: JobRow; created: boolean } {
-  const id = newId();
-  const r = db.prepare(
-    `INSERT INTO _jobs (id, queue, name, payload, status, priority, runAt, expiresAt, maxAttempts, backoffMs,
-       timeoutMs, leaseMs, schedule, dedupe, idem, sensitive, traceparent, created, updated)
-     VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT DO NOTHING RETURNING *`,
-  ).get(
-    id,
-    j.queue,
-    j.name,
-    json(j.payload),
-    j.priority ?? 0,
-    j.runAt,
-    j.expiresAt ?? null,
-    j.maxAttempts,
-    j.backoffMs,
-    j.timeoutMs,
-    j.leaseMs,
-    j.schedule ?? null,
-    j.dedupe ?? null,
-    j.idem ?? null,
-    j.sensitive ? 1 : 0,
-    j.traceparent ?? null,
-    now,
-    now,
-  ) as Record<string, unknown> | undefined;
-  if (r) return { row: toRow(r), created: true };
+  const { queue, name, runAt, maxAttempts, backoffMs, timeoutMs, leaseMs } = j;
+  const row = insertRow(db, {
+    id: newId(),
+    queue,
+    name,
+    runAt,
+    maxAttempts,
+    backoffMs,
+    timeoutMs,
+    leaseMs,
+    payload: j.payload === undefined ? null : JSON.stringify(j.payload),
+    status: "pending",
+    priority: j.priority ?? 0,
+    expiresAt: j.expiresAt ?? null,
+    schedule: j.schedule ?? null,
+    dedupe: j.dedupe ?? null,
+    idem: j.idem ?? null,
+    sensitive: j.sensitive ? 1 : 0,
+    traceparent: j.traceparent ?? null,
+    created: now,
+    updated: now,
+  });
+  if (row) return { row, created: true };
   const existing =
     (j.dedupe
       ? db.prepare(`SELECT * FROM _jobs WHERE dedupe = ? AND status IN ('pending', 'running')`).get(j.dedupe)
       : undefined) ?? (j.idem ? db.prepare(`SELECT * FROM _jobs WHERE idem = ?`).get(j.idem) : undefined);
   if (!existing) throw new Error("enqueue: conflict without a job to return");
-  return { row: toRow(existing as Record<string, unknown>), created: false };
+  return { row: toRow(existing), created: false };
 }
 
 export function getJob(db: DatabaseSync, id: string): JobRow | null {
-  const r = db.prepare(`SELECT * FROM _jobs WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
-  return r ? toRow(r) : null;
+  return rowOf(db.prepare(`SELECT * FROM _jobs WHERE id = ?`).get(id));
 }
 
 /** What a claim may take: a queue, and the names this node can run. */
@@ -195,7 +216,7 @@ export interface ClaimFilter {
   isolate?: boolean;
 }
 
-const attempt = (a: Omit<JobAttempt, "n"> & { n?: number }) => JSON.stringify(a);
+const attempt = (a: Omit<JobAttempt, "n">) => JSON.stringify(a);
 
 /**
  * Makes terminal what can no longer be claimed, then takes the most urgent claimable job (or one whose lease
@@ -203,28 +224,19 @@ const attempt = (a: Omit<JobAttempt, "n"> & { n?: number }) => JSON.stringify(a)
  * the same job. Returns null when there is nothing to take.
  */
 export function claimJob(db: DatabaseSync, f: ClaimFilter, node: string, now: number): JobRow | null {
-  if (!f.names.length) return null;
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const r = claimLocked(db, f, node, now);
-    db.exec("COMMIT");
-    return r;
-  } catch (e) {
-    db.exec("ROLLBACK");
-    throw e;
-  }
+  return f.names.length ? txSync(db, () => claimLocked(db, f, node, now)) : null;
 }
 
 /** claimJob's body, for a caller already inside a transaction (inline runs go through tx()). */
 export function claimLocked(db: DatabaseSync, f: ClaimFilter, node: string, now: number): JobRow | null {
   if (!f.names.length) return null;
   const names = JSON.stringify(f.names);
-  {
-    sweep(db, f.queue, now, f.deaths);
-    const iso = f.queue === "normal" ? ` AND isolate = ${f.isolate ? 1 : 0}` : "";
-    const mine = `queue = ? AND name IN (SELECT value FROM json_each(?))${iso}`;
-    // One branch per status: an OR across them lets _jobs_claim seek by queue only, reading every finished job.
-    const r = prepared(
+  sweep(db, f.queue, now, f.deaths);
+  const iso = f.queue === "normal" ? ` AND isolate = ${f.isolate ? 1 : 0}` : "";
+  const mine = `queue = ? AND name IN (SELECT value FROM json_each(?))${iso}`;
+  // One branch per status: an OR across them lets _jobs_claim seek by queue only, reading every finished job.
+  return rowOf(
+    prepared(
       db,
       `UPDATE _jobs SET status = 'running', leaseId = ?, node = ?, attempts = attempts + 1, leaseUntil = ? + leaseMs,
          started = ?, updated = ?, cancel = 0,
@@ -240,11 +252,8 @@ export function claimLocked(db: DatabaseSync, f: ClaimFilter, node: string, now:
                      SELECT id, priority, runAt FROM _jobs WHERE ${mine} AND status = 'running' AND leaseUntil < ? AND cancel = 0)
                    ORDER BY priority DESC, runAt LIMIT 1)
        RETURNING *`,
-    ).get(crypto.randomUUID(), node, now, now, now, f.queue, names, now, now, f.queue, names, now) as
-      | Record<string, unknown>
-      | undefined;
-    return r ? toRow(r) : null;
-  }
+    ).get(crypto.randomUUID(), node, now, now, now, f.queue, names, now, now, f.queue, names, now),
+  );
 }
 
 /**
@@ -272,20 +281,21 @@ export function sweep(db: DatabaseSync, queue: QueueName, now: number, deaths?: 
     queue,
     now,
   );
-  const lapsed = " AND attempts >= maxAttempts";
-  const code = "lease_expired";
-  const msg = "Its lease lapsed on the last try.";
+  const lapsed = "Its lease lapsed on the last try.";
   const dead = prepared(
     db,
-    `UPDATE _jobs SET status = 'failed', errorCode = ?, error = ?, finished = ?, updated = ?, leaseId = NULL,
-       history = json_insert(history, '$[#]', json(?))
-     WHERE queue = ? AND status = 'running' AND leaseUntil < ?${lapsed} RETURNING id, name, payload, cancel`,
-  ).all(code, msg, now, now, attempt({ node: "", start: 0, end: now, ok: false, error: msg, code }), queue, now) as {
-    id: string;
-    name: string;
-    payload: string | null;
-    cancel: number;
-  }[];
+    `UPDATE _jobs SET status = 'failed', errorCode = 'lease_expired', error = ?, finished = ?, updated = ?,
+       leaseId = NULL, history = json_insert(history, '$[#]', json(?))
+     WHERE queue = ? AND status = 'running' AND leaseUntil < ? AND attempts >= maxAttempts
+     RETURNING id, name, payload, cancel`,
+  ).all(
+    lapsed,
+    now,
+    now,
+    attempt({ node: "", start: 0, end: now, ok: false, error: lapsed, code: "lease_expired" }),
+    queue,
+    now,
+  ) as { id: string; name: string; payload: string | null; cancel: number }[];
   for (const d of dead) if (!d.cancel) tellDeath(db, d.id, d.name, d.payload, now, deaths);
 }
 
@@ -332,18 +342,42 @@ export function ack(
   now: number,
   keepDone?: number,
 ): boolean {
-  if (keepDone === undefined) return markDone(db, o, out, now);
   // Done and dropped in one write: a crash in between would neither lose the mark nor run the job again.
-  db.exec("SAVEPOINT ack");
-  try {
-    const owned = markDone(db, o, out, now);
-    if (owned) dropDone(db, keepDone);
-    db.exec("RELEASE ack");
+  return txSync(db, () => {
+    const set = "status = 'done', error = '', errorCode = '', finished = ?, isolate = 0";
+    const owned = endTry(db, o, out, now, { ok: true, traceId: out.traceId }, set, now);
+    if (owned && keepDone !== undefined) dropDone(db, keepDone);
     return owned;
-  } catch (e) {
-    db.exec("ROLLBACK TO ack; RELEASE ack");
-    throw e;
-  }
+  });
+}
+
+/**
+ * Ends this run's try: `set` on the row, and the try on its history under its number. False, and nothing written,
+ * when the run no longer owns the job.
+ */
+function endTry(
+  db: DatabaseSync,
+  o: Owner,
+  out: Outcome,
+  now: number,
+  end: Pick<JobAttempt, "ok" | "error" | "code" | "traceId">,
+  set: string,
+  ...params: SQLInputValue[]
+): boolean {
+  return prepared(
+    db,
+    `UPDATE _jobs SET ${set}, updated = ?, leaseUntil = NULL, traceId = COALESCE(?, traceId),
+       history = json_insert(history, '$[#]', json_set(json(?), '$.n', attempts))
+     WHERE id = ? AND leaseId = ? AND status = 'running'`,
+  ).run(
+    ...params,
+    now,
+    end.traceId ?? null,
+    attempt({ node: out.node, start: out.start, end: now, ...end }),
+    o.id,
+    o.leaseId,
+  )
+    .changes > 0;
 }
 
 /**
@@ -368,16 +402,6 @@ function dropDone(db: DatabaseSync, keepDone: number): void {
   }
 }
 
-function markDone(db: DatabaseSync, o: Owner, out: Outcome, now: number): boolean {
-  const h = attempt({ n: undefined, node: out.node, start: out.start, end: now, ok: true, traceId: out.traceId });
-  return db.prepare(
-    `UPDATE _jobs SET status = 'done', error = '', errorCode = '', finished = ?, updated = ?,
-       leaseUntil = NULL, isolate = 0, traceId = COALESCE(?, traceId),
-       history = json_insert(history, '$[#]', json_set(json(?), '$.n', attempts))
-     WHERE id = ? AND leaseId = ? AND status = 'running'`,
-  ).run(now, now, out.traceId ?? null, h, o.id, o.leaseId).changes > 0;
-}
-
 /**
  * A failed try. With tries left (never on the service queue) the job goes back to pending after its backoff;
  * otherwise it is failed with the error. `final` fails it whatever is left (an unknown job). A job with a cancel asked
@@ -390,7 +414,7 @@ export function nack(
   code: JobErrorCode,
   out: Outcome,
   now: number,
-  opts: { final?: boolean; status?: JobStatus; deaths?: Deaths } = {},
+  opts: { final?: boolean; deaths?: Deaths } = {},
 ): boolean {
   const row = db.prepare(
     `SELECT attempts, maxAttempts, backoffMs, name, payload, cancel FROM _jobs WHERE id = ? AND leaseId = ?`,
@@ -409,35 +433,19 @@ export function nack(
   // Asked from outside (the row) or by the job itself (ctx.cancel, which only the code tells).
   const canceled = !!row.cancel || code === "canceled_running";
   if (canceled) code = "canceled_running";
-  const h = attempt({ node: out.node, start: out.start, end: now, ok: false, error, code, traceId: out.traceId });
-  const retry = !opts.final && !canceled && row.attempts < row.maxAttempts;
+  const end = { ok: false, error, code, traceId: out.traceId };
   const msg = error.slice(0, 4000);
-  if (retry) {
-    return db.prepare(
-      `UPDATE _jobs SET status = 'pending', runAt = ?, error = ?, errorCode = ?, updated = ?, leaseId = NULL,
-         leaseUntil = NULL, traceId = COALESCE(?, traceId),
-         history = json_insert(history, '$[#]', json_set(json(?), '$.n', attempts))
-       WHERE id = ? AND leaseId = ? AND status = 'running'`,
-    ).run(now + backoff(row.backoffMs, row.attempts), msg, code, now, out.traceId ?? null, h, o.id, o.leaseId)
-      .changes > 0;
+  if (!opts.final && !canceled && row.attempts < row.maxAttempts) {
+    const set = "status = 'pending', runAt = ?, error = ?, errorCode = ?, leaseId = NULL";
+    return endTry(db, o, out, now, end, set, now + backoff(row.backoffMs, row.attempts), msg, code);
   }
   // The failure and its onDeath in one write: neither without the other.
-  db.exec("SAVEPOINT nack");
-  try {
-    const owned = db.prepare(
-      `UPDATE _jobs SET status = ?, error = ?, errorCode = ?, finished = ?, updated = ?, leaseId = NULL,
-       leaseUntil = NULL, traceId = COALESCE(?, traceId),
-       history = json_insert(history, '$[#]', json_set(json(?), '$.n', attempts))
-     WHERE id = ? AND leaseId = ? AND status = 'running'`,
-    ).run(canceled ? "canceled" : opts.status ?? "failed", msg, code, now, now, out.traceId ?? null, h, o.id, o.leaseId)
-      .changes > 0;
+  return txSync(db, () => {
+    const set = "status = ?, error = ?, errorCode = ?, finished = ?, leaseId = NULL";
+    const owned = endTry(db, o, out, now, end, set, canceled ? "canceled" : "failed", msg, code, now);
     if (owned && !row.cancel && DEATHS.includes(code)) tellDeath(db, o.id, row.name, row.payload, now, opts.deaths);
-    db.exec("RELEASE nack");
     return owned;
-  } catch (e) {
-    db.exec("ROLLBACK TO nack; RELEASE nack");
-    throw e;
-  }
+  });
 }
 
 /** Exponential with ±20% jitter, at most 1 h. */
@@ -450,13 +458,10 @@ export function backoff(base: number, attempts: number): number {
 export const MAX_REQUEUES = 3;
 
 /**
- * Gives a job back without spending its try (its executor was killed for another job, or the node stops).
- * `isolate` quarantines it: its next try runs in a process of its own. Past MAX_REQUEUES it is a failed try.
- */
-/**
- * Gives a running job back with no try spent. `clean`: its node stopped cleanly (SIGTERM, restore, shutdown): a
- * deploy is no poison, so it never counts toward MAX_REQUEUES and is recorded as `stopped`. Otherwise its executor
- * fell (killed, crashed): counted, and past the cap the try is spent (a job that keeps bringing executors down).
+ * Gives a running job back with no try spent. `isolate` quarantines it: its next try runs in a process of its own.
+ * `clean`: its node stopped cleanly (SIGTERM, restore, shutdown): a deploy is no poison, so it never counts toward
+ * MAX_REQUEUES and is recorded as `stopped`. Otherwise its executor fell (killed, crashed): counted, and past the cap
+ * the try is spent (a job that keeps bringing executors down).
  */
 export function requeue(
   db: DatabaseSync,
@@ -476,14 +481,17 @@ export function requeue(
     db.prepare(`UPDATE _jobs SET isolate = ? WHERE id = ?`).run(isolate ? 1 : 0, o.id);
     return nack(db, o, reason, "crashed", out, now, { deaths });
   }
-  const code = clean ? "stopped" : "crashed";
-  const h = attempt({ node: out.node, start: out.start, end: now, ok: false, error: reason, code });
-  return db.prepare(
-    `UPDATE _jobs SET status = 'pending', attempts = attempts - 1, requeues = requeues + ?, isolate = ?, runAt = ?,
-       updated = ?, leaseId = NULL, leaseUntil = NULL,
-       history = json_insert(history, '$[#]', json_set(json(?), '$.n', attempts))
-     WHERE id = ? AND leaseId = ? AND status = 'running'`,
-  ).run(clean ? 0 : 1, isolate ? 1 : 0, now, now, h, o.id, o.leaseId).changes > 0;
+  return endTry(
+    db,
+    o,
+    out,
+    now,
+    { ok: false, error: reason, code: clean ? "stopped" : "crashed" },
+    "status = 'pending', attempts = attempts - 1, requeues = requeues + ?, isolate = ?, runAt = ?, leaseId = NULL",
+    clean ? 0 : 1,
+    isolate ? 1 : 0,
+    now,
+  );
 }
 
 // --- admin actions -------------------------------------------------------------------------------------------
@@ -493,13 +501,14 @@ export class Conflict extends Error {}
 /** failed/canceled -> pending, from the first try again; 409 (Conflict) when its dedupe is taken by another. */
 export function retryJob(db: DatabaseSync, id: string, now: number): JobRow | null {
   try {
-    const r = db.prepare(
-      `UPDATE _jobs SET status = 'pending', attempts = 0, requeues = 0, isolate = 0, cancel = 0, runAt = ?, error = '',
+    return rowOf(
+      db.prepare(
+        `UPDATE _jobs SET status = 'pending', attempts = 0, requeues = 0, isolate = 0, cancel = 0, runAt = ?, error = '',
          errorCode = '', finished = NULL, leaseId = NULL, leaseUntil = NULL, updated = ?,
          expiresAt = CASE WHEN expiresAt IS NOT NULL AND expiresAt <= ? THEN NULL ELSE expiresAt END
        WHERE id = ? AND status IN ('failed', 'canceled') RETURNING *`,
-    ).get(now, now, now, id) as Record<string, unknown> | undefined;
-    return r ? toRow(r) : null;
+      ).get(now, now, now, id),
+    );
   } catch (e) {
     if (/UNIQUE/i.test((e as Error).message)) {
       throw new Conflict("Another job with the same key is pending or running.");
@@ -550,15 +559,13 @@ export interface ListQuery {
   perPage?: number;
 }
 
+function filtered(q: ListQuery): { where: string; params: SQLInputValue[] } {
+  const on = (["status", "queue", "name", "schedule", "errorCode"] as const).filter((k) => q[k]);
+  return { where: on.length ? `WHERE ${on.map((k) => `${k} = ?`).join(" AND ")}` : "", params: on.map((k) => q[k]!) };
+}
+
 export function listJobs(db: DatabaseSync, q: ListQuery) {
-  const where: string[] = [];
-  const params: SQLInputValue[] = [];
-  if (q.status) (where.push("status = ?"), params.push(q.status));
-  if (q.queue) (where.push("queue = ?"), params.push(q.queue));
-  if (q.name) (where.push("name = ?"), params.push(q.name));
-  if (q.schedule) (where.push("schedule = ?"), params.push(q.schedule));
-  if (q.errorCode) (where.push("errorCode = ?"), params.push(q.errorCode));
-  const w = where.length ? `WHERE ${where.join(" AND ")}` : "";
+  const { where, params } = filtered(q);
   const perPage = Math.min(200, Math.max(1, q.perPage ?? 30));
   const page = Math.max(1, q.page ?? 1);
   // Pending in claim order; the others newest first.
@@ -567,16 +574,16 @@ export function listJobs(db: DatabaseSync, q: ListQuery) {
     : q.status === "running"
     ? "started DESC"
     : "COALESCE(finished, updated) DESC";
-  const total = Number((db.prepare(`SELECT COUNT(*) AS n FROM _jobs ${w}`).get(...params) as { n: number }).n);
-  const items = (db.prepare(`SELECT * FROM _jobs ${w} ORDER BY ${order} LIMIT ? OFFSET ?`)
-    .all(...params, perPage, (page - 1) * perPage) as Record<string, unknown>[]).map(toRow);
+  const total = Number(db.prepare(`SELECT COUNT(*) AS n FROM _jobs ${where}`).get(...params)!.n);
+  const items = (db.prepare(`SELECT * FROM _jobs ${where} ORDER BY ${order} LIMIT ? OFFSET ?`)
+    .all(...params, perPage, (page - 1) * perPage)).map(toRow);
   return { page, perPage, totalItems: total, totalPages: Math.ceil(total / perPage), items };
 }
 
 /** The newest jobs of a schedule, for the crons page and the home. */
 export function scheduleJobs(db: DatabaseSync, schedule: string, limit: number): JobRow[] {
   return (db.prepare(`SELECT * FROM _jobs WHERE schedule = ? ORDER BY created DESC LIMIT ?`)
-    .all(schedule, limit) as Record<string, unknown>[]).map(toRow);
+    .all(schedule, limit)).map(toRow);
 }
 
 /** A schedule's day: runs finished since `since` and how many of them failed. */
@@ -605,70 +612,38 @@ export function goodSlot(db: DatabaseSync, schedule: string): number | null {
 
 /** The numbers of /api/queue/health, per queue. */
 export function queueStats(db: DatabaseSync, now: number) {
-  const out: Record<string, Record<string, number | null>> = {};
-  for (const q of ["normal", "heavy"]) {
-    const r = db.prepare(
-      `SELECT
-         COALESCE(SUM(status = 'pending'), 0) AS pending,
-         COALESCE(SUM(status = 'pending' AND runAt <= ?), 0) AS due,
-         COALESCE(SUM(status = 'running'), 0) AS running,
-         MIN(CASE WHEN status = 'pending' AND runAt <= ? THEN runAt END) AS oldest,
-         COALESCE(SUM(status = 'running' AND leaseUntil < ?), 0) AS expired,
-         COALESCE(SUM(status = 'done' AND finished >= ?), 0) AS done5m,
-         COALESCE(SUM(status = 'failed' AND finished >= ?), 0) AS failed5m,
-         COALESCE(SUM(status = 'done' AND finished >= ?), 0) AS done1h,
-         COALESCE(SUM(status = 'failed' AND finished >= ?), 0) AS failed1h
-       FROM _jobs WHERE queue = ?`,
-    ).get(now, now, now, now - 300_000, now - 300_000, now - 3_600_000, now - 3_600_000, q) as Record<
-      string,
-      unknown
-    >;
-    out[q] = {
-      pending: Number(r.pending),
-      due: Number(r.due),
-      scheduled: Number(r.pending) - Number(r.due),
-      running: Number(r.running),
-      oldestPendingMs: r.oldest === null ? null : now - Number(r.oldest),
-      expiredLeases: Number(r.expired),
-      done5m: Number(r.done5m),
-      failed5m: Number(r.failed5m),
-      done1h: Number(r.done1h),
-      failed1h: Number(r.failed1h),
-    };
-  }
-  return out;
+  const count = (cond: string, as: string) => `COALESCE(SUM(${cond}), 0) AS ${as}`;
+  const stats = db.prepare(
+    `SELECT ${count("status = 'pending'", "pending")},
+       ${count("status = 'pending' AND runAt <= :now", "due")},
+       ${count("status = 'pending' AND runAt > :now", "scheduled")},
+       ${count("status = 'running'", "running")},
+       :now - MIN(CASE WHEN status = 'pending' AND runAt <= :now THEN runAt END) AS oldestPendingMs,
+       ${count("status = 'running' AND leaseUntil < :now", "expiredLeases")},
+       ${count("status = 'done' AND finished >= :now - 300000", "done5m")},
+       ${count("status = 'failed' AND finished >= :now - 300000", "failed5m")},
+       ${count("status = 'done' AND finished >= :now - 3600000", "done1h")},
+       ${count("status = 'failed' AND finished >= :now - 3600000", "failed1h")}
+     FROM _jobs WHERE queue = :queue`,
+  );
+  return Object.fromEntries(
+    ["normal", "heavy"].map((queue) => [queue, { ...stats.get({ now, queue }) } as Record<string, number | null>]),
+  );
 }
 
 /** Jobs per status, optionally of one queue / name / schedule: the Queue page's tab counts. */
-export function statusCounts(
-  db: DatabaseSync,
-  f: { queue?: string; name?: string; schedule?: string } = {},
-): Record<string, number> {
-  const rows = db.prepare(
-    `SELECT status, COUNT(*) AS n FROM _jobs WHERE (? IS NULL OR queue = ?) AND (? IS NULL OR name = ?)
-       AND (? IS NULL OR schedule = ?) GROUP BY status`,
-  ).all(
-    f.queue ?? null,
-    f.queue ?? null,
-    f.name ?? null,
-    f.name ?? null,
-    f.schedule ?? null,
-    f.schedule ?? null,
-  ) as { status: string; n: number }[];
+export function statusCounts(db: DatabaseSync, q: ListQuery = {}): Record<string, number> {
+  const { where, params } = filtered(q);
+  const rows = db.prepare(`SELECT status, COUNT(*) AS n FROM _jobs ${where} GROUP BY status`).all(...params);
   const out: Record<string, number> = { pending: 0, running: 0, done: 0, failed: 0, canceled: 0 };
-  for (const r of rows) out[r.status] = Number(r.n);
+  for (const r of rows) out[String(r.status)] = Number(r.n);
   return out;
 }
 
 /** Due pending names per queue, for "no consumer" in the health. */
 export function pendingNames(db: DatabaseSync): { queue: QueueName; name: string; n: number }[] {
-  return (db.prepare(
-    `SELECT queue, name, COUNT(*) AS n FROM _jobs WHERE status = 'pending' GROUP BY queue, name`,
-  ).all() as Record<string, unknown>[]).map((r) => ({
-    queue: r.queue as QueueName,
-    name: String(r.name),
-    n: Number(r.n),
-  }));
+  return db.prepare(`SELECT queue, name, COUNT(*) AS n FROM _jobs WHERE status = 'pending' GROUP BY queue, name`)
+    .all().map((r) => ({ ...r }) as { queue: QueueName; name: string; n: number });
 }
 
 export interface Retention {
@@ -686,15 +661,15 @@ export const DEFAULT_RETENTION: Retention = { doneDays: 7, failedDays: 30 };
  * Retention (§3): done system jobs (`__*`) after 24 h, done ones after doneDays, failed/canceled after failedDays.
  */
 export function cleanupJobs(db: DatabaseSync, r: Retention, now: number): number {
-  const day = 86_400_000;
+  const rules: [string, number][] = [
+    ["status = 'done' AND name LIKE '\\_\\_%' ESCAPE '\\'", 1],
+    ["status = 'done'", r.doneDays],
+    ["status IN ('failed', 'canceled')", r.failedDays],
+  ];
   let n = 0;
-  n += db.prepare(
-    `DELETE FROM _jobs WHERE status = 'done' AND name LIKE '\\_\\_%' ESCAPE '\\' AND finished < ?`,
-  ).run(now - day).changes as number;
-  n += db.prepare(`DELETE FROM _jobs WHERE status = 'done' AND finished < ?`)
-    .run(now - r.doneDays * day).changes as number;
-  n += db.prepare(`DELETE FROM _jobs WHERE status IN ('failed', 'canceled') AND finished < ?`)
-    .run(now - r.failedDays * day).changes as number;
+  for (const [cond, days] of rules) {
+    n += Number(db.prepare(`DELETE FROM _jobs WHERE ${cond} AND finished < ?`).run(now - days * 86_400_000).changes);
+  }
   return n;
 }
 
@@ -729,29 +704,26 @@ export function holdKey(
   now: number,
   payload: unknown = null,
 ) {
-  const r = db.prepare(
-    `INSERT INTO _jobs (id, queue, name, payload, status, runAt, attempts, maxAttempts, backoffMs, timeoutMs, leaseMs,
-       leaseId, leaseUntil, node, dedupe, started, created, updated)
-     VALUES (?, 'heavy', ?, ?, 'running', ?, 1, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT DO NOTHING RETURNING *`,
-  ).get(
-    newId(),
+  return insertRow(db, {
+    id: newId(),
+    queue: "heavy",
     name,
-    JSON.stringify(payload),
-    now,
-    ttlMs,
-    ttlMs,
-    crypto.randomUUID(),
-    now + ttlMs,
+    payload: JSON.stringify(payload),
+    status: "running",
+    runAt: now,
+    attempts: 1,
+    maxAttempts: 1,
+    backoffMs: 0,
+    timeoutMs: ttlMs,
+    leaseMs: ttlMs,
+    leaseId: crypto.randomUUID(),
+    leaseUntil: now + ttlMs,
     node,
-    key,
-    now,
-    now,
-    now,
-  ) as
-    | Record<string, unknown>
-    | undefined;
-  return r ? toRow(r) : null;
+    dedupe: key,
+    started: now,
+    created: now,
+    updated: now,
+  });
 }
 
 /** Ends a held key: done, or failed with the error. */
@@ -771,19 +743,16 @@ export function release(db: DatabaseSync, o: Owner, reason: string, out: Outcome
     | { cancel: number }
     | undefined;
   if (row?.cancel) return nack(db, o, "Canceled.", "canceled_running", out, now);
-  const h = attempt({ node: out.node, start: out.start, end: now, ok: false, error: reason, code: "crashed" });
-  return db.prepare(
-    `UPDATE _jobs SET status = 'pending', attempts = attempts - 1, runAt = ?, updated = ?, leaseId = NULL,
-       leaseUntil = NULL, error = ?, history = json_insert(history, '$[#]', json_set(json(?), '$.n', attempts))
-     WHERE id = ? AND leaseId = ? AND status = 'running'`,
-  ).run(now + delayMs, now, reason, h, o.id, o.leaseId).changes > 0;
+  const set = "status = 'pending', attempts = attempts - 1, runAt = ?, error = ?, leaseId = NULL";
+  return endTry(db, o, out, now, { ok: false, error: reason, code: "crashed" }, set, now + delayMs, reason);
 }
 
 /** Claims one given pending job (a bare app's run of its own job), under a fresh lease token. */
 export function claimById(db: DatabaseSync, id: string, node: string, now: number): JobRow | null {
-  const r = db.prepare(
-    `UPDATE _jobs SET status = 'running', leaseId = ?, node = ?, attempts = attempts + 1, leaseUntil = ? + leaseMs,
+  return rowOf(
+    db.prepare(
+      `UPDATE _jobs SET status = 'running', leaseId = ?, node = ?, attempts = attempts + 1, leaseUntil = ? + leaseMs,
        started = ?, updated = ?, cancel = 0 WHERE id = ? AND status = 'pending' RETURNING *`,
-  ).get(crypto.randomUUID(), node, now, now, now, id) as Record<string, unknown> | undefined;
-  return r ? toRow(r) : null;
+    ).get(crypto.randomUUID(), node, now, now, now, id),
+  );
 }

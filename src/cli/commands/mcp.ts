@@ -3,7 +3,7 @@ import { FsStorage } from "../../files/storage.ts";
 import { openDb } from "../../core/db.ts";
 import { type Command, UsageError } from "../engine.ts";
 import { createApp, loadSetup } from "../../app.ts";
-import { dataDirOf, DEFAULT_DB, openFileDb } from "../data.ts";
+import { dbPlace, onStop, openFileDb } from "../data.ts";
 import { principalByEmail, serveMcpStdio, STDIO_SUPERUSER } from "../../mcp/stdio.ts";
 import type { ServeOptions } from "./serve.ts";
 
@@ -20,16 +20,15 @@ export function mcpCommand(opts: ServeOptions = {}): Command {
       // stdout is the protocol channel: anything the app prints goes to stderr.
       console.log = console.error;
       console.info = console.error;
-      const dbPath = c.str("db") ?? Deno.env.get("DB_PATH") ?? DEFAULT_DB;
-      const own = dataDirOf(dbPath);
+      const { path, own, dir } = dbPlace(c.str("db"));
       const app = createApp({
-        db: openFileDb(dbPath),
+        db: openFileDb(path),
         settings: opts.settings,
         mcp: opts.mcp,
         queue: opts.queue,
-        storage: new FsStorage(`${own ?? "."}/storage`),
-        auxDb: openDb(`${own ?? "."}/auxiliary.db`),
-        dataDir: own ?? undefined,
+        storage: new FsStorage(`${dir}/storage`),
+        auxDb: openDb(`${dir}/auxiliary.db`),
+        dataDir: own,
         adminUiDir: false,
         setup: opts.setup,
         // Long services (a WhatsApp session) belong to the serve: here a provide() is skipped.
@@ -44,9 +43,7 @@ export function mcpCommand(opts: ServeOptions = {}): Command {
       const closed = Promise.withResolvers<void>();
       // The client closing stdin ends the session; an extra listener does not steal the transport's data.
       process.stdin.once("end", () => closed.resolve());
-      for (const sig of ["SIGINT", "SIGTERM"] as const) {
-        if (Deno.build.os !== "windows" || sig === "SIGINT") Deno.addSignalListener(sig, () => closed.resolve());
-      }
+      onStop(() => closed.resolve());
       await closed.promise;
       await handle.close();
       await app.terminate();

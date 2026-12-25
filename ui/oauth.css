@@ -145,11 +145,6 @@ select:focus,
   overflow-wrap: anywhere;
 }
 
-.oa-strong {
-  font-weight: 700;
-  font-size: 15px;
-}
-
 .oa-error {
   background: var(--oa-danger-soft);
   color: var(--oa-danger);

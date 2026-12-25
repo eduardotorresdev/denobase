@@ -1,6 +1,6 @@
 import type { Context, MiddlewareHandler } from "hono";
 import { currentSpan, withSpan } from "../context.ts";
-import { formatTraceparent, parseTraceparent } from "../propagation.ts";
+import { parseTraceparent, traceparentOf } from "../propagation.ts";
 import { SpanKind, SpanStatus } from "../span.ts";
 import { recordExceptionOnce, type Tracer } from "../tracer.ts";
 
@@ -83,7 +83,7 @@ export function tracingMiddleware(
     };
     const nested = !!currentSpan();
     const span = nested ? tracer.startSpan(method, spanOpts) : tracer.startRoot(method, spanOpts);
-    const header = formatTraceparent({ traceId: span.traceId, spanId: span.id, sampled: span.sampled });
+    const header = traceparentOf(span);
     // A sub-request's answer is read by the app itself, never by a client: no trace headers there.
     if (!nested) {
       c.header("traceparent", header);

@@ -8,6 +8,8 @@ OTel-shaped tracing.
 
 ## Install
 
+Needs Deno 2.9 or newer.
+
 ```sh
 deno add jsr:@denobase/denobase
 ```
@@ -15,7 +17,7 @@ deno add jsr:@denobase/denobase
 Import it under the bare key `denobase` (what `deno add` writes to your `deno.json`):
 
 ```json
-{ "imports": { "denobase": "jsr:@denobase/denobase@^0.5.0" } }
+{ "imports": { "denobase": "jsr:@denobase/denobase@^0.9.1" } }
 ```
 
 ## Usage

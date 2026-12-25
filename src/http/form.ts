@@ -1,7 +1,7 @@
 import type { Context } from "hono";
 import type { AppEnv } from "./app.ts";
 import type { CollectionConfig, Field } from "../core/types.ts";
-import { badRequest } from "../core/errors.ts";
+import { badRequest, type FieldError } from "../core/errors.ts";
 import { allFields } from "../engine/fields.ts";
 import { isMany as isMultiple } from "../schema/mod.ts";
 import { DEFAULT_MAX_SIZE } from "../engine/files.ts";
@@ -10,6 +10,27 @@ import { boundaryOf, spoolMultipart } from "../files/spool.ts";
 /** PB tools/router JSONPayloadKey: a JSON object sent alongside multipart fields and files. */
 export const JSON_PAYLOAD = "@jsonPayload";
 const INVALID = "Failed to load the submitted data due to invalid formatting.";
+
+export const required: FieldError = { code: "validation_required", message: "Cannot be blank." };
+export const notInList: FieldError = { code: "validation_in_invalid", message: "Must be a valid value." };
+export const notEmail: FieldError = { code: "validation_is_email", message: "Must be a valid email address." };
+
+export const str = (v: unknown): string => (typeof v === "string" ? v : "");
+
+/** A query value that says yes, in any case. */
+export const truthy = (v = ""): boolean => ["1", "t", "true"].includes(v.toLowerCase());
+
+/** A query value made only of digits; anything else counts as not sent. */
+export const digits = (v = ""): number | undefined => (/^\d+$/.test(v) ? Number(v) : undefined);
+
+/** ozzo ValidateStruct: every failing field at once, under one message. */
+export function validate(
+  fields: Record<string, FieldError | null | undefined>,
+  message = "An error occurred while validating the submitted data.",
+): void {
+  const data = Object.fromEntries(Object.entries(fields).filter((e): e is [string, FieldError] => !!e[1]));
+  if (Object.keys(data).length) throw badRequest(message, data);
+}
 
 function object(v: unknown): Record<string, unknown> {
   if (!v || typeof v !== "object" || Array.isArray(v)) throw badRequest(INVALID);
@@ -87,6 +108,12 @@ export function formToData(entries: Map<string, (string | File)[]>, c?: Collecti
   for (const [k, values] of entries) if (k !== JSON_PAYLOAD) data[k] = cast(fieldOf(c, k), values);
   return data;
 }
+
+/** readBody under the message PB's settings routes answer with. */
+export const loadBody = (c: Context<AppEnv>): Promise<Record<string, unknown>> =>
+  readBody(c).catch(() => {
+    throw badRequest("An error occurred while loading the submitted data.");
+  });
 
 /** A request body as record data: JSON object or multipart form (PB BindBody); 400 otherwise. */
 export async function readBody(c: Context<AppEnv>, col?: CollectionConfig): Promise<Record<string, unknown>> {

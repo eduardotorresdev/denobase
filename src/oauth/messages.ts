@@ -1,86 +1,18 @@
 import type { OAuthLocale } from "./types.ts";
 
 /** Every text the user reads on /oauth/* pages. Errors sent back to the client (RFC 6749) stay in English. */
-export interface Messages {
-  lang: string;
-  someApp: string;
-  signIn: string;
-  signInLead: (client: string) => string;
-  email: string;
-  password: string;
-  emailMeCode: string;
-  orCode: string;
-  enterCode: string;
-  checkEmail: string;
-  codeSent: (email: string) => string;
-  code: string;
-  continue: string;
-  authorizeTitle: string;
-  whoAsks: string;
-  whichAccount: string;
-  whatItCanDo: string;
-  whereUsed: string;
-  permissions: string;
-  /** What each built-in scope lets the app do, in this language (the app's own scopes bring their description). */
-  scopeText: Record<string, string>;
-  unverified: string;
-  unverifiedHint: string;
-  loopbackWarn: string;
-  details: string;
-  sendsBackTo: string;
-  clientId: string;
-  resource: string;
-  deny: string;
-  allow: string;
-  notYou: () => string;
-  otherAccount: string;
-  notAvailable: string;
-  turnedOff: string;
-  unknownApp: string;
-  appGone: string;
-  clientIdUnknown: string;
-  invalidRequest: string;
-  redirectRequired: string;
-  invalidRedirect: string;
-  redirectNotRegistered: string;
-  requestExpired: string;
-  requestExpiredMsg: string;
-  forbidden: string;
-  crossSite: string;
-  invalidForm: string;
-  signedOut: string;
-  sessionEnded: string;
-  youSignedOut: string;
-  tooManyAttempts: string;
-  enterEmailPassword: string;
-  invalidCredentials: string;
-  tooManyCodes: string;
-  enterEmail: string;
-  invalidCode: string;
-  allowedTitle: string;
-  allowedLead: (client: string, app: string, email: string) => string;
-  deniedTitle: string;
-  deniedLead: (client: string, app: string) => string;
-  closeTab: string;
-  returning: string;
-  notReacting: string;
-  backToApp: string;
-  revokeHint: string;
-  nothingShared: string;
-}
-
-const en: Messages = {
+const en = {
   lang: "en",
   someApp: "An application",
   signIn: "Sign in",
-  signInLead: (c) => `<strong>${c}</strong> wants to access your account. Sign in to continue.`,
+  signInLead: (c: string) => `<strong>${c}</strong> wants to access your account. Sign in to continue.`,
   email: "Email",
   password: "Password",
   emailMeCode: "Email me a code",
   orCode: "Or sign in with a code sent by email",
   enterCode: "Enter the code",
   checkEmail: "Check your email",
-  codeSent: (e) => `If <strong>${e}</strong> has an account, a code is on its way.`,
+  codeSent: (e: string) => `If <strong>${e}</strong> has an account, a code is on its way.`,
   code: "Code",
   continue: "Continue",
   authorizeTitle: "Authorize access",
@@ -89,12 +21,13 @@ const en: Messages = {
   whatItCanDo: "What it will be able to do",
   whereUsed: "Where it will be used",
   permissions: "Permissions",
+  /** What each built-in scope lets the app do, in this language (the app's own scopes bring their description). */
   scopeText: {
     mcp: "Use the MCP tools with your access rules.",
     "mcp:read": "Only read-only MCP tools (no writes).",
     "mcp:write": "Every MCP tool, limited to what you can do.",
     offline_access: "Stay connected (refresh token) while you are away.",
-  },
+  } as Record<string, string>,
   unverified: "Unverified",
   unverifiedHint: "This application registered itself; its name is not verified.",
   loopbackWarn: "This is an app running on your own computer. Only continue if you started it.",
@@ -130,9 +63,10 @@ const en: Messages = {
   enterEmail: "Enter your email.",
   invalidCode: "Invalid or expired code.",
   allowedTitle: "Access authorized",
-  allowedLead: (c, a, e) => `<strong>${c}</strong> can now access ${a} as <strong>${e}</strong>.`,
+  allowedLead: (c: string, a: string, e: string) =>
+    `<strong>${c}</strong> can now access ${a} as <strong>${e}</strong>.`,
   deniedTitle: "Access denied",
-  deniedLead: (c, a) => `<strong>${c}</strong> will not access ${a}.`,
+  deniedLead: (c: string, a: string) => `<strong>${c}</strong> will not access ${a}.`,
   closeTab: "You can close this tab and go back to the app.",
   returning: "Taking you back to the app…",
   notReacting: "App did not react?",
@@ -140,6 +74,8 @@ const en: Messages = {
   revokeHint: "You can revoke this access at any time.",
   nothingShared: "Nothing was shared with the app.",
 };
+
+export type Messages = typeof en;
 
 const ptBR: Messages = {
   lang: "pt-BR",

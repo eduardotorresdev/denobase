@@ -1,4 +1,4 @@
-import { errMessage } from "../pb.js";
+import { errMessage } from "../ui.js";
 import { isoScene } from "../iso.js";
 
 /** Superuser password login (POST /api/collections/_superusers/auth-with-password). */

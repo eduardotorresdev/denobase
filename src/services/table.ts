@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { ServiceState, ServiceStatus } from "./types.ts";
+import { txSync } from "../core/db.ts";
+import type { ServiceState } from "./types.ts";
 
 /** How often a node writes its services' rows and renews its singleton leases. */
 export const BEAT_MS = 5_000;
@@ -39,15 +40,10 @@ function json(v: unknown): string | null {
 
 /** Writes this node's rows (all of them, one transaction) and drops the ones it no longer has. */
 export function writeStates(aux: DatabaseSync, node: string, states: ServiceState[], now: number): void {
-  aux.exec("BEGIN IMMEDIATE");
-  try {
+  txSync(aux, () => {
     const up = aux.prepare(
-      `INSERT INTO _services (node, name, state, since, startedAt, retries, lastExitAt, lastExitReason, singleton,
-         detail, addr, stats, beat) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (node, name) DO UPDATE SET state = excluded.state, since = excluded.since,
-         startedAt = excluded.startedAt, retries = excluded.retries, lastExitAt = excluded.lastExitAt,
-         lastExitReason = excluded.lastExitReason, singleton = excluded.singleton, detail = excluded.detail,
-         addr = excluded.addr, stats = excluded.stats, beat = excluded.beat`,
+      `INSERT OR REPLACE INTO _services (node, name, state, since, startedAt, retries, lastExitAt, lastExitReason,
+         singleton, detail, addr, stats, beat) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     for (const s of states) {
       up.run(
@@ -68,11 +64,7 @@ export function writeStates(aux: DatabaseSync, node: string, states: ServiceStat
     }
     aux.prepare(`DELETE FROM _services WHERE node = ? AND name NOT IN (SELECT value FROM json_each(?))`)
       .run(node, JSON.stringify(states.map((s) => s.name)));
-    aux.exec("COMMIT");
-  } catch (e) {
-    aux.exec("ROLLBACK");
-    throw e;
-  }
+  });
 }
 
 export function removeStates(aux: DatabaseSync, node: string): void {
@@ -80,24 +72,26 @@ export function removeStates(aux: DatabaseSync, node: string): void {
   aux.prepare(`DELETE FROM _service_leases WHERE node = ?`).run(node);
 }
 
+type StateRow = Omit<Required<ServiceState>, "singleton" | "detail" | "calls" | "errors" | "avgMs" | "alive"> & {
+  singleton: number;
+  detail: string | null;
+  stats: string | null;
+};
+
 /** Every node's services; dead nodes' rows are kept a day for the admin (the last crash of a node that went away). */
 export function listStates(aux: DatabaseSync, now: number): ServiceState[] {
   aux.prepare(`DELETE FROM _services WHERE beat < ?`).run(now - 86_400_000);
-  return (aux.prepare(`SELECT * FROM _services ORDER BY name, node`).all() as Record<string, unknown>[]).map((r) => ({
-    name: String(r.name),
-    node: String(r.node),
-    state: r.state as ServiceStatus,
-    since: Number(r.since),
-    startedAt: r.startedAt === null ? null : Number(r.startedAt),
-    retries: Number(r.retries),
-    lastExitAt: r.lastExitAt === null ? null : Number(r.lastExitAt),
-    lastExitReason: r.lastExitReason === null ? null : String(r.lastExitReason),
+  const rows = aux.prepare(
+    `SELECT name, node, state, since, startedAt, retries, lastExitAt, lastExitReason, singleton, detail, addr, stats,
+       beat FROM _services ORDER BY name, node`,
+  ).all() as unknown as StateRow[];
+  return rows.map(({ stats, beat, ...r }) => ({
+    ...r,
     singleton: r.singleton === 1,
-    detail: r.detail === null ? undefined : JSON.parse(String(r.detail)),
-    addr: r.addr === null ? null : String(r.addr),
-    ...(r.stats ? JSON.parse(String(r.stats)) : {}),
-    beat: Number(r.beat),
-    alive: now - Number(r.beat) < DEAD_MS,
+    detail: r.detail === null ? undefined : JSON.parse(r.detail),
+    ...(stats ? JSON.parse(stats) : {}),
+    beat,
+    alive: now - beat < DEAD_MS,
   }));
 }
 
@@ -131,10 +125,8 @@ export function leaseOf(
   name: string,
   now: number,
 ): { node: string; want: string } | null {
-  const r = aux.prepare(`SELECT node, want FROM _service_leases WHERE name = ? AND until >= ?`).get(name, now) as
-    | { node: string; want: string }
-    | undefined;
-  return r ?? null;
+  return (aux.prepare(`SELECT node, want FROM _service_leases WHERE name = ? AND until >= ?`).get(name, now) ??
+    null) as { node: string; want: string } | null;
 }
 
 /** Whether `node` holds the lease of `name` right now (checked before every call it serves). */

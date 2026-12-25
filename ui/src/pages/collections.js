@@ -1,4 +1,4 @@
-import { badge, listRow } from "../ui.js";
+import { badge } from "../ui.js";
 import { typeBadge } from "./records/shared.js";
 import { openApiDocs } from "./apiDocs.js";
 
@@ -11,17 +11,23 @@ const ICONS = {
     '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8s-2.5 4.5-6.5 4.5S1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/></svg>',
 };
 
-/** Icon per collection type (base / auth / view). */
-export function typeIcon(type) {
-  return t.span({ className: `col-icon col-icon-${type || "base"}`, innerHTML: ICONS[type] || ICONS.base });
-}
-
-/** List row of a collection: icon, name, type (+ system badge), `desc` text, Records and API actions. */
-export function collectionRow(c, desc) {
-  const row = listRow(
-    [t.span({ textContent: c.name }), typeBadge(c.type), c.system === true ? badge("system", "warning") : null],
-    desc,
-    [
+/** List row of a collection: icon, name, type (+ system badge), id, Records and API actions. */
+export function collectionRow(c) {
+  return t.div(
+    { rid: c.id, className: "list-row" },
+    t.span({ className: `col-icon col-icon-${c.type}`, innerHTML: ICONS[c.type] }),
+    t.div(
+      { className: "list-row-main" },
+      t.div(
+        { className: "list-row-title" },
+        t.span({ textContent: c.name }),
+        typeBadge(c.type),
+        c.system === true ? badge("system", "warning") : null,
+      ),
+      t.div({ className: "list-row-desc", textContent: c.id }),
+    ),
+    t.div(
+      { className: "list-row-actions" },
       t.a({ className: "btn btn-sm", href: `#/records/${c.name}`, textContent: "Records" }),
       t.button({
         type: "button",
@@ -29,9 +35,6 @@ export function collectionRow(c, desc) {
         textContent: "API",
         onclick: () => openApiDocs(c),
       }),
-    ],
-    { lead: typeIcon(c.type) },
+    ),
   );
-  row.rid = c.id;
-  return row;
 }

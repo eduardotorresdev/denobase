@@ -2,7 +2,8 @@ import type { Context, Hono, MiddlewareHandler } from "hono";
 import type { AppEnv, Ctx } from "./app.ts";
 import { ApiError, notFound } from "../core/errors.ts";
 import { LEVEL } from "../logs/mod.ts";
-import { requireSuperuser } from "./guards.ts";
+import { digits, truthy } from "./form.ts";
+import { superuser } from "./guards.ts";
 import { parseFields, pickFields } from "../query/helpers.ts";
 import { clientIp } from "./routes.ts";
 import { redactQuery } from "../telemetry/instrument/http.ts";
@@ -75,20 +76,17 @@ export function activityLogger(ctx: Ctx): MiddlewareHandler<AppEnv> {
   };
 }
 
-const int = (v: string | undefined) => (v && /^\d+$/.test(v) ? Number(v) : undefined);
-
 /** PB logs routes: superuser-only list, stats, view and truncate. */
 export function logsRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
-  app.use("/api/logs", async (c, next) => (requireSuperuser(c), await next()));
-  app.use("/api/logs/*", async (c, next) => (requireSuperuser(c), await next()));
+  app.use("/api/logs/*", superuser);
   app.get("/api/logs", (c) => {
     const q = c.req.query();
     const out = ctx.logs.list({
       filter: q.filter,
       sort: q.sort,
-      page: int(q.page),
-      perPage: int(q.perPage),
-      skipTotal: ["1", "t", "true"].includes((q.skipTotal ?? "").toLowerCase()),
+      page: digits(q.page),
+      perPage: digits(q.perPage),
+      skipTotal: truthy(q.skipTotal),
     });
     const tree = q.fields ? parseFields(q.fields) : null;
     return c.json(tree ? { ...out, items: out.items.map((l) => pickFields(l as never, tree)) } : out);

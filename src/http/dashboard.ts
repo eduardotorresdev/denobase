@@ -1,6 +1,6 @@
 import type { Hono } from "hono";
 import type { AppEnv, Ctx } from "./app.ts";
-import { requireSuperuser } from "./guards.ts";
+import { superuser } from "./guards.ts";
 import { stamp } from "../core/time.ts";
 import { selectRows } from "../sql/read.ts";
 import { statsPayload } from "./stats.ts";
@@ -14,7 +14,8 @@ import type { JobRow } from "../queue/types.ts";
  * tracing and request counting skip /api/_denobase/*, so the home never shows up in its own figures.
  */
 export function dashboardRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
-  app.use("/api/_denobase/*", async (c, next) => (requireSuperuser(c), await next()));
+  app.use("/api/_denobase/*", superuser);
+  app.get("/api/_denobase/stats", (c) => c.json(statsPayload(ctx)));
   app.get("/api/_denobase/traffic", (c) => c.json(cached(ctx, "traffic", () => ctx.requests.overview(new Date()))));
   app.get("/api/_denobase/traces", (c) => c.json(cached(ctx, "traces", () => tracesPayload(ctx))));
   app.get("/api/_denobase/jobs", async (c) => c.json(await jobsPayload(ctx)));
@@ -45,16 +46,13 @@ export function tracesPayload(ctx: Ctx) {
 type Run = { status: "ok" | "error"; at: string; duration: number; traceId: string; job: string };
 type CronRuns = { last: Run | null; runs24h: number | null; failed24h: number; lastFailure: Run | null };
 
-const toRun = (j: JobRow | undefined): Run | null =>
-  j
-    ? {
-      status: j.status === "failed" ? "error" : "ok",
-      at: new Date(j.started ?? j.created).toISOString().replace("T", " "),
-      duration: j.finished && j.started ? j.finished - j.started : 0,
-      traceId: j.traceId ?? "",
-      job: j.id,
-    }
-    : null;
+const toRun = (j: JobRow): Run => ({
+  status: j.status === "failed" ? "error" : "ok",
+  at: stamp(new Date(j.started ?? j.created)),
+  duration: j.finished && j.started ? j.finished - j.started : 0,
+  traceId: j.traceId ?? "",
+  job: j.id,
+});
 
 /**
  * A schedule's runs, from _jobs (§9): the last finished one, and the day's runs and failures, so a job that fails
@@ -64,16 +62,12 @@ function cronRuns(ctx: Ctx, id: string): CronRuns & { running: boolean; pending:
   const db = ctx.db;
   const since = Date.now() - DAY;
   const day = scheduleDay(db, id, since);
-  const last = db.prepare(
-    `SELECT * FROM _jobs WHERE schedule = ? AND status IN ('done', 'failed') ORDER BY finished DESC LIMIT 1`,
-  ).get(id) as Record<string, unknown> | undefined;
-  const fail = day.failed
-    ? db.prepare(`SELECT * FROM _jobs WHERE schedule = ? AND status = 'failed' ORDER BY finished DESC LIMIT 1`).get(
+  const last = (where: string): Run | null => {
+    const row = db.prepare(`SELECT * FROM _jobs WHERE schedule = ? AND ${where} ORDER BY finished DESC LIMIT 1`).get(
       id,
-    ) as
-      | Record<string, unknown>
-      | undefined
-    : undefined;
+    );
+    return row ? toRun(toRow(row)) : null;
+  };
   const active = db.prepare(
     `SELECT COALESCE(SUM(status = 'running'), 0) AS r, COALESCE(SUM(status = 'pending'), 0) AS p FROM _jobs
      WHERE schedule = ? AND status IN ('pending', 'running')`,
@@ -82,15 +76,18 @@ function cronRuns(ctx: Ctx, id: string): CronRuns & { running: boolean; pending:
   const goodAt = keepsAll ? null : goodSlot(db, id);
   return {
     last: goodAt === null
-      ? toRun(last && toRow(last))
-      : { status: "ok", at: new Date(goodAt).toISOString().replace("T", " "), duration: 0, traceId: "", job: "" },
+      ? last("status IN ('done', 'failed')")
+      : { status: "ok", at: stamp(new Date(goodAt)), duration: 0, traceId: "", job: "" },
     runs24h: keepsAll ? day.runs : null,
     failed24h: day.failed,
-    lastFailure: toRun(fail && toRow(fail)),
+    lastFailure: day.failed ? last("status = 'failed'") : null,
     running: Number(active.r) > 0,
     pending: Number(active.p) > 0,
   };
 }
+
+type HourCount = { hour: string; n: number };
+const total = (rows: HourCount[]) => rows.reduce((a, r) => a + Number(r.n), 0);
 
 const AUTO_BACKUP = "__pbAutoBackup__";
 
@@ -114,8 +111,8 @@ export async function jobsPayload(ctx: Ctx) {
   const mail = ctx.traces.db.prepare(
     `SELECT substr(created, 1, 13) AS hour, COUNT(*) AS n FROM "_spans"
      WHERE status = 2 AND created >= ? AND name = 'mail.send' GROUP BY hour`,
-  ).all(stamp(new Date(now - 2 * DAY))) as { hour: string; n: number }[];
-  const mailFailed = mail.filter((r) => r.hour >= since.slice(0, 13)).reduce((a, r) => a + Number(r.n), 0);
+  ).all(stamp(new Date(now - 2 * DAY))) as HourCount[];
+  const notifications = notificationsFailed(ctx, since);
   return {
     timezone: ctx.settings.meta.timezone || "UTC",
     crons,
@@ -125,8 +122,9 @@ export async function jobsPayload(ctx: Ctx) {
       last: backup,
       lastRun: crons.find((j) => j.id === AUTO_BACKUP)?.last ?? null,
     },
-    mailFailed24h: mailFailed,
-    notificationsFailed24h: notificationsFailed(ctx, since),
+    mailFailed24h: total(mail.filter((r) => r.hour >= since.slice(0, 13))),
+    // null when the app has no notifications table.
+    notificationsFailed24h: notifications && total(notifications),
     failed: failedJobs(ctx, now, mail),
   };
 }
@@ -135,54 +133,35 @@ export async function jobsPayload(ctx: Ctx) {
  * Work outside HTTP that failed (queue jobs, mail, notifications): this day against the one before, and per hour,
  * for the home's "Failed jobs" figure, which the request figures do not cover.
  */
-function failedJobs(ctx: Ctx, now: number, mail: { hour: string; n: number }[]) {
+function failedJobs(ctx: Ctx, now: number, mail: HourCount[]) {
   const mid = stamp(new Date(now - DAY)).slice(0, 13);
   // Jobs of the queue (§9): what failed for good, by the hour it ended; the same count as the Queue page's failed tab.
   const jobs = ctx.db.prepare(
     `SELECT strftime('%Y-%m-%d %H', finished / 1000, 'unixepoch') AS hour, COUNT(*) AS n FROM _jobs
      WHERE status = 'failed' AND finished >= ? GROUP BY hour`,
-  ).all(now - 2 * DAY) as { hour: string; n: number }[];
-  const byHour = new Map<string, number>();
-  let current = 0, previous = 0;
-  const notif = notificationsFailedByHour(ctx, stamp(new Date(now - 2 * DAY)));
-  for (const r of [...jobs, ...mail, ...notif]) {
-    if (r.hour < mid) {
-      previous += Number(r.n);
-      continue;
-    }
-    current += Number(r.n);
-    byHour.set(r.hour, (byHour.get(r.hour) ?? 0) + Number(r.n));
-  }
+  ).all(now - 2 * DAY) as HourCount[];
+  const all = [...jobs, ...mail, ...notificationsFailed(ctx, stamp(new Date(now - 2 * DAY))) ?? []];
+  const current = all.filter((r) => r.hour >= mid);
   return {
-    current,
-    previous,
-    hours: [...byHour.entries()].map(([h, failed]) => ({ date: `${h}:00:00.000Z`, failed })),
+    current: total(current),
+    previous: total(all) - total(current),
+    hours: [...Map.groupBy(current, (r) => r.hour)].map(([h, rows]) => ({
+      date: `${h}:00:00.000Z`,
+      failed: total(rows),
+    })),
   };
 }
 
-function hasNotifications(ctx: Ctx): boolean {
-  return !!ctx.db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_notifications'`).get();
-}
-
-function notificationsFailedByHour(ctx: Ctx, since: string): { hour: string; n: number }[] {
-  if (!hasNotifications(ctx)) return [];
-  return selectRows<{ hour: string; n: number }>(
+/** Failed notifications since then, per hour, or null when the app has no notifications table. */
+function notificationsFailed(ctx: Ctx, since: string): HourCount[] | null {
+  const table = ctx.db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_notifications'`).get();
+  if (!table) return null;
+  return selectRows<HourCount>(
     ctx.db,
     `SELECT substr(created, 1, 13) AS hour, COUNT(*) AS n FROM "_notifications"
      WHERE status = 'failed' AND created >= ? GROUP BY hour`,
     [since],
   );
-}
-
-/** Failed notifications of the last day, or null when the app has no notifications table. */
-function notificationsFailed(ctx: Ctx, since: string): number | null {
-  if (!hasNotifications(ctx)) return null;
-  const [r] = selectRows<{ n: number }>(
-    ctx.db,
-    `SELECT COUNT(*) AS n FROM "_notifications" WHERE status = 'failed' AND created >= ?`,
-    [since],
-  );
-  return Number(r?.n ?? 0);
 }
 
 export interface AttentionItem {
@@ -215,8 +194,8 @@ export async function attentionPayload(ctx: Ctx): Promise<{ checked: string; ite
     // Listed while any run of the day failed: an error while the last run failed, a warning once it recovered.
     const failing = j.last?.status === "error";
     const runs = j.runs24h === null
-      ? `${j.failed24h} failure${j.failed24h === 1 ? "" : "s"} in 24h`
-      : `${j.failed24h} of ${j.runs24h} run${j.runs24h === 1 ? "" : "s"} in 24h`;
+      ? `${count(j.failed24h, "failure")} in 24h`
+      : `${j.failed24h} of ${count(j.runs24h, "run")} in 24h`;
     items.push({
       id: `cron:${j.id}`,
       severity: failing ? "error" : "warning",
@@ -252,37 +231,30 @@ export async function attentionPayload(ctx: Ctx): Promise<{ checked: string; ite
     items.push({
       id: "mail:failed",
       severity: "error",
-      title: `${jobs.mailFailed24h} email${jobs.mailFailed24h === 1 ? "" : "s"} failed`,
+      title: `${count(jobs.mailFailed24h, "email")} failed`,
       href: `#/traces?filter=${encodeURIComponent('name="mail.send"&&status=2')}`,
     });
   }
   if (jobs.notificationsFailed24h) {
-    const n = jobs.notificationsFailed24h;
     items.push({
       id: "notifications:failed",
       severity: "error",
-      title: `${n} notification${n === 1 ? "" : "s"} failed`,
+      title: `${count(jobs.notificationsFailed24h, "notification")} failed`,
       href: "#/notifications",
     });
   }
   const t = ctx.requests.overview(new Date());
-  const errs = `#/traces?filter=${encodeURIComponent("kind=1&&status=2")}`;
-  if (t.current.total >= ATTENTION.minRequests && t.current.e5xx / t.current.total > ATTENTION.errorRate) {
+  // The day first; the last hour only when the day as a whole is fine.
+  for (const [id, suffix, w] of [["http:5xx", "", t.current], ["http:5xx-hour", " · 1h", t.lastHour]] as const) {
+    if (w.total < ATTENTION.minRequests || w.e5xx / w.total <= ATTENTION.errorRate) continue;
     items.push({
-      id: "http:5xx",
+      id,
       severity: "error",
-      title: `${pct(t.current.e5xx / t.current.total)} 5xx`,
-      detail: `${t.current.e5xx} of ${t.current.total}`,
-      href: errs,
+      title: `${pct(w.e5xx / w.total)} 5xx${suffix}`,
+      detail: `${w.e5xx} of ${w.total}`,
+      href: `#/traces?filter=${encodeURIComponent("kind=1&&status=2")}`,
     });
-  } else if (t.lastHour.total >= ATTENTION.minRequests && t.lastHour.e5xx / t.lastHour.total > ATTENTION.errorRate) {
-    items.push({
-      id: "http:5xx-hour",
-      severity: "error",
-      title: `${pct(t.lastHour.e5xx / t.lastHour.total)} 5xx · 1h`,
-      detail: `${t.lastHour.e5xx} of ${t.lastHour.total}`,
-      href: errs,
-    });
+    break;
   }
   const { current: c, previous: p } = t;
   if (
@@ -308,12 +280,7 @@ export async function attentionPayload(ctx: Ctx): Promise<{ checked: string; ite
       }`,
     });
   }
-  const s = statsPayload(ctx) as {
-    memory: { total: number; available: number } | null;
-    loadavg: number[];
-    cpus: number;
-    uptimeSec: number;
-  };
+  const s = statsPayload(ctx);
   // A fresh start is worth seeing: a crash loop otherwise looks like a healthy process.
   if (s.uptimeSec < ATTENTION.restartWindowSec) {
     const m = Math.floor(s.uptimeSec / 60);
@@ -330,7 +297,7 @@ export async function attentionPayload(ctx: Ctx): Promise<{ checked: string; ite
     }
   }
   // The 5-minute average: the 1-minute one crosses the line back and forth between refreshes and the strip blinks.
-  const load5 = s.loadavg?.[1] ?? s.loadavg?.[0];
+  const load5 = s.loadavg[1] ?? s.loadavg[0];
   if (load5 != null && s.cpus && (load5 / s.cpus) * 100 >= ATTENTION.resourcePct) {
     items.push({
       id: "host:load",
@@ -343,5 +310,6 @@ export async function attentionPayload(ctx: Ctx): Promise<{ checked: string; ite
   return { checked: stamp(new Date()), items };
 }
 
+const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 const pct = (x: number) => `${(x * 100).toFixed(x < 0.1 ? 1 : 0)}%`;
 const ms = (v: number) => (v >= 1000 ? `${(v / 1000).toFixed(2)}s` : `${v.toFixed(v < 10 ? 1 : 0)}ms`);

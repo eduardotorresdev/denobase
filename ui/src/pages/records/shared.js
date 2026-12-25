@@ -1,6 +1,6 @@
 // Helpers shared by the collections, records and recordForm pages.
 import { findCollection, loadCollections } from "../../store.js";
-import { badge, formatDate, jsonView, modal } from "../../ui.js";
+import { badge, formatDate, jsonView, modal, table } from "../../ui.js";
 import { thumbsEditor } from "../../thumbs.js";
 
 /** Badge kind per collection type. */
@@ -16,25 +16,15 @@ export function openSchema(col) {
   modal(
     t.div(
       { className: "stack" },
-      t.div(
-        { className: "table-wrap" },
-        t.table(
-          { className: "table" },
-          t.thead(
+      table(
+        ["Field", "Type", "Flags"],
+        (col.fields || []).map((f) =>
+          t.tr(
             {},
-            t.tr({}, t.th({ textContent: "Field" }), t.th({ textContent: "Type" }), t.th({ textContent: "Flags" })),
-          ),
-          t.tbody(
-            {},
-            (col.fields || []).map((f) =>
-              t.tr(
-                {},
-                t.td({ className: "mono", textContent: f.name }),
-                t.td({ textContent: f.type }),
-                t.td({ className: "muted", textContent: flags(f) }),
-              )
-            ),
-          ),
+            t.td({ className: "mono", textContent: f.name }),
+            t.td({ textContent: f.type }),
+            t.td({ className: "muted", textContent: flags(f) }),
+          )
         ),
       ),
       // Thumbs are edited where they can be: the declaration in code. The editor checks them like the server does.
@@ -51,21 +41,17 @@ export function openSchema(col) {
   );
 }
 
-/** Fields grouped for the record form: system (id, dates), auth (email, verified...), then the rest. */
+/** [title, fields] groups of the record form: system (id, dates), auth (email, verified...), then the rest. */
 export function groupFields(fields, type) {
   const SYSTEM = new Set(["id", "created", "updated"]);
   const AUTH = new Set(["email", "emailVisibility", "verified", "password", "tokenKey"]);
-  const groups = [
-    { title: "System", fields: [] },
-    { title: "Auth", fields: [] },
-    { title: "Fields", fields: [] },
-  ];
+  const groups = { System: [], Auth: [], Fields: [] };
   for (const f of fields) {
-    if (SYSTEM.has(f.name) || f.type === "autodate") groups[0].fields.push(f);
-    else if (type === "auth" && AUTH.has(f.name)) groups[1].fields.push(f);
-    else groups[2].fields.push(f);
+    if (SYSTEM.has(f.name) || f.type === "autodate") groups.System.push(f);
+    else if (type === "auth" && AUTH.has(f.name)) groups.Auth.push(f);
+    else groups.Fields.push(f);
   }
-  return groups.filter((g) => g.fields.length);
+  return Object.entries(groups).filter(([, list]) => list.length);
 }
 
 /** Collection by name/id, reloading the list once if it is missing. */

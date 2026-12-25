@@ -5,8 +5,6 @@ import type { AuthUser, Doc, Req } from "../core/types.ts";
 import { afterCommit, tx } from "../core/db.ts";
 import { reinsertRow } from "../store/sqlite.ts";
 
-/** Thrown to roll back the transaction that briefly restores a row deleted elsewhere. */
-const ROLLBACK = new Error("rollback");
 import type { Services } from "../http/services.ts";
 import { onRecordEvent, type RecordEvent } from "../engine/events.ts";
 import { collectionId } from "../core/registry.ts";
@@ -68,7 +66,8 @@ export type SubscribeGuard = SubscribeHook;
 /** PB OnRealtimeConnectRequest after e.Next(): the SSE connection of client ended (reader gone or timeout). */
 export type DisconnectHook = (e: { client: Client }) => void | Promise<void>;
 
-const authenticated: TopicAccess = ({ auth }) => !!auth;
+/** Thrown to roll back the transaction that briefly restores a row deleted elsewhere. */
+const ROLLBACK = new Error("rollback");
 
 const ALNUM = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
@@ -102,8 +101,7 @@ export function parseSubscription(sub: string): SubscriptionOptions {
 }
 
 export function isSameAuth(a: AuthUser | null, b: AuthUser | null): boolean {
-  if (!a) return !b;
-  return !!b && a.id === b.id && a.collection === b.collection;
+  return a?.id === b?.id && a?.collection === b?.collection;
 }
 
 const encoder = new TextEncoder();
@@ -241,33 +239,25 @@ export class Realtime {
    * Sends data to every client subscribed to exactly `topic` that `access` lets in (PB's subscription check + send). The event name is the topic. Inside a transaction it leaves only after the
    * commit, like record events, so a rolled-back write never announces itself. Resolves with how many clients got it.
    */
-  publish(topic: string, data: unknown, opts: PublishOptions = {}): Promise<number> {
-    if (!topic) return Promise.reject(new Error("realtime.publish: empty topic"));
+  async publish(topic: string, data: unknown, opts: PublishOptions = {}): Promise<number> {
+    if (!topic) throw new Error("realtime.publish: empty topic");
     const job = liveJob();
-    if (job) {
-      try {
-        assertNotCanceled(job);
-      } catch (e) {
-        return Promise.reject(e);
-      }
-    }
+    if (job) assertNotCanceled(job);
+    const access = opts.access ?? "authenticated";
     if (this.#forward) {
       // An executor has no clients: the message goes to the serves, which deliver it (§7).
-      const access = opts.access ?? "authenticated";
       if (typeof access === "function") {
-        return Promise.reject(
-          new Error("realtime.publish from a job: access must be 'authenticated', 'superusers' or 'everyone'"),
-        );
+        throw new Error("realtime.publish from a job: access must be 'authenticated', 'superusers' or 'everyone'");
       }
       const fwd = this.#forward;
       afterCommit(this.db, () => fwd(topic, data ?? null, access));
-      return Promise.resolve(0);
+      return 0;
     }
-    return traced("realtime.publish", {
+    return await traced("realtime.publish", {
       kind: SpanKind.producer,
       attributes: { "messaging.system": "denobase.realtime", "messaging.destination.name": topic },
     }, async (span) => {
-      const n = await this.#publish(topic, data, opts);
+      const n = await this.#publish(topic, data, access);
       span?.setAttribute("realtime.clients", n);
       return n;
     });
@@ -280,14 +270,13 @@ export class Realtime {
     this.#forward = fn;
   }
 
-  async #publish(topic: string, data: unknown, opts: PublishOptions): Promise<number> {
+  async #publish(topic: string, data: unknown, access: TopicAccess | NamedTopicAccess): Promise<number> {
     const payload = JSON.stringify(data ?? null);
-    const a = opts.access ?? authenticated;
-    const access = typeof a === "string" ? NAMED[a] ?? NAMED.authenticated : a;
+    const allows = typeof access === "string" ? NAMED[access] ?? NAMED.authenticated : access;
     const targets: Client[] = [];
     for (const c of this.clients.values()) {
       if (!c.subscriptions.has(topic)) continue;
-      if (await access({ auth: c.auth, req: this.s.makeReq(this.store, c.auth) })) targets.push(c);
+      if (await allows({ auth: c.auth, req: this.s.makeReq(this.store, c.auth) })) targets.push(c);
     }
     afterCommit(this.db, () => {
       for (const c of targets) if (this.clients.has(c.id)) c.send(topic, payload);
@@ -339,17 +328,21 @@ export class Realtime {
 
   private async changed(e: RecordEvent): Promise<void> {
     if (e.db !== this.db) return;
-    if (e.action === "update" && e.collection.auth) this.refreshAuth(e);
+    if (e.action === "update" && e.collection.auth) {
+      this.dropAuth(e, this.s.credentials(this.db, e.collection.slug, { id: e.id })?.tokenKey);
+    }
     for (const [c, name, data] of await this.messages(e)) c.send(name, data);
   }
 
   private async deleting(e: RecordEvent): Promise<(() => void) | void> {
     if (e.db !== this.db) return;
     const msgs = await this.messages(e);
-    return () => {
-      if (e.collection.auth) this.dropAuth(e);
-      for (const [c, name, data] of msgs) c.send(name, data);
-    };
+    return () => this.deleted(e, msgs);
+  }
+
+  private deleted(e: RecordEvent, msgs: [Client, string, string][]): void {
+    if (e.collection.auth) this.dropAuth(e);
+    for (const [c, name, data] of msgs) c.send(name, data);
   }
 
   /**
@@ -370,25 +363,17 @@ export class Realtime {
       // A row that cannot come back (its parent went in the same cascade) has no one left to tell.
       if (err !== ROLLBACK) return;
     }
-    if (e.collection.auth) this.dropAuth(e);
-    for (const [c, name, data] of msgs) c.send(name, data);
+    this.deleted(e, msgs);
   }
 
-  /** PB realtimeUpdateClientsAuth: a new tokenKey (password reset) unsets the auth, otherwise the record refreshes. */
-  private refreshAuth(e: RecordEvent): void {
-    const cred = this.s.credentials(this.db, e.collection.slug, { id: e.id });
+  /**
+   * PB realtimeUpdateClientsAuth: unsets the auth of the record's clients, but for those whose tokenKey is still the
+   * valid one (it changes with the password); a deleted record has none.
+   */
+  private dropAuth(e: RecordEvent, validKey?: string): void {
     for (const c of this.clients.values()) {
-      if (!c.auth || c.auth.id !== e.id || c.auth.collection !== e.collection.slug) continue;
-      if (!cred || cred.tokenKey !== c.tokenKey) {
-        c.auth = null;
-        c.tokenKey = undefined;
-      }
-    }
-  }
-
-  private dropAuth(e: RecordEvent): void {
-    for (const c of this.clients.values()) {
-      if (c.auth?.id === e.id && c.auth.collection === e.collection.slug) {
+      const theirs = c.auth?.id === e.id && c.auth.collection === e.collection.slug;
+      if (theirs && (validKey === undefined || validKey !== c.tokenKey)) {
         c.auth = null;
         c.tokenKey = undefined;
       }

@@ -1,4 +1,4 @@
-import type { Context, Hono } from "hono";
+import type { Hono } from "hono";
 import type { AppEnv } from "../http/app.ts";
 import { realIp } from "../http/logs.ts";
 import { signToken } from "../auth/jwt.ts";
@@ -6,12 +6,13 @@ import type { OAuthCtx } from "./context.ts";
 import { authenticateClient, touchClient } from "./clients.ts";
 import { randomToken, safeEqual, sha256, verifyS256 } from "./pkce.ts";
 import { OFFLINE_ACCESS, splitScope } from "./scopes.ts";
-import { grantActive, revokeGrant } from "./tables.ts";
-import { canonicalResource, formOf } from "./flow.ts";
+import { insert, liveGrant, revokeGrant } from "./tables.ts";
+import { type C, canonicalResource, formOf } from "./flow.ts";
+import { NO_STORE } from "./metadata.ts";
 import { LIMITS } from "./ratelimit.ts";
 import { type OAuthClient, OAuthError, type OAuthGrant } from "./types.ts";
 
-const NO_STORE = { "Cache-Control": "no-store", Pragma: "no-cache" };
+const NO_CACHE = { ...NO_STORE, Pragma: "no-cache" };
 
 interface CodeRow {
   codeHash: string;
@@ -38,22 +39,27 @@ interface RefreshRow {
   consumedAt: number | null;
 }
 
-/** An OAuth error as the token endpoints answer it (RFC 6749 §5.2). */
-export function oauthErrorResponse(c: Context<AppEnv>, e: unknown): Response {
-  if (!(e instanceof OAuthError)) throw e;
-  if (e.error === "invalid_client" && c.req.header("authorization")?.startsWith("Basic ")) {
-    c.header("WWW-Authenticate", 'Basic realm="oauth"');
-  }
-  return c.json({ error: e.error, error_description: e.description }, e.status as 400, NO_STORE);
-}
+/** A JSON endpoint: an OAuthError thrown in the handler is its answer (RFC 6749 §5.2). */
+export const jsonEndpoint =
+  (handler: (c: C) => Promise<Response>, headers: Record<string, string> = NO_CACHE) => async (c: C) => {
+    try {
+      return await handler(c);
+    } catch (e) {
+      if (!(e instanceof OAuthError)) throw e;
+      if (e.error === "invalid_client" && c.req.header("authorization")?.startsWith("Basic ")) {
+        c.header("WWW-Authenticate", 'Basic realm="oauth"');
+      }
+      return c.json({ error: e.error, error_description: e.description }, e.status as 400, headers);
+    }
+  };
 
 /** POST /oauth/token: authorization_code (PKCE S256) and refresh_token (rotated, reuse revokes the family). */
 export function tokenRoutes(app: Hono<AppEnv>, o: OAuthCtx): void {
-  app.post("/oauth/token", async (c) => {
-    try {
+  app.post(
+    "/oauth/token",
+    jsonEndpoint(async (c) => {
       if (!o.enabled) throw new OAuthError("invalid_request", "Authorization is turned off.", 404);
-      const [max, win] = LIMITS.token;
-      if (!o.limiter.hit(`token:${realIp(c, o.http)}`, max, win)) {
+      if (!o.limiter.hit(`token:${realIp(c, o.http)}`, ...LIMITS.token)) {
         throw new OAuthError("slow_down", "Too many requests.", 429);
       }
       if (!(c.req.header("content-type") ?? "").startsWith("application/x-www-form-urlencoded")) {
@@ -69,11 +75,9 @@ export function tokenRoutes(app: Hono<AppEnv>, o: OAuthCtx): void {
         throw new OAuthError("unauthorized_client", `This client may not use ${type}.`);
       }
       const body = type === "authorization_code" ? await byCode(o, client, form) : await byRefresh(o, client, form);
-      return c.json(body, 200, NO_STORE);
-    } catch (e) {
-      return oauthErrorResponse(c, e);
-    }
-  });
+      return c.json(body, 200, NO_CACHE);
+    }),
+  );
 }
 
 const invalidGrant = (msg: string) => new OAuthError("invalid_grant", msg);
@@ -81,7 +85,7 @@ const invalidGrant = (msg: string) => new OAuthError("invalid_grant", msg);
 async function byCode(o: OAuthCtx, client: OAuthClient, form: URLSearchParams) {
   const code = form.get("code") ?? "";
   if (!code) throw new OAuthError("invalid_request", "code is required.");
-  const hash = await sha256(code);
+  const hash = sha256(code);
   const row = o.db.prepare(`SELECT * FROM _oauth_codes WHERE codeHash = ?`).get(hash) as CodeRow | undefined;
   if (!row) throw invalidGrant("Invalid authorization code.");
   // Everything that proves the caller is the client the code was issued to comes first: someone who only saw the
@@ -113,7 +117,7 @@ async function byCode(o: OAuthCtx, client: OAuthClient, form: URLSearchParams) {
 async function byRefresh(o: OAuthCtx, client: OAuthClient, form: URLSearchParams) {
   const token = form.get("refresh_token") ?? "";
   if (!token) throw new OAuthError("invalid_request", "refresh_token is required.");
-  const hash = await sha256(token);
+  const hash = sha256(token);
   const row = o.db.prepare(`SELECT * FROM _oauth_refresh_tokens WHERE hash = ?`).get(hash) as RefreshRow | undefined;
   if (!row) throw invalidGrant("Invalid refresh token.");
   const grant = o.db.prepare(`SELECT * FROM _oauth_grants WHERE id = ?`).get(row.grantId) as OAuthGrant | undefined;
@@ -138,7 +142,7 @@ async function byRefresh(o: OAuthCtx, client: OAuthClient, form: URLSearchParams
   if (Number(claimed.changes) !== 1) throw reused();
   activeGrant(o, grant.id);
   const cred = o.http.s.credentials(o.db, grant.collection, { id: grant.recordId });
-  if (!cred || !safeEqual(await sha256(cred.tokenKey), row.keyHash)) {
+  if (!cred || !safeEqual(sha256(cred.tokenKey), row.keyHash)) {
     o.db.prepare(`DELETE FROM _oauth_refresh_tokens WHERE familyId = ?`).run(row.familyId);
     throw invalidGrant("The user's credentials changed; authorize again.");
   }
@@ -147,8 +151,9 @@ async function byRefresh(o: OAuthCtx, client: OAuthClient, form: URLSearchParams
 }
 
 function activeGrant(o: OAuthCtx, id: string): OAuthGrant {
-  if (!grantActive(o.db, id)) throw invalidGrant("The authorization was revoked.");
-  return o.db.prepare(`SELECT * FROM _oauth_grants WHERE id = ?`).get(id) as unknown as OAuthGrant;
+  const grant = liveGrant(o.db, id);
+  if (!grant) throw invalidGrant("The authorization was revoked.");
+  return grant;
 }
 
 /**
@@ -180,18 +185,15 @@ async function issue(
   const now = Date.now();
   if (wantsRefresh) {
     refresh = randomToken();
-    o.db.prepare(
-      `INSERT INTO _oauth_refresh_tokens (hash, grantId, familyId, scope, keyHash, expires, created)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      await sha256(refresh),
-      grant.id,
+    insert(o.db, "_oauth_refresh_tokens", {
+      hash: sha256(refresh),
+      grantId: grant.id,
       familyId,
-      refreshScope.join(" "),
-      await sha256(cred.tokenKey),
-      now + o.settings.refreshTokenTTL * 1000,
-      now,
-    );
+      scope: refreshScope.join(" "),
+      keyHash: sha256(cred.tokenKey),
+      expires: now + o.settings.refreshTokenTTL * 1000,
+      created: now,
+    });
   }
   o.db.prepare(`UPDATE _oauth_grants SET lastUsed = ? WHERE id = ?`).run(new Date(now).toISOString(), grant.id);
   touchClient(o.db, client.id);

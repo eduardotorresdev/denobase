@@ -2,15 +2,16 @@ import { TRASH_DIR } from "../restore.ts";
 import { tuneConnection } from "../../core/db.ts";
 import { backup, DatabaseSync } from "node:sqlite";
 import { type AsyncFlateStreamHandler, Zip, type ZipInputFile } from "fflate";
-import { crc32 } from "../crc32.ts";
+import { crc32 } from "node:zlib";
 import { excluded } from "../archive.ts";
 import { pruneBackups, writeBackup } from "../store.ts";
 import { storageFromSettings } from "../../files/current.ts";
 import type { S3Config } from "../../settings/model.ts";
 import type { JobCtx } from "../../queue/types.ts";
 
-type JobContext = Pick<JobCtx, "span"> & Partial<Pick<JobCtx, "record">>;
 import type { Attrs, Span } from "../../telemetry/span.ts";
+
+type JobContext = Pick<JobCtx, "span"> & Partial<Pick<JobCtx, "record">>;
 
 export interface ArchiveInput {
   dataDir: string;
@@ -40,6 +41,7 @@ const STAGE_PREFIX = "pb_backup_stage_";
  * - The online backup copies each db in ONE step (rate -1), under one read snapshot: in WAL a reader blocks no one,
  *   while a stepped backup restarts from page one whenever another connection commits (the main thread writes the
  *   auxiliary db on every request), re-reading the file over and over.
+ *   (Deno's sqlite refuses VACUUM INTO and ATTACH on other files, so the online backup is the way to copy.)
  * - The zip is streamed a MiB at a time to the backups store (a local file, or an S3 multipart upload): the dbs
  *   never sit whole in memory.
  */
@@ -158,7 +160,7 @@ export function zipStream(files: [string, string][], counter: { bytes: number })
           const n = await src.read(buf);
           if (n === null) break;
           const chunk = buf.slice(0, n);
-          entry.crc = crc32(entry.crc, chunk);
+          entry.crc = crc32(chunk, entry.crc);
           entry.size += n;
           await writer.write(chunk);
           yield* drain();
@@ -174,20 +176,5 @@ export function zipStream(files: [string, string][], counter: { bytes: number })
     zip.end();
     yield* drain();
   }
-  const it = chunks();
-  return new ReadableStream<Uint8Array>({
-    async pull(ctl) {
-      try {
-        const r = await it.next();
-        if (r.done) ctl.close();
-        else ctl.enqueue(r.value);
-      } catch (e) {
-        ctl.error(e);
-      }
-    },
-    async cancel() {
-      await it.return(undefined);
-      zip.terminate();
-    },
-  });
+  return ReadableStream.from(chunks());
 }

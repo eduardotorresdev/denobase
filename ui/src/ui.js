@@ -17,10 +17,15 @@ export function dismissToast(id) {
   if (i >= 0) app.store.toasts.splice(i, 1);
 }
 
+/** Error message from an SDK ClientResponseError (or anything thrown). */
+export function errMessage(err) {
+  return err?.response?.message || err?.message || String(err);
+}
+
 /** Toast for a thrown SDK error (ignores autocancelled requests). */
 export function toastError(err) {
   if (err?.isAbort) return;
-  toast(err?.response?.message || err?.message || String(err), "error", 6000);
+  toast(errMessage(err), "error", 6000);
 }
 
 /**
@@ -99,10 +104,37 @@ export function confirm(message, opts = {}) {
   });
 }
 
-/** "2024-01-02 03:04:05.678Z" (PB date) -> "2024-01-02 00:04:05" in the app timezone (see time.js). Empty -> "". */
-export function formatDate(value) {
-  return formatDateTime(value);
+/** Asks before deleting; on yes runs `del` and tells it is `done`. Resolves true when it was deleted. */
+export async function confirmDelete(question, del, done) {
+  if (!(await confirm(question, { danger: true, yes: "Delete" }))) return false;
+  try {
+    await del();
+    toast(done, "success");
+    return true;
+  } catch (err) {
+    toastError(err);
+    return false;
+  }
 }
+
+/** Last row of a dialog: the way out and the main button, that waits while `state.busy`. */
+export function dialogActions(close, state, label, busyLabel, { cancel = "Cancel", ...props } = {}) {
+  return t.div(
+    { className: "row" },
+    t.span({ className: "spacer" }),
+    t.button({ type: "button", className: "btn btn-ghost", textContent: cancel, onclick: close }),
+    t.button({
+      type: "submit",
+      className: "btn btn-primary",
+      disabled: () => state.busy,
+      textContent: () => state.busy ? busyLabel : label,
+      ...props,
+    }),
+  );
+}
+
+/** "2024-01-02 03:04:05.678Z" (PB date) -> "2024-01-02 00:04:05" in the app timezone (see time.js). Empty -> "". */
+export { formatDateTime as formatDate };
 
 /** UTC "YYYY-MM-DD HH:MM:SS" of a Date, as PB filters expect. */
 export function pbDate(d) {
@@ -111,7 +143,7 @@ export function pbDate(d) {
 
 /** <time> with the app-timezone date and the raw UTC value as tooltip. */
 export function formattedDate(value) {
-  return t.time({ className: "date", title: value || "", textContent: formatDate(value) || "N/A" });
+  return t.time({ className: "date", title: value || "", textContent: formatDateTime(value) || "N/A" });
 }
 
 /** Bytes -> "1.2 MB". */
@@ -166,65 +198,97 @@ export function empty(text = "Nothing here yet.", action = null) {
   );
 }
 
-/** Big number + label (+ optional delta text). value/label may be functions. */
-export function stat(value, label, delta = "") {
+/** Table in its scroll box. A head cell is its text, or the props of its <th>. */
+export function table(head, rows, className = "table") {
   return t.div(
-    { className: "stat" },
-    t.span({ className: "stat-value", textContent: value }),
-    t.span({ className: "stat-label", textContent: label }),
-    delta ? t.span({ className: "stat-delta", textContent: delta }) : null,
+    { className: "table-wrap" },
+    t.table(
+      { className },
+      t.thead({}, t.tr({}, head.map((h) => t.th(typeof h === "string" ? { textContent: h } : h)))),
+      t.tbody({}, rows),
+    ),
   );
 }
 
-/** List row: title (element or text), description, actions (elements). opts: { href, onclick, lead }. */
-export function listRow(title, desc, actions = [], opts = {}) {
-  const tag = opts.href ? "a" : "div";
-  return t[tag](
-    { className: "list-row", href: opts.href, onclick: opts.onclick },
-    opts.lead || null,
-    t.div(
-      { className: "list-row-main" },
-      t.div({ className: "list-row-title" }, typeof title === "string" ? t.span({ textContent: title }) : title),
-      desc ? t.div({ className: "list-row-desc", textContent: desc }) : null,
-    ),
-    t.div({ className: "list-row-actions" }, ...[].concat(actions)),
-  );
-}
-
-/** Tabbed code block: snippets = [{ label, code }]. Dark code panel with a Copy button. */
-export function codeTabs(snippets) {
-  const s = store({ i: 0 });
-  return t.div(
-    { className: "code-tabs" },
-    t.div(
-      { className: "tabs" },
-      snippets.map((x, i) =>
-        t.button({
-          type: "button",
-          className: () => `tab ${s.i === i ? "active" : ""}`,
-          textContent: x.label,
-          onclick: () => s.i = i,
-        })
-      ),
-      t.span({ className: "spacer" }),
-      copyButton(() => snippets[s.i].code),
-    ),
-    t.pre({ className: "code", textContent: () => snippets[s.i].code }),
-  );
+/** Runs a page's load, keeping `loading` and `error` in its store (an autocancelled request is not an error). */
+export async function loadInto(state, fn) {
+  state.loading = true;
+  state.error = null;
+  try {
+    await fn();
+  } catch (err) {
+    if (!err?.isAbort) state.error = err;
+  } finally {
+    state.loading = false;
+  }
 }
 
 /** Error state for a failed load, with a retry button. */
 export function errorState(err, retry) {
   return t.div(
     { className: "state state-error" },
-    t.span({ textContent: err?.response?.message || err?.message || String(err) }),
+    t.span({ textContent: errMessage(err) }),
     retry ? t.button({ className: "btn btn-sm", textContent: "Retry", onclick: retry }) : null,
   );
+}
+
+/** What a page shows while and after loadInto: the spinner, the error with its retry, or `view()`. */
+export function loaded(state, load, view) {
+  if (state.loading) return loading();
+  return state.error ? errorState(state.error, load) : view();
 }
 
 /** Colored pill. kind: "neutral" | "info" | "success" | "warning" | "danger" | "accent". */
 export function badge(text, kind = "neutral") {
   return t.span({ className: `badge badge-${kind}`, textContent: text });
+}
+
+/** Filter form of a list: `state.draft` is what is typed, `state.filter` what is applied, by `apply()`. */
+export function searchBar(state, placeholder, apply) {
+  return t.form(
+    {
+      className: "searchbar",
+      onsubmit: (e) => {
+        e.preventDefault();
+        apply();
+      },
+    },
+    t.input({
+      className: "input",
+      placeholder,
+      value: () => state.draft,
+      oninput: (e) => state.draft = e.target.value,
+    }),
+    t.button({ className: "btn btn-sm", type: "submit", textContent: "Search" }),
+    t.button({
+      className: "btn btn-sm btn-ghost",
+      type: "button",
+      textContent: "Clear",
+      hidden: () => !state.filter,
+      onclick: () => {
+        state.draft = "";
+        apply();
+      },
+    }),
+  );
+}
+
+/** Filter chip; `active` is a function. */
+export function chip(label, active, onclick, black = false) {
+  return t.button({
+    type: "button",
+    className: () => `chip ${active() ? "active" : ""} ${black ? "chip-black" : ""}`,
+    textContent: label,
+    onclick,
+  });
+}
+
+/** Chip that turns `state[key]` on and off and reloads the list. */
+export function toggleChip(label, state, key, reload, black) {
+  return chip(label, () => state[key], () => {
+    state[key] = !state[key];
+    reload();
+  }, black);
 }
 
 /**
@@ -270,6 +334,23 @@ export function page(title, actions, ...children) {
   );
 }
 
+export const reducedMotion = () => globalThis.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/** A choice kept in this browser; null when there is none or the storage is blocked. */
+export function stored(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+export function remember(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch { /* storage blocked: the choice lasts until the page closes */ }
+}
+
 /** Runs `fn` when `el` unmounts, chained before shablon's own hook (which releases the element watchers). */
 export function onUnmount(el, fn) {
   const prev = el.onunmount;
@@ -280,6 +361,54 @@ export function onUnmount(el, fn) {
   return el;
 }
 
+/** Runs `fn` every `ms` while the tab is visible and `el` is mounted. */
+export function poll(el, fn, ms) {
+  const timer = setInterval(() => !document.hidden && fn(), ms);
+  return onUnmount(el, () => clearInterval(timer));
+}
+
+/** On/off switch; `on` is a function. */
+export function switchButton(on, onclick, props) {
+  return t.button(
+    { type: "button", role: "switch", className: "switch", ariaChecked: () => String(on()), onclick, ...props },
+    t.span({ className: "switch-knob" }),
+  );
+}
+
+/** Whole number with − and + buttons; `value` and `off` are functions. `onempty` runs when the field is cleared. */
+export function stepper({ value, set, step, min, off, onempty, ...input }) {
+  const put = (v) => set(Math.max(min, Math.trunc(v)));
+  const button = (ariaLabel, textContent, disabled, by) =>
+    t.button({
+      type: "button",
+      className: "stepper-btn",
+      ariaLabel,
+      textContent,
+      disabled,
+      onclick: () => put(value() + by),
+    });
+  return t.div(
+    { className: "stepper" },
+    button(`Decrease by ${step}`, "\u2212", () => off() || value() <= min, -step),
+    t.input({
+      className: "input stepper-input",
+      type: "number",
+      inputMode: "numeric",
+      min,
+      step: 1,
+      disabled: off,
+      value: () => String(value()),
+      oninput: (e) => {
+        const v = e.target.value;
+        if (v === "") onempty?.();
+        else if (Number.isFinite(Number(v))) put(Number(v));
+      },
+      ...input,
+    }),
+    button(`Increase by ${step}`, "+", off, step),
+  );
+}
+
 /** Labeled form field wrapper; error is a string or () => string. */
 export function field(label, input, error = "") {
   return t.label(
@@ -288,10 +417,4 @@ export function field(label, input, error = "") {
     input,
     t.span({ className: "field-error", textContent: error }),
   );
-}
-
-/** Truncated text with full value as tooltip. */
-export function ellipsis(text, max = 60) {
-  const s = text == null ? "" : String(text);
-  return t.span({ className: "ellipsis", title: s, textContent: s.length > max ? s.slice(0, max) + "…" : s });
 }

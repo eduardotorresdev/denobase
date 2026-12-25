@@ -1,10 +1,10 @@
 import type { Hono } from "hono";
 import type { AppEnv, Ctx } from "./app.ts";
 import { notFound, stableError } from "../core/errors.ts";
-import { requireSuperuser } from "./guards.ts";
+import { superuser } from "./guards.ts";
 import type { JobRow, JobStatus, QueueName } from "../queue/types.ts";
 import { statusCounts } from "../queue/table.ts";
-import { SCHEDULER_SERVICE as SCHEDULER, WAL_SCHEDULES } from "../queue/scheduler.ts";
+import { SCHEDULER_SERVICE as SCHEDULER } from "../queue/scheduler.ts";
 
 const STATUSES = new Set(["pending", "running", "done", "failed", "canceled"]);
 const QUEUES = new Set(["normal", "heavy"]);
@@ -51,7 +51,7 @@ export function jobView(j: JobRow, full = false) {
 
 /** The queue's admin API (§14), superusers only. */
 export function queueRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
-  app.use("/api/queue/*", async (c, next) => (requireSuperuser(c), await next()));
+  app.use("/api/queue/*", superuser);
   app.get("/api/queue/health", (c) => {
     // The scheduler is a long service (it can be stopped, or go fatal): with none running on a live node no schedule
     // is enqueued, so the queue's health shows it as an alarm (§18).
@@ -67,20 +67,19 @@ export function queueRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
   });
   app.get("/api/queue/jobs", (c) => {
     const q = c.req.query();
-    const r = ctx.queue.list({
-      status: STATUSES.has(q.status) ? q.status as JobStatus : undefined,
+    const where = {
       queue: QUEUES.has(q.queue) ? q.queue as QueueName : undefined,
       name: q.name || undefined,
       schedule: q.schedule || undefined,
+    };
+    const r = ctx.queue.list({
+      ...where,
+      status: STATUSES.has(q.status) ? q.status as JobStatus : undefined,
       errorCode: q.errorCode || undefined,
       page: Number(q.page) || 1,
       perPage: Number(q.perPage) || 30,
     });
-    const counts = statusCounts(ctx.queue.deps.db, {
-      queue: QUEUES.has(q.queue) ? q.queue : undefined,
-      name: q.name || undefined,
-      schedule: q.schedule || undefined,
-    });
+    const counts = statusCounts(ctx.queue.deps.db, where);
     return c.json({ ...r, counts, items: r.items.map((j) => jobView(j)) });
   });
   app.get("/api/queue/jobs/:id", (c) => {
@@ -108,7 +107,7 @@ export function queueRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
   app.get("/api/queue/schedules", (c) => {
     const limit = Math.min(50, Math.max(1, Number(c.req.query("limit")) || 10));
     return c.json(
-      ctx.queue.scheduleRuns(limit).filter((s) => !WAL_SCHEDULES.includes(s.id)).map((s) => ({
+      ctx.queue.scheduleRuns(limit).map((s) => ({
         id: s.id,
         expression: s.expression,
         job: s.job,

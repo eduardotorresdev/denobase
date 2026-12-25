@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
+import { txSync } from "../core/db.ts";
 import { stamp } from "../core/time.ts";
-import { histIndex, histQuantile } from "./histogram.ts";
+import { type Hist, histAdd, histIndex, histParse, histQuantile, histText, hourWindow } from "./histogram.ts";
 
 /**
  * Request traffic per hour for the admin home, counted by the HTTP middleware itself: the activity log can be off or
@@ -32,10 +33,7 @@ export class RequestStats {
       if (status >= 500) h.e5xx++;
       else if (status >= 400) h.e4xx++;
       if (authFailed) h.authFailed++;
-      if (map === this.#pending) {
-        const k = histIndex(ms);
-        h.hist.set(k, (h.hist.get(k) ?? 0) + 1);
-      }
+      if (map === this.#pending) histAdd(h.hist, histIndex(ms));
     }
     if (performance.now() - this.#last > FLUSH_MS) this.flush();
   }
@@ -52,37 +50,36 @@ export class RequestStats {
       `INSERT OR REPLACE INTO _requests_hourly (hour, total, e4xx, e5xx, "authFailed", hist) VALUES (?, ?, ?, ?, ?, ?)`,
     );
     const own = !this.db.isTransaction;
-    if (own) this.db.exec("BEGIN");
     try {
-      for (const [hour, pend] of pending) {
-        // Merged on a copy: a failed flush hands `pending` back, and it must hold only what was never written.
-        const h = { ...pend, hist: new Map(pend.hist) };
-        const old = get.get(hour) as Record<string, unknown> | undefined;
-        if (old) merge(h, old);
-        put.run(hour, h.total, h.e4xx, h.e5xx, h.authFailed, JSON.stringify(Object.fromEntries(h.hist)));
-      }
-      const addMinute = this.db.prepare(
-        `INSERT INTO _requests_minutely (minute, total, e5xx, "authFailed") VALUES (?, ?, ?, ?)
+      txSync(this.db, () => {
+        for (const [hour, pend] of pending) {
+          // Merged on a copy: a failed flush hands `pending` back, and it must hold only what was never written.
+          const h = { ...pend, hist: new Map(pend.hist) };
+          const old = get.get(hour) as HourRow | undefined;
+          if (old) merge(h, { ...old, hist: histParse(old.hist) });
+          put.run(hour, h.total, h.e4xx, h.e5xx, h.authFailed, histText(h.hist));
+        }
+        const addMinute = this.db.prepare(
+          `INSERT INTO _requests_minutely (minute, total, e5xx, "authFailed") VALUES (?, ?, ?, ?)
          ON CONFLICT (minute) DO UPDATE SET total = total + excluded.total, e5xx = e5xx + excluded.e5xx,
          "authFailed" = "authFailed" + excluded."authFailed"`,
-      );
-      let newest = "";
-      for (const [minute, h] of minutes) {
-        addMinute.run(minute, h.total, h.e5xx, h.authFailed);
-        if (minute > newest) newest = minute;
-      }
-      // Two hours behind the newest minute written: enough for a sliding hour, and the table stays tiny.
-      if (newest) {
-        const cut = stamp(new Date(new Date(`${newest.replace(" ", "T")}:00Z`).getTime() - 2 * 36e5)).slice(0, 16);
-        this.db.prepare(`DELETE FROM _requests_minutely WHERE minute < ?`).run(cut);
-      }
-      if (own) this.db.exec("COMMIT");
+        );
+        let newest = "";
+        for (const [minute, h] of minutes) {
+          addMinute.run(minute, h.total, h.e5xx, h.authFailed);
+          if (minute > newest) newest = minute;
+        }
+        // Two hours behind the newest minute written: enough for a sliding hour, and the table stays tiny.
+        if (newest) {
+          const cut = stamp(new Date(new Date(`${newest.replace(" ", "T")}:00Z`).getTime() - 2 * 36e5)).slice(0, 16);
+          this.db.prepare(`DELETE FROM _requests_minutely WHERE minute < ?`).run(cut);
+        }
+      });
     } catch (e) {
       // Counts are best effort: a failed flush must never fail the request that triggered it. Rolled back (a busy db),
-      // they go back to the pending ones and the next flush writes them; inside a caller's transaction nothing is
-      // known about what stays, so they are dropped rather than counted twice.
+      // they go back to the pending ones and the next flush writes them; inside a caller's transaction they are
+      // dropped: that transaction's fate is not known here.
       if (own) {
-        this.db.exec("ROLLBACK");
         this.#pending = pending;
         this.#minutes = minutes;
       }
@@ -93,23 +90,14 @@ export class RequestStats {
   /** The last `hours` hours (current) and the ones before them (previous), plus the current ones per hour. */
   overview(now: Date = new Date(), hours: number = 24): RequestOverview {
     this.flush();
-    const hourOf = (d: Date) => stamp(d).slice(0, 13);
-    const mid = hourOf(new Date(now.getTime() - (hours - 1) * 36e5));
-    const from = hourOf(new Date(now.getTime() - (2 * hours - 1) * 36e5));
-    const rows = this.db.prepare(`SELECT * FROM _requests_hourly WHERE hour >= ? ORDER BY hour`).all(from) as Record<
-      string,
-      unknown
-    >[];
+    const { mid, from } = hourWindow(now, hours);
+    const rows = this.db.prepare(`SELECT * FROM _requests_hourly WHERE hour >= ? ORDER BY hour`)
+      .all(from) as unknown as HourRow[];
     const cur = emptyHour(), prev = emptyHour(), out: RequestHour[] = [];
     for (const r of rows) {
-      const h = emptyHour();
-      merge(h, r);
-      if (String(r.hour) < mid) {
-        merge(prev, r);
-        continue;
-      }
-      merge(cur, r);
-      out.push({ date: `${r.hour}:00:00.000Z`, ...figures(h) });
+      const h = { ...r, hist: histParse(r.hist) };
+      merge(r.hour < mid ? prev : cur, h);
+      if (r.hour >= mid) out.push({ date: `${r.hour}:00:00.000Z`, ...figures(h) });
     }
     const lastHour = this.db.prepare(
       `SELECT COALESCE(SUM(total), 0) AS total, COALESCE(SUM(e5xx), 0) AS e5xx,
@@ -155,19 +143,16 @@ export interface RequestOverview {
   lastHour: { total: number; e5xx: number; authFailed: number };
 }
 
-type Hour = { total: number; e4xx: number; e5xx: number; authFailed: number; hist: Map<number, number> };
+type Hour = { total: number; e4xx: number; e5xx: number; authFailed: number; hist: Hist };
+type HourRow = Omit<Hour, "hist"> & { hour: string; hist: string };
 const emptyHour = (): Hour => ({ total: 0, e4xx: 0, e5xx: 0, authFailed: 0, hist: new Map() });
 
-function merge(h: Hour, r: Record<string, unknown>) {
-  h.total += Number(r.total ?? 0);
-  h.e4xx += Number(r.e4xx ?? 0);
-  h.e5xx += Number(r.e5xx ?? 0);
-  h.authFailed += Number(r.authFailed ?? 0);
-  let hist: Record<string, number> = {};
-  try {
-    hist = JSON.parse(String(r.hist ?? "{}"));
-  } catch { /* a damaged row counts without latency */ }
-  for (const [k, n] of Object.entries(hist)) h.hist.set(Number(k), (h.hist.get(Number(k)) ?? 0) + Number(n));
+function merge(h: Hour, r: Hour) {
+  h.total += r.total;
+  h.e4xx += r.e4xx;
+  h.e5xx += r.e5xx;
+  h.authFailed += r.authFailed;
+  for (const [k, n] of r.hist) histAdd(h.hist, k, n);
 }
 
 function figures(h: Hour): RequestFigures {

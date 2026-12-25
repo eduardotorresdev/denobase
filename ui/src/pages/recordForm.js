@@ -1,8 +1,7 @@
 import { fieldErrors } from "../pb.js";
-import { confirm, copyButton, field, jsonView, modal, page, toast, toastError } from "../ui.js";
+import { confirmDelete, copyButton, field, jsonView, modal, page, toast, toastError } from "../ui.js";
+import { pad } from "../time.js";
 import { groupFields, resolveCollection, typeBadge } from "./records/shared.js";
-
-const SKIP = new Set(["autodate"]);
 
 /** Create/edit/delete a record: route.params.collection, route.params.id ("new" creates). */
 export async function render(route) {
@@ -15,7 +14,7 @@ export async function render(route) {
   const readOnly = col.type === "view";
 
   const fields = (col.fields || []).filter((f) =>
-    !SKIP.has(f.type) && f.name !== "tokenKey" && !(f.name === "id" && !isNew) && f.type !== "password"
+    f.type !== "autodate" && f.name !== "tokenKey" && !(f.name === "id" && !isNew) && f.type !== "password"
   );
 
   const init = {};
@@ -48,11 +47,11 @@ export async function render(route) {
         } else if (f.type === "date") {
           body.append(f.name, v ? new Date(v).toISOString().replace("T", " ") : "");
         } else if (isMulti(f)) {
-          const list = String(v).split(/[\s,]+/).filter(Boolean);
+          const list = words(v);
           if (!list.length) body.append(f.name, "");
           for (const x of list) body.append(f.name, x);
         } else {
-          body.append(f.name, v == null ? "" : String(v));
+          body.append(f.name, String(v));
         }
       }
       for (const [name, list] of Object.entries(state.files)) {
@@ -77,19 +76,19 @@ export async function render(route) {
   }
 
   async function remove() {
-    if (!(await confirm(`Delete record ${original.id}?`, { danger: true, yes: "Delete" }))) return;
-    try {
-      await coll.delete(original.id);
-      toast("Record deleted", "success");
+    if (await confirmDelete(`Delete record ${original.id}?`, () => coll.delete(original.id), "Record deleted")) {
       globalThis.location.hash = back;
-    } catch (err) {
-      toastError(err);
     }
   }
 
+  /** Error text and input class of a field. */
+  const errorOf = (name) => ({
+    err: () => state.errors[name] || "",
+    cls: () => `input${state.errors[name] ? " invalid" : ""}`,
+  });
+
   function input(f) {
-    const err = () => state.errors[f.name] || "";
-    const cls = () => `input${state.errors[f.name] ? " invalid" : ""}`;
+    const { err, cls } = errorOf(f.name);
     const bind = {
       disabled: readOnly,
       value: () => state.data[f.name] ?? "",
@@ -109,19 +108,12 @@ export async function render(route) {
           t.span({ textContent: f.name }),
           t.span({ className: "field-error", textContent: err }),
         );
-      case "number":
-        return field(label, t.input({ ...bind, className: cls, type: "number", step: f.onlyInt ? "1" : "any" }), err);
-      case "email":
-        return field(label, t.input({ ...bind, className: cls, type: "email" }), err);
-      case "url":
-        return field(label, t.input({ ...bind, className: cls, type: "url" }), err);
-      case "date":
-        return field(label, t.input({ ...bind, className: cls, type: "datetime-local", step: "1" }), err);
       case "editor":
-        return wide(field(label, t.textarea({ ...bind, className: "textarea", rows: 6 }), err));
       case "json":
-      case "geoPoint":
-        return wide(field(label, t.textarea({ ...bind, className: "textarea mono", rows: 6 }), err));
+      case "geoPoint": {
+        const className = f.type === "editor" ? "textarea" : "textarea mono";
+        return wide(field(label, t.textarea({ ...bind, className, rows: 6 }), err));
+      }
       case "select":
         if (isMulti(f)) {
           return field(
@@ -166,8 +158,11 @@ export async function render(route) {
         );
       case "file":
         return wide(fileInput(f, label, err));
-      default:
-        return field(label, t.input({ ...bind, className: cls, type: "text" }), err);
+      default: {
+        const type = { number: "number", email: "email", url: "url", date: "datetime-local" }[f.type] || "text";
+        const step = { number: f.onlyInt ? "1" : "any", date: "1" }[f.type];
+        return field(label, t.input({ ...bind, className: cls, type, step }), err);
+      }
     }
   }
 
@@ -177,12 +172,13 @@ export async function render(route) {
       label,
       t.div(
         { className: "stack" },
-        existing.map((fn) =>
-          t.div(
+        existing.map((fn) => {
+          const removed = () => state.removed[f.name]?.includes(fn);
+          return t.div(
             { className: "row" },
             t.a({
-              className: () => state.removed[f.name]?.includes(fn) ? "muted" : "",
-              style: () => state.removed[f.name]?.includes(fn) ? "text-decoration:line-through" : "",
+              className: () => removed() ? "muted" : "",
+              style: () => removed() ? "text-decoration:line-through" : "",
               href: app.pb.files.getURL(original, fn, { token: fileToken }),
               target: "_blank",
               rel: "noopener",
@@ -191,17 +187,15 @@ export async function render(route) {
             readOnly ? null : t.button({
               className: "btn btn-xs btn-ghost",
               type: "button",
-              textContent: () => state.removed[f.name]?.includes(fn) ? "Undo" : "Remove",
+              textContent: () => removed() ? "Undo" : "Remove",
               onclick: () => {
                 const cur = state.removed[f.name] || [];
-                state.removed = {
-                  ...state.removed,
-                  [f.name]: cur.includes(fn) ? cur.filter((x) => x !== fn) : [...cur, fn],
-                };
+                const next = removed() ? cur.filter((x) => x !== fn) : [...cur, fn];
+                state.removed = { ...state.removed, [f.name]: next };
               },
             }),
-          )
-        ),
+          );
+        }),
         readOnly ? null : t.input({
           type: "file",
           className: "input",
@@ -213,9 +207,8 @@ export async function render(route) {
     );
   }
 
-  function relationName(f) {
-    return app.store.collections.find((c) => c.id === f.collectionId)?.name || f.collectionId;
-  }
+  const relation = (f) => app.store.collections.find((c) => c.id === f.collectionId);
+  const relationName = (f) => relation(f)?.name || f.collectionId;
 
   async function pickRelation(f) {
     const target = relationName(f);
@@ -225,11 +218,8 @@ export async function render(route) {
     } catch (err) {
       return toastError(err);
     }
-    const label = (r) => {
-      const c = app.store.collections.find((x) => x.name === target);
-      const pres = c?.fields?.filter((x) => x.presentable).map((x) => r[x.name]).filter(Boolean) || [];
-      return pres.length ? `${r.id} · ${pres.join(" · ")}` : r.id;
-    };
+    const shown = relation(f)?.fields.filter((x) => x.presentable) || [];
+    const label = (r) => [r.id, ...shown.map((x) => r[x.name]).filter(Boolean)].join(" · ");
     modal((close) =>
       items.length
         ? t.div(
@@ -241,7 +231,7 @@ export async function render(route) {
               textContent: label(r),
               onclick: () => {
                 if (isMulti(f)) {
-                  const cur = String(state.data[f.name] || "").split(/[\s,]+/).filter(Boolean);
+                  const cur = words(state.data[f.name]);
                   if (!cur.includes(r.id)) cur.push(r.id);
                   state.data[f.name] = cur.join(",");
                 } else {
@@ -260,54 +250,29 @@ export async function render(route) {
 
   const errorCount = () => Object.keys(state.errors).length;
 
-  function group(g) {
-    return t.section(
+  const card = (title, note, ...inputs) =>
+    t.section(
       { className: "card" },
       t.div(
         { className: "card-head" },
-        t.div({ className: "card-title", style: "margin:0", textContent: g.title }),
-        t.span({
-          className: "muted",
-          style: "font-size:12px",
-          textContent: `${g.fields.length} field${g.fields.length === 1 ? "" : "s"}`,
-        }),
+        t.div({ className: "card-title", style: "margin:0", textContent: title }),
+        note && t.span({ className: "muted", style: "font-size:12px", textContent: note }),
       ),
-      t.div({ className: "form-grid" }, g.fields.map(input)),
+      t.div({ className: "form-grid" }, ...inputs),
     );
-  }
 
-  function authCard() {
-    return t.section(
-      { className: "card" },
-      t.div(
-        { className: "card-head" },
-        t.div({ className: "card-title", style: "margin:0", textContent: "Password" }),
-      ),
-      t.div(
-        { className: "form-grid" },
-        field(
-          isNew ? "password *" : "new password (leave empty to keep)",
-          t.input({
-            className: () => `input${state.errors.password ? " invalid" : ""}`,
-            type: "password",
-            autocomplete: "new-password",
-            value: () => state.password,
-            oninput: (e) => state.password = e.target.value,
-          }),
-          () => state.errors.password || "",
-        ),
-        field(
-          "passwordConfirm",
-          t.input({
-            className: () => `input${state.errors.passwordConfirm ? " invalid" : ""}`,
-            type: "password",
-            autocomplete: "new-password",
-            value: () => state.passwordConfirm,
-            oninput: (e) => state.passwordConfirm = e.target.value,
-          }),
-          () => state.errors.passwordConfirm || "",
-        ),
-      ),
+  function password(name, label) {
+    const { err, cls } = errorOf(name);
+    return field(
+      label,
+      t.input({
+        className: cls,
+        type: "password",
+        autocomplete: "new-password",
+        value: () => state[name],
+        oninput: (e) => state[name] = e.target.value,
+      }),
+      err,
     );
   }
 
@@ -320,8 +285,17 @@ export async function render(route) {
     ],
     t.form(
       { className: "stack", onsubmit: save },
-      groupFields(fields, col.type).map(group),
-      isAuth ? authCard() : null,
+      groupFields(fields, col.type).map(([title, list]) =>
+        card(title, `${list.length} field${list.length === 1 ? "" : "s"}`, list.map(input))
+      ),
+      isAuth
+        ? card(
+          "Password",
+          null,
+          password("password", isNew ? "password *" : "new password (leave empty to keep)"),
+          password("passwordConfirm", "passwordConfirm"),
+        )
+        : null,
       () =>
         errorCount()
           ? t.div({
@@ -360,6 +334,9 @@ function wide(el) {
   return el;
 }
 
+/** Values of a comma or space separated input. */
+const words = (text) => text.split(/[\s,]+/).filter(Boolean);
+
 function isMulti(f) {
   return (f.type === "select" || f.type === "relation" || f.type === "file") && (f.maxSelect || 1) > 1;
 }
@@ -375,10 +352,9 @@ function initial(f, v, isNew) {
     if (!v) return "";
     const d = new Date(String(v).replace(" ", "T"));
     if (isNaN(d)) return "";
-    const p = (n) => String(n).padStart(2, "0");
-    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${
-      p(d.getSeconds())
-    }`;
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${
+      pad(d.getMinutes())
+    }:${pad(d.getSeconds())}`;
   }
   if (Array.isArray(v)) return v.join(",");
   return v == null ? "" : String(v);

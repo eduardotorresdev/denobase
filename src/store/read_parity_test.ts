@@ -262,7 +262,7 @@ Deno.test("present matches the reference for every principal, option set and col
       for (const opts of optionSets) {
         for (const raw of raws) {
           const before = structuredClone(raw);
-          const got = await present(req, c, raw, opts);
+          const got = await present(c, raw, { req, overrideAccess: opts.override, ...opts });
           same(raw, before, `${c.slug} ${raw.id} raw untouched`);
           same(got, await refPresent(req, c, raw, opts), `${c.slug} ${raw.id} as ${who} ${JSON.stringify(opts)}`);
         }
@@ -299,5 +299,5 @@ Deno.test("decoder and present recompile when the collection's fields change", a
   same(sql.decode(c, row), refDecode(c, row), "field pushed in place");
   const req = makeReq(store, null);
   const raw = sql.decode(c, row);
-  same(await present(req, c, raw, {}), await refPresent(req, c, raw, {}), "present after change");
+  same(await present(c, raw, { req }), await refPresent(req, c, raw, {}), "present after change");
 });

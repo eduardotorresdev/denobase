@@ -1,6 +1,6 @@
 /** Cron expression helpers shared by the Crons and Backups pages. */
 
-import { appTimeZone, offsetMinutes } from "./time.js";
+import { appTimeZone, offsetMinutes, pad } from "./time.js";
 
 const MACROS = {
   "@yearly": "0 0 1 1 *",
@@ -27,8 +27,7 @@ const MONTHS = [
   "December",
 ];
 
-const pad = (n) => String(n).padStart(2, "0");
-const isNum = (s) => /^\d+$/.test(s);
+export const isNum = (s) => /^\d+$/.test(s);
 const step = (s) => /^\*\/(\d+)$/.exec(s)?.[1];
 const plural = (n, word) => Number(n) === 1 ? word : `${n} ${word}s`;
 
@@ -43,15 +42,18 @@ function names(spec, table, offset) {
     const r = /^(\d+)-(\d+)$/.exec(p);
     const name = (v) => table[(Number(v) - offset) % table.length];
     if (r) return `${name(r[1])} to ${name(r[2])}`;
-    return isNum(p) ? name(p) : null;
+    return isNum(p) ? name(p) : undefined;
   });
-  return parts.includes(null) || parts.includes(undefined) ? null : list(parts);
+  return parts.includes(undefined) ? null : list(parts);
 }
 
 const DATES = Array.from({ length: 31 }, (_, i) => String(i + 1));
 
 /** Expands a fixed list of numbers ("2", "2,14") or null. */
-const nums = (s) => /^\d+(,\d+)*$/.test(s) ? s.split(",") : null;
+export const nums = (s) => /^\d+(,\d+)*$/.test(s) ? s.split(",") : null;
+
+/** "HH:MM" of every hour and minute pair. */
+export const times = (hours, mins) => hours.flatMap((h) => mins.map((m) => `${pad(h)}:${pad(m)}`));
 
 /**
  * Describes a cron expression in plain English.
@@ -68,8 +70,8 @@ export function humanizeCron(expr) {
   const raw = String(expr ?? "").trim().replace(/\s+/g, " ");
   if (!raw) return "";
   const custom = `Custom: ${raw}`;
-  const parts = (MACROS[raw.toLowerCase()] || raw).split(" ");
-  if (parts.length !== 5) return custom;
+  const parts = expand(raw);
+  if (!parts.length) return custom;
   const [min, hour, dom, mon, dow] = parts;
 
   const days = dow === "*"
@@ -95,7 +97,7 @@ export function humanizeCron(expr) {
   const mins = nums(min);
   const hours = nums(hour);
   if (!mins || !hours || mins.length * hours.length > 8) return custom;
-  const at = list(hours.flatMap((h) => mins.map((m) => `${pad(h)}:${pad(m)}`)));
+  const at = list(times(hours, mins));
   if (dates) return months ? `Yearly on ${months} ${dates} at ${at}` : `Monthly on day ${dates} at ${at}`;
   if (days === "weekdays") return `Weekdays at ${at}${inMonths}`;
   if (days === "weekends") return `Weekends at ${at}${inMonths}`;
@@ -142,23 +144,22 @@ export function fieldSet(spec, min, max) {
   return out;
 }
 
+/** fieldSet of each field, for days of the week up to `lastDow`; [] when it is not 5 fields. */
+export function fieldSets(expr, lastDow) {
+  const bounds = [[0, 59], [0, 23], [1, 31], [1, 12], [0, lastDow]];
+  return expand(expr).map((f, i) => fieldSet(f, ...bounds[i]));
+}
+
 /**
- * Next run of a 5-field cron expression after `from`, matched on the wall clock of `tz` like the server's scheduler
- * (settings.meta.timezone); null if unparsable. The search runs on a Date whose UTC fields are that wall clock.
+ * Next run of a 5-field cron expression after `from`, matched on the wall clock of the app timezone like the server's
+ * scheduler; null if unparsable. The search runs on a Date whose UTC fields are that wall clock.
  */
-export function nextRun(expr, from = new Date(), tz = appTimeZone()) {
-  const raw = String(expr || "").trim();
-  const parts = expand(raw);
-  if (parts.length !== 5) return null;
-  const [mins, hours, doms, mons, dows] = [
-    fieldSet(parts[0], 0, 59),
-    fieldSet(parts[1], 0, 23),
-    fieldSet(parts[2], 1, 31),
-    fieldSet(parts[3], 1, 12),
-    fieldSet(parts[4], 0, 6),
-  ];
-  if (!mins || !hours || !doms || !mons || !dows) return null;
-  if (parts[4].includes("7")) dows.add(0);
+export function nextRun(expr, from = new Date()) {
+  const tz = appTimeZone();
+  const sets = fieldSets(expr, 6);
+  if (!sets.length || sets.includes(null)) return null;
+  const [mins, hours, doms, mons, dows] = sets;
+  if (expand(expr)[4].includes("7")) dows.add(0);
   const d = new Date(from.getTime() + offsetMinutes(tz, from) * 60000);
   d.setUTCSeconds(0, 0);
   d.setUTCMinutes(d.getUTCMinutes() + 1);
@@ -189,18 +190,11 @@ export function nextRun(expr, from = new Date(), tz = appTimeZone()) {
   return null;
 }
 
-/**
- * Next `count` runs of a cron expression after `from`, in the app timezone (see nextRun).
- * @param {string} expr cron expression
- * @param {number} [count]
- * @param {Date} [from]
- * @param {string} [tz] IANA timezone (defaults to the app timezone)
- * @returns {Date[]} empty when unparsable
- */
-export function nextRuns(expr, count = 3, from = new Date(), tz = appTimeZone()) {
+/** Next `count` runs of a cron expression, in the app timezone (see nextRun); empty when unparsable. */
+export function nextRuns(expr, count) {
   const out = [];
-  let d = from;
-  while (out.length < count && (d = nextRun(expr, d, tz))) out.push(d);
+  let d = new Date();
+  while (out.length < count && (d = nextRun(expr, d))) out.push(d);
   return out;
 }
 

@@ -1,14 +1,19 @@
-import { errMessage, fieldErrors } from "../pb.js";
+import { fieldErrors } from "../pb.js";
 import {
-  confirm,
+  confirmDelete,
+  dialogActions,
   empty,
-  errorState,
+  errMessage,
   field,
   formatBytes,
   formattedDate,
-  loading,
+  loaded,
+  loadInto,
   modal,
   page,
+  stepper,
+  switchButton,
+  table,
   toast,
   toastError,
 } from "../ui.js";
@@ -20,18 +25,11 @@ import { storageEditor, storageIcon } from "../s3connect.js";
 export function render(_route) {
   const data = store({ items: [], loading: true, error: null, busy: "" });
 
-  async function load() {
-    data.loading = true;
-    data.error = null;
-    try {
+  const load = () =>
+    loadInto(data, async () => {
       const items = await app.pb.backups.getFullList();
       data.items = items.sort((a, b) => String(b.modified).localeCompare(String(a.modified)));
-    } catch (err) {
-      if (!err?.isAbort) data.error = err;
-    } finally {
-      data.loading = false;
-    }
-  }
+    });
 
   function openCreate() {
     const f = store({ name: "", error: "", busy: false });
@@ -67,17 +65,7 @@ export function render(_route) {
           }),
           () => f.error,
         ),
-        t.div(
-          { className: "row" },
-          t.span({ className: "spacer" }),
-          t.button({ type: "button", className: "btn btn-ghost", textContent: "Cancel", onclick: close }),
-          t.button({
-            type: "submit",
-            className: "btn btn-primary",
-            disabled: () => f.busy,
-            textContent: () => f.busy ? "Creating..." : "Create backup",
-          }),
-        ),
+        dialogActions(close, f, "Create backup", "Creating..."),
       ), { title: "Create backup", size: "sm" });
   }
 
@@ -103,9 +91,7 @@ export function render(_route) {
   async function download(key) {
     try {
       const token = await app.pb.files.getToken();
-      const a = document.createElement("a");
-      a.href = app.pb.backups.getDownloadURL(token, key);
-      a.download = key;
+      const a = t.a({ href: app.pb.backups.getDownloadURL(token, key), download: key });
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -160,59 +146,12 @@ export function render(_route) {
   }
 
   async function remove(key) {
-    if (!(await confirm(`Delete backup "${key}"?`, { danger: true, yes: "Delete" }))) return;
-    try {
-      await app.pb.backups.delete(key);
-      toast("Backup deleted.", "success");
-      load();
-    } catch (err) {
-      toastError(err);
-    }
+    if (await confirmDelete(`Delete backup "${key}"?`, () => app.pb.backups.delete(key), "Backup deleted.")) load();
   }
 
   load();
 
   const fileInput = t.input({ type: "file", accept: ".zip,application/zip", hidden: true, onchange: upload });
-
-  function table() {
-    return t.div(
-      { className: "table-wrap" },
-      t.table(
-        { className: "table" },
-        t.thead(
-          {},
-          t.tr(
-            {},
-            t.th({ textContent: "Name" }),
-            t.th({ textContent: "Size" }),
-            t.th({ textContent: "Date" }),
-            t.th({}),
-          ),
-        ),
-        t.tbody(
-          {},
-          data.items.map((b) =>
-            t.tr(
-              { rid: b.key },
-              t.td({ className: "mono", textContent: b.key }),
-              t.td({ className: "muted", textContent: formatBytes(b.size) }),
-              t.td({}, formattedDate(b.modified)),
-              t.td(
-                { className: "actions" },
-                t.button({
-                  className: "btn btn-xs btn-ghost",
-                  textContent: "Download",
-                  onclick: () => download(b.key),
-                }),
-                t.button({ className: "btn btn-xs btn-ghost", textContent: "Restore", onclick: () => restore(b.key) }),
-                t.button({ className: "btn btn-xs btn-danger", textContent: "Delete", onclick: () => remove(b.key) }),
-              ),
-            )
-          ),
-        ),
-      ),
-    );
-  }
 
   const settings = () => app.store.settings?.backups || {};
   const CLOCK =
@@ -274,13 +213,7 @@ export function render(_route) {
         { className: "form auto-backup-form", onsubmit: (e) => (e.preventDefault(), !f.busy && save(close)) },
         t.label(
           { className: "field field-check" },
-          t.button({
-            type: "button",
-            role: "switch",
-            className: "switch",
-            ariaChecked: () => String(f.enabled),
-            onclick: () => f.enabled = !f.enabled,
-          }, t.span({ className: "switch-knob" })),
+          switchButton(() => f.enabled, () => f.enabled = !f.enabled),
           t.span({ className: "field-label", textContent: "Enable automatic backups" }),
         ),
         t.div(
@@ -289,38 +222,7 @@ export function render(_route) {
         ),
         field(
           "Max backups to keep",
-          t.div(
-            { className: "stepper" },
-            t.button({
-              type: "button",
-              className: "stepper-btn",
-              ariaLabel: "Decrease by 1",
-              textContent: "\u2212",
-              disabled: () => off() || f.keep <= 1,
-              onclick: () => f.keep = Math.max(1, f.keep - 1),
-            }),
-            t.input({
-              className: "input stepper-input",
-              type: "number",
-              inputMode: "numeric",
-              min: 1,
-              step: 1,
-              disabled: off,
-              value: () => String(f.keep),
-              oninput: (e) => {
-                const v = Number(e.target.value);
-                if (Number.isFinite(v) && e.target.value !== "") f.keep = Math.max(1, Math.trunc(v));
-              },
-            }),
-            t.button({
-              type: "button",
-              className: "stepper-btn",
-              ariaLabel: "Increase by 1",
-              textContent: "+",
-              disabled: off,
-              onclick: () => f.keep += 1,
-            }),
-          ),
+          stepper({ value: () => f.keep, set: (v) => f.keep = v, step: 1, min: 1, off }),
         ),
         field(
           "Storage",
@@ -336,17 +238,7 @@ export function render(_route) {
           ),
         ),
         () => f.error ? t.div({ className: "alert alert-danger", textContent: f.error }) : null,
-        t.div(
-          { className: "row" },
-          t.span({ className: "spacer" }),
-          t.button({ type: "button", className: "btn btn-ghost", textContent: "Cancel", onclick: close }),
-          t.button({
-            type: "submit",
-            className: "btn btn-primary",
-            disabled: () => f.busy,
-            textContent: () => f.busy ? "Saving..." : "Save",
-          }),
-        ),
+        dialogActions(close, f, "Save", "Saving..."),
       ), { title: "Automatic backups", size: "sm" });
   }
 
@@ -421,17 +313,7 @@ export function render(_route) {
           className: "muted",
           textContent: "Existing backups are not moved: the list shows the backups of the selected storage.",
         }),
-        t.div(
-          { className: "row" },
-          t.span({ className: "spacer" }),
-          t.button({ type: "button", className: "btn btn-ghost", textContent: "Cancel", onclick: close }),
-          t.button({
-            type: "submit",
-            className: "btn btn-primary",
-            disabled: () => f.busy || !dirty(),
-            textContent: () => f.busy ? "Saving..." : "Save",
-          }),
-        ),
+        dialogActions(close, f, "Save", "Saving...", { disabled: () => f.busy || !dirty() }),
       ), { title: "Backup storage", size: "md" });
   }
 
@@ -450,16 +332,35 @@ export function render(_route) {
       }),
       t.button({ className: "btn btn-sm btn-primary", textContent: "Create backup", onclick: openCreate }),
     ],
-    t.div({ className: "stack" }, () => {
-      if (data.loading) return loading();
-      if (data.error) return errorState(data.error, load);
-      if (!data.items.length) {
-        return empty(
-          "No backups yet.",
-          t.button({ className: "btn btn-sm btn-primary", textContent: "Create backup", onclick: openCreate }),
+    t.div({ className: "stack" }, () =>
+      loaded(data, load, () => {
+        if (!data.items.length) {
+          return empty(
+            "No backups yet.",
+            t.button({ className: "btn btn-sm btn-primary", textContent: "Create backup", onclick: openCreate }),
+          );
+        }
+        return table(
+          ["Name", "Size", "Date", {}],
+          data.items.map((b) =>
+            t.tr(
+              { rid: b.key },
+              t.td({ className: "mono", textContent: b.key }),
+              t.td({ className: "muted", textContent: formatBytes(b.size) }),
+              t.td({}, formattedDate(b.modified)),
+              t.td(
+                { className: "actions" },
+                t.button({
+                  className: "btn btn-xs btn-ghost",
+                  textContent: "Download",
+                  onclick: () => download(b.key),
+                }),
+                t.button({ className: "btn btn-xs btn-ghost", textContent: "Restore", onclick: () => restore(b.key) }),
+                t.button({ className: "btn btn-xs btn-danger", textContent: "Delete", onclick: () => remove(b.key) }),
+              ),
+            )
+          ),
         );
-      }
-      return table();
-    }),
+      })),
   );
 }

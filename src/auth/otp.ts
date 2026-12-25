@@ -1,3 +1,4 @@
+import { encodeHex } from "@std/encoding/hex";
 import type { DatabaseSync } from "node:sqlite";
 import { isAuthCollection } from "../core/registry.ts";
 import { type Mailer, sendInBackground } from "./mailer.ts";
@@ -20,10 +21,7 @@ export function ensureOtpTable(db: DatabaseSync): void {
     attempts INTEGER NOT NULL DEFAULT 0, expires INTEGER NOT NULL, created TEXT NOT NULL)`);
 }
 
-async function sha256(s: string): Promise<string> {
-  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
-  return Array.from(new Uint8Array(d), (x) => x.toString(16).padStart(2, "0")).join("");
-}
+const sha256 = async (s: string) => encodeHex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
 
 function randomCode(): string {
   const b = crypto.getRandomValues(new Uint32Array(OTP_LENGTH));
@@ -100,7 +98,7 @@ export async function verifyOtp(db: DatabaseSync, collection: string, otpId: str
     db.prepare(`DELETE FROM _otps WHERE id = ?`).run(otpId);
     throw fail();
   }
-  if ((await sha256(otpId + String(code))) !== otp.codeHash) throw fail();
+  if (await sha256(otpId + String(code)) !== otp.codeHash) throw fail();
   // Another request may have consumed it while hashing; only the one that deletes it logs in.
   if (Number(db.prepare(`DELETE FROM _otps WHERE id = ?`).run(otpId).changes) === 0) throw fail();
   const row = db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(otp.recordId) as

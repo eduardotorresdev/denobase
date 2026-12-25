@@ -1,3 +1,5 @@
+import type { Span } from "./span.ts";
+
 /** W3C traceparent (version 00): `00-<32 hex trace>-<16 hex span>-<2 hex flags>`. */
 export interface SpanContext {
   traceId: string;
@@ -25,8 +27,6 @@ export function formatTraceparent(ctx: SpanContext): string {
   return `00-${ctx.traceId}-${ctx.spanId}-${ctx.sampled === false ? "00" : "01"}`;
 }
 
-/** Sets traceparent on outgoing headers so the callee joins this trace. */
-export function injectHeaders(headers: Headers, ctx: SpanContext | null): Headers {
-  if (ctx) headers.set("traceparent", formatTraceparent(ctx));
-  return headers;
-}
+/** What makes the callee's work a child of span. */
+export const traceparentOf = (span: Span): string =>
+  formatTraceparent({ traceId: span.traceId, spanId: span.id, sampled: span.sampled });

@@ -3,10 +3,10 @@
  * (repeat → only the controls for that choice). Crons the controls can't express open in "Custom",
  * the only place a cron is typed. The value stays a 5-field cron for storage.
  */
-import { expand, fieldSet, humanizeCron, nextRuns } from "./cron.js";
-import { appTimeZone, formatDateTime, offsetLabel } from "./time.js";
+import { expand, fieldSet, fieldSets, humanizeCron, isNum, nextRuns, nums, times } from "./cron.js";
+import { appTimeZone, formatDateTime, offsetLabel, pad } from "./time.js";
 
-export const MODES = [
+const MODES = [
   ["minutes", "Every few minutes"],
   ["hourly", "Every hour"],
   ["daily", "Every day"],
@@ -20,9 +20,9 @@ const WEEKDAYS = [[1, "Mon"], [2, "Tue"], [3, "Wed"], [4, "Thu"], [5, "Fri"], [6
 const ON = [["all", "Every day"], ["weekdays", "Weekdays"], ["weekends", "Weekends"], ["specific", "Specific days"]];
 const ON_DOW = { all: "*", weekdays: "1-5", weekends: "0,6" };
 
-const pad = (n) => String(n).padStart(2, "0");
 const range = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
-const isNum = (s) => /^\d+$/.test(s);
+/** The hours (0) or minutes (1) of "HH:MM" times. */
+const part = (list, i) => list.map((x) => Number(x.split(":")[i]));
 
 /** Cron field for a list of numbers: runs of 3+ become "a-b". */
 function compact(values) {
@@ -40,23 +40,8 @@ function compact(values) {
 
 /** True when `cron` is a valid 5-field expression (or macro). */
 export function isValidCron(cron) {
-  const p = expand(cron);
-  const bounds = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]];
-  return p.length === 5 && p.every((f, i) => fieldSet(f, ...bounds[i]) !== null);
-}
-
-/** Default controls state. */
-export function defaultState() {
-  return {
-    mode: "daily",
-    every: 15,
-    minute: 0,
-    times: ["02:00"],
-    on: "all",
-    weekdays: [1],
-    day: 1,
-    custom: "",
-  };
+  const sets = fieldSets(cron, 7);
+  return sets.length > 0 && !sets.includes(null);
 }
 
 /** Maps a day-of-week field onto the "On" select; null when it isn't a plain list of days. */
@@ -67,19 +52,13 @@ function parseOn(dow) {
   return set ? { on: "specific", weekdays: [...set] } : null;
 }
 
-/**
- * Maps a cron expression onto the controls; anything else opens in "custom" with the expression.
- * @param {string} cron
- * @returns {ReturnType<typeof defaultState>}
- */
-export function parseCron(cron) {
-  const s = defaultState();
-  const raw = String(cron ?? "").trim();
-  if (!raw) return s;
-  const p = expand(raw);
+/** Maps a cron expression onto the controls; anything else opens in "custom" with the expression. */
+function parseCron(cron) {
+  const s = { mode: "daily", every: 15, minute: 0, times: ["02:00"], on: "all", weekdays: [1], day: 1, custom: "" };
+  const raw = cron.trim();
   const custom = { ...s, mode: "custom", custom: raw };
-  if (!p.length || !isValidCron(raw)) return custom;
-  const [mi, ho, dm, mo, dw] = p;
+  if (!isValidCron(raw)) return custom;
+  const [mi, ho, dm, mo, dw] = expand(raw);
   if (mo !== "*") return custom;
   const on = parseOn(dw);
   if (dm === "*" && on) {
@@ -87,27 +66,24 @@ export function parseCron(cron) {
     if (ho === "*" && MINUTE_STEPS.includes(every)) return { ...s, ...on, mode: "minutes", every };
     if (ho === "*" && isNum(mi)) return { ...s, ...on, mode: "hourly", minute: Number(mi) };
   }
-  const mins = /^\d+(,\d+)*$/.test(mi) ? mi.split(",").map(Number) : null;
-  const hours = /^\d+(,\d+)*$/.test(ho) ? ho.split(",").map(Number) : null;
-  if (!mins || !hours) return custom;
-  const times = hours.flatMap((h) => mins.map((m) => `${pad(h)}:${pad(m)}`));
-  if (dm === "*" && on && (on.on !== "specific" || times.length > 1)) return { ...s, ...on, mode: "daily", times };
-  if (times.length > 1) return custom;
-  if (dm === "*" && on) return { ...s, mode: "weekly", times, weekdays: on.weekdays };
-  if (isNum(dm) && dw === "*") return { ...s, mode: "monthly", times, day: Number(dm) };
+  if (!nums(mi) || !nums(ho)) return custom;
+  const at = times(nums(ho).map(Number), nums(mi).map(Number));
+  if (dm === "*" && on && (on.on !== "specific" || at.length > 1)) return { ...s, ...on, mode: "daily", times: at };
+  if (at.length > 1) return custom;
+  if (dm === "*" && on) return { ...s, mode: "weekly", times: at, weekdays: on.weekdays };
+  if (isNum(dm) && dw === "*") return { ...s, mode: "monthly", times: at, day: Number(dm) };
   return custom;
 }
 
 /** Builds the cron expression for a controls state. */
-export function buildCron(s) {
+function buildCron(s) {
   if (s.mode === "custom") return s.custom.trim();
   const days = (list) => list.length === 7 ? "*" : compact(list.length ? list : [1]);
   const dow = s.on === "specific" ? days(s.weekdays) : ON_DOW[s.on];
   if (s.mode === "minutes") return `*/${s.every} * * * ${dow}`;
   if (s.mode === "hourly") return `${s.minute} * * * ${dow}`;
-  const times = s.mode === "daily" ? s.times : s.times.slice(0, 1);
-  const min = compact(times.map((t) => Number(t.split(":")[1])));
-  const hour = compact(times.map((t) => Number(t.split(":")[0])));
+  const at = s.mode === "daily" ? s.times : s.times.slice(0, 1);
+  const min = compact(part(at, 1)), hour = compact(part(at, 0));
   if (s.mode === "daily") return `${min} ${hour} * * ${dow}`;
   if (s.mode === "weekly") return `${min} ${hour} * * ${days(s.weekdays)}`;
   return `${min} ${hour} ${s.day} * *`;
@@ -128,10 +104,10 @@ const tzLabel = () => offsetLabel(appTimeZone());
 
 /**
  * Schedule field: progressive human controls over a cron expression.
- * @param {{value?: string, onChange?: (cron: string) => void, disabled?: () => boolean}} opts
+ * @param {{value: string, onChange: (cron: string) => void, disabled: () => boolean}} opts
  * @returns {HTMLElement}
  */
-export function scheduleField({ value = "", onChange = () => {}, disabled = () => false } = {}) {
+export function scheduleField({ value, onChange, disabled }) {
   const s = store({ ...parseCron(value), newTime: "12:00" });
   const cron = () => buildCron(s);
   const set = (patch) => {
@@ -185,14 +161,10 @@ export function scheduleField({ value = "", onChange = () => {}, disabled = () =
     );
 
   /** True when the times mix hours and minutes, so cron also runs at the other pairs. */
-  const mixed = () => {
-    const hs = new Set(s.times.map((x) => x.split(":")[0])), ms = new Set(s.times.map((x) => x.split(":")[1]));
-    return hs.size * ms.size > new Set(s.times).size;
-  };
+  const mixed = () => new Set(part(s.times, 0)).size * new Set(part(s.times, 1)).size > new Set(s.times).size;
 
   function dailyTimes() {
-    return t.div(
-      { className: "sched-row" },
+    return row(
       text("at"),
       () =>
         s.times.map((tm, i) =>

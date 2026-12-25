@@ -1,7 +1,8 @@
 import type { Context, MiddlewareHandler } from "hono";
-import type { AppEnv } from "./app.ts";
-import type { AuthUser } from "../core/types.ts";
+import type { AppEnv, Ctx } from "./app.ts";
+import type { AuthUser, CollectionConfig } from "../core/types.ts";
 import { forbidden, unauthorized } from "../core/errors.ts";
+import { getCollection } from "../core/registry.ts";
 
 /** PB RequireSuperuserAuth: 401 without auth, 403 for any other auth collection. */
 export function requireSuperuser(c: Context<AppEnv>): AuthUser {
@@ -11,6 +12,15 @@ export function requireSuperuser(c: Context<AppEnv>): AuthUser {
     throw forbidden("The authorized record is not allowed to perform this action.");
   }
   return user;
+}
+
+/** The collection a URL names, for the routes that answer their own error when there is none. */
+export function findCollection(ctx: Ctx, name: string): CollectionConfig | undefined {
+  try {
+    return getCollection(name, ctx.collections);
+  } catch {
+    return undefined;
+  }
 }
 
 /** requireSuperuser as route middleware. */

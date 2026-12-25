@@ -9,7 +9,20 @@ export function dataDirOf(path: string): string | null {
   return path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : null;
 }
 
-export function openFileDb(path = Deno.env.get("DB_PATH") ?? DEFAULT_DB): DatabaseSync {
+/** A command's db (--db, DB_PATH or pb_data) and its dir: `own` when there is one, `dir` to put files beside it. */
+export function dbPlace(flag?: string) {
+  const path = flag ?? Deno.env.get("DB_PATH") ?? DEFAULT_DB;
+  const own = dataDirOf(path) ?? undefined;
+  return { path, own, dir: own ?? "." };
+}
+
+/** Runs fn on SIGINT and SIGTERM (Windows only has the first). */
+export function onStop(fn: () => void): void {
+  Deno.addSignalListener("SIGINT", fn);
+  if (Deno.build.os !== "windows") Deno.addSignalListener("SIGTERM", fn);
+}
+
+export function openFileDb(path = dbPlace().path): DatabaseSync {
   const dir = dataDirOf(path);
   if (dir) Deno.mkdirSync(dir, { recursive: true });
   return openDb(path);

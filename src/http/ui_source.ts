@@ -1,3 +1,4 @@
+import { decodeBase64 } from "@std/encoding/base64";
 import { UI_ASSETS } from "./ui_assets.ts";
 
 /** Content types of the files the admin UI and the OAuth pages serve. */
@@ -56,7 +57,7 @@ export const embeddedUi: UiSource = {
     if (!entry) return Promise.resolve(null);
     let data = decoded.get(path);
     if (!data) {
-      data = Uint8Array.from(atob(entry.data), (c) => c.charCodeAt(0));
+      data = decodeBase64(entry.data);
       decoded.set(path, data);
     }
     return Promise.resolve({ type: entry.type, data });

@@ -2,12 +2,13 @@ import {
   badge,
   confirm,
   empty,
-  errorState,
   formatDate,
-  loading,
+  loaded,
+  loadInto,
   onUnmount,
   page,
   pager,
+  table,
   toast,
   toastError,
 } from "../ui.js";
@@ -21,8 +22,7 @@ const STATE_KIND = {
 };
 const STATUS_KIND = { queued: "neutral", sent: "info", delivered: "accent", read: "success", failed: "danger" };
 
-const api = (path, opts = {}) =>
-  app.pb.send(`/api/notifications${path}`, { ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined });
+const api = (path, opts) => app.pb.send(`/api/notifications${path}`, opts);
 
 /** Providers (enable, WhatsApp pairing, logout, groups) and the send log with retry (/api/notifications). */
 export function render(_route) {
@@ -48,17 +48,7 @@ export function render(_route) {
     data.log = await api(`?${q}`);
   }
 
-  async function load() {
-    data.loading = true;
-    data.error = null;
-    try {
-      await Promise.all([loadProviders(), loadLog()]);
-    } catch (err) {
-      if (!err?.isAbort) data.error = err;
-    } finally {
-      data.loading = false;
-    }
-  }
+  const load = () => loadInto(data, () => Promise.all([loadProviders(), loadLog()]));
 
   async function act(fn, ok) {
     data.busy = true;
@@ -73,14 +63,15 @@ export function render(_route) {
     }
   }
 
-  const toggle = (p) => act(() => api(`/providers/${p.id}`, { method: "PATCH", body: { enabled: !p.enabled } }), null);
+  const toggle = (p) => act(() => api(`/providers/${p.id}`, { method: "PATCH", body: { enabled: !p.enabled } }));
   const logout = async () => {
-    if (
-      !(await confirm("Unlink this WhatsApp number? Pairing again needs the phone.", { danger: true, yes: "Logout" }))
-    ) return;
-    await act(() => api("/whatsapp/logout", { method: "POST" }), "WhatsApp session removed.");
+    const ok = await confirm("Unlink this WhatsApp number? Pairing again needs the phone.", {
+      danger: true,
+      yes: "Logout",
+    });
+    if (ok) await act(() => api("/whatsapp/logout", { method: "POST" }), "WhatsApp session removed.");
   };
-  const groups = () => act(async () => data.groups = await api("/whatsapp/groups"), null);
+  const groups = () => act(async () => data.groups = await api("/whatsapp/groups"));
   const retry = (id) =>
     act(async () => {
       await api(`/${id}/retry`, { method: "POST" });
@@ -178,67 +169,35 @@ export function render(_route) {
   const el = page(
     "Notifications",
     t.button({ className: "btn btn-sm btn-ghost", textContent: "Refresh", onclick: load }),
-    () => {
-      if (data.loading) return loading();
-      if (data.error) return errorState(data.error, load);
-      if (!data.providers.length) return empty("No notification provider registered.");
-      return t.div(
-        {},
-        whatsappCard(),
-        t.div(
-          { className: "table-wrap" },
-          t.table(
-            { className: "table" },
-            t.thead(
-              {},
-              t.tr(
-                {},
-                t.th({ textContent: "Provider" }),
-                t.th({ textContent: "Channels" }),
-                t.th({ textContent: "State" }),
-                t.th({}),
-              ),
-            ),
-            t.tbody({}, data.providers.map(providerRow)),
-          ),
-        ),
-        t.div(
-          { className: "page-actions" },
-          t.strong({ textContent: "Send log" }),
-          t.select(
-            {
-              value: () => data.status,
-              onchange: (e) => {
-                data.status = e.target.value;
-                loadLog(1).catch(toastError);
+    () =>
+      loaded(data, load, () => {
+        if (!data.providers.length) return empty("No notification provider registered.");
+        return t.div(
+          {},
+          whatsappCard(),
+          table(["Provider", "Channels", "State", {}], data.providers.map(providerRow)),
+          t.div(
+            { className: "page-actions" },
+            t.strong({ textContent: "Send log" }),
+            t.select(
+              {
+                value: () => data.status,
+                onchange: (e) => {
+                  data.status = e.target.value;
+                  loadLog(1).catch(toastError);
+                },
               },
-            },
-            ["", "queued", "sent", "delivered", "read", "failed"].map((s) =>
-              t.option({ value: s, textContent: s || "All statuses" })
+              ["", "queued", "sent", "delivered", "read", "failed"].map((s) =>
+                t.option({ value: s, textContent: s || "All statuses" })
+              ),
             ),
           ),
-        ),
-        data.log.items.length
-          ? t.div(
-            { className: "table-wrap" },
-            t.table(
-              { className: "table" },
-              t.thead(
-                {},
-                t.tr(
-                  {},
-                  ["Created", "Provider", "To", "Message", "Status", "Attempts", ""].map((h) =>
-                    t.th({ textContent: h })
-                  ),
-                ),
-              ),
-              t.tbody({}, data.log.items.map(logRow)),
-            ),
-          )
-          : empty("Nothing sent yet."),
-        pager(data.log, (p) => loadLog(p).catch(toastError)),
-      );
-    },
+          data.log.items.length
+            ? table(["Created", "Provider", "To", "Message", "Status", "Attempts", {}], data.log.items.map(logRow))
+            : empty("Nothing sent yet."),
+          pager(data.log, (p) => loadLog(p).catch(toastError)),
+        );
+      }),
   );
   return onUnmount(el, () => clearInterval(timer));
 }

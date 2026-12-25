@@ -1,3 +1,4 @@
+import { jobDefaults } from "./table.ts";
 import { SCHEDULER_SERVICE } from "./scheduler.ts";
 import { hostname } from "node:os";
 import { dbPath } from "../workers/mod.ts";
@@ -41,10 +42,7 @@ export function nodeId(kind: string): string {
 export async function startServeQueue(app: App, o: ServeQueueOptions = {}): Promise<{ stop(): Promise<void> }> {
   const data = dbPath(app.db), aux = dbPath(app.logs.db);
   if (!data || !aux) throw new Error("the queue runtime needs file dbs");
-  const concurrency = {
-    normal: o.concurrency?.normal ?? DEFAULT_CONCURRENCY.normal,
-    heavy: o.concurrency?.heavy ?? DEFAULT_CONCURRENCY.heavy,
-  };
+  const { normal = DEFAULT_CONCURRENCY.normal, heavy = DEFAULT_CONCURRENCY.heavy } = o.concurrency ?? {};
   let launch: ReturnType<typeof resolveLaunch> | { error: string };
   try {
     launch = resolveLaunch(app.setup, o.executorFlags);
@@ -56,32 +54,23 @@ export async function startServeQueue(app: App, o: ServeQueueOptions = {}): Prom
   app.queue.nodeId = id;
   // The scheduler is a long service of this serve (§18), a client of the queue: while it runs, the supervisor
   // thread's minute tick enqueues the due schedules. Every serve runs one (lastSlot keeps a slot enqueued once).
-  let scheduling = false;
   let schedulerCrashed: ((why: string) => void) | undefined;
   const worker = new Worker(new URL("./supervisor_thread.ts", import.meta.url), { type: "module" });
   const post = (m: ToSupervisorThread) => worker.postMessage(m);
   const state = (): SupervisorState => ({
-    scheduling,
+    scheduling: !!schedulerCrashed,
     schedules: app.queue.schedules(),
     timezone: app.settings.meta.timezone || "UTC",
     defs: Object.fromEntries(
-      app.queue.definitions().map((d) => [d.name, {
-        queue: d.opts.queue,
-        maxAttempts: d.opts.maxAttempts,
-        backoffMs: d.opts.backoffMs,
-        leaseMs: d.opts.leaseMs,
-        timeoutMs: d.opts.timeoutMs,
-      }]),
+      app.queue.definitions().map((d) => [d.name, jobDefaults(d.opts)]),
     ),
   });
-  let started!: () => void;
-  const ready = new Promise<void>((r) => (started = r));
-  let stopped!: () => void;
-  const done = new Promise<void>((r) => (stopped = r));
+  const started = Promise.withResolvers<void>();
+  const stopped = Promise.withResolvers<void>();
   worker.onmessage = (e: MessageEvent<FromSupervisorThread>) => {
     const m = e.data;
-    if (m.t === "started") started();
-    else if (m.t === "stopped") stopped();
+    if (m.t === "started") started.resolve();
+    else if (m.t === "stopped") stopped.resolve();
     else if (m.t === "restoring") o.onRestoring?.(m.why);
     else if (m.t === "schedulerError") schedulerCrashed?.(m.error);
     else if (m.t === "events") {
@@ -111,22 +100,20 @@ export async function startServeQueue(app: App, o: ServeQueueOptions = {}): Prom
       storageDir: o.storageDir,
       dataDir: o.dataDir,
       setup: app.setup,
-      concurrency,
+      concurrency: { normal, heavy },
       launch,
     },
     state: state(),
   });
   // Settings may change the timezone: the thread reads it from the state it is sent.
   const tz = setInterval(() => post({ t: "state", state: { timezone: app.settings.meta.timezone || "UTC" } }), 60_000);
-  await ready;
+  await started.promise;
   await app.services.provide(SCHEDULER_SERVICE, {
     start: (ctx) => {
-      scheduling = true;
       schedulerCrashed = (why) => ctx.crashed(new Error(why));
       post({ t: "state", state: { scheduling: true } });
     },
     stop: () => {
-      scheduling = false;
       schedulerCrashed = undefined;
       post({ t: "state", state: { scheduling: false } });
     },
@@ -138,7 +125,7 @@ export async function startServeQueue(app: App, o: ServeQueueOptions = {}): Prom
       for (const off of offs) off();
       const grace = stopGraceMs(10_000);
       post({ t: "stop", graceMs: grace });
-      await Promise.race([done, new Promise((r) => setTimeout(r, grace + 5_000))]);
+      await Promise.race([stopped.promise, new Promise((r) => setTimeout(r, grace + 5_000))]);
       worker.terminate();
     },
   };

@@ -1,4 +1,5 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, SQLInputValue } from "node:sqlite";
+import type { OAuthGrant, OAuthRequest, OAuthSession } from "./types.ts";
 
 /** Days an unused dynamically registered client is kept. */
 export const DCR_UNUSED_DAYS = 30;
@@ -65,11 +66,10 @@ const tableExists = (db: DatabaseSync, name: string) =>
  */
 export function cleanupOAuth(db: DatabaseSync, now: number = Date.now()): void {
   if (!tableExists(db, "_oauth_grants")) return;
-  db.prepare(`DELETE FROM _oauth_requests WHERE expires < ?`).run(now);
   // Used codes linger until they expire so a replay inside the window still revokes the grant.
-  db.prepare(`DELETE FROM _oauth_codes WHERE expires < ?`).run(now);
-  db.prepare(`DELETE FROM _oauth_sessions WHERE expires < ?`).run(now);
-  db.prepare(`DELETE FROM _oauth_refresh_tokens WHERE expires < ?`).run(now);
+  for (const t of ["requests", "codes", "sessions", "refresh_tokens"]) {
+    db.prepare(`DELETE FROM _oauth_${t} WHERE expires < ?`).run(now);
+  }
   const month = new Date(now - 30 * 86_400_000).toISOString();
   const revoked = db.prepare(`SELECT id FROM _oauth_grants WHERE revokedAt IS NOT NULL AND revokedAt < ?`).all(month);
   for (const g of revoked as { id: string }[]) deleteGrant(db, g.id);
@@ -87,10 +87,16 @@ export function cleanupOAuth(db: DatabaseSync, now: number = Date.now()): void {
   }
 }
 
+/** One row, by column. Table and columns are this module's own names, never input: only the values are bound. */
+export function insert(db: DatabaseSync, table: string, row: object, verb = "INSERT"): void {
+  const cols = Object.keys(row);
+  db.prepare(`${verb} INTO ${table} (${cols}) VALUES (${cols.map(() => "?")})`)
+    .run(...Object.values(row) as SQLInputValue[]);
+}
+
 /** A grant and everything issued under it. */
 export function deleteGrant(db: DatabaseSync, id: string): void {
-  db.prepare(`DELETE FROM _oauth_refresh_tokens WHERE grantId = ?`).run(id);
-  db.prepare(`DELETE FROM _oauth_codes WHERE grantId = ?`).run(id);
+  revokeGrant(db, id);
   db.prepare(`DELETE FROM _oauth_grants WHERE id = ?`).run(id);
 }
 
@@ -101,15 +107,19 @@ export function revokeGrant(db: DatabaseSync, id: string, now = new Date()): voi
   db.prepare(`DELETE FROM _oauth_codes WHERE grantId = ?`).run(id);
 }
 
-/** Whether an access token's gid still names a live grant (the /api/mcp check: one primary-key SELECT). */
-export function grantActive(db: DatabaseSync, id: string): boolean {
+/** What this user granted this client for this resource, revoked or not. */
+export const grantOf = (db: DatabaseSync, t: OAuthRequest, s: OAuthSession): OAuthGrant | undefined =>
+  db.prepare(`SELECT * FROM _oauth_grants WHERE clientId = ? AND collection = ? AND recordId = ? AND resource = ?`)
+    .get(t.clientId, s.collection, s.recordId, t.resource) as OAuthGrant | undefined;
+
+/** The grant an access token's gid names, while it is live (the /api/mcp check: one primary-key SELECT). */
+export function liveGrant(db: DatabaseSync, id: string): OAuthGrant | undefined {
   try {
-    const row = db.prepare(`SELECT revokedAt FROM _oauth_grants WHERE id = ?`).get(id) as
-      | { revokedAt: string | null }
+    return db.prepare(`SELECT * FROM _oauth_grants WHERE id = ? AND revokedAt IS NULL`).get(id) as
+      | OAuthGrant
       | undefined;
-    return !!row && row.revokedAt === null;
   } catch {
     // No table yet: no grant was ever issued here, so no gid can be live.
-    return false;
+    return undefined;
   }
 }

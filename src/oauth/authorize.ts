@@ -4,10 +4,10 @@ import { isLoopback, redirectMatches, resolveClient } from "./clients.ts";
 import { randomToken, safeEqual, sha256 } from "./pkce.ts";
 import { resolveRequestedScopes, splitScope } from "./scopes.ts";
 import { bindBrowser, loadSession, sameBrowser, startSession } from "./session.ts";
-import { type ConsentData, renderPage } from "./pages.ts";
 import { type C, canonicalResource, clientLabel, type Flow } from "./flow.ts";
+import { grantOf, insert } from "./tables.ts";
 import { decide, issueCode } from "./consent.ts";
-import type { OAuthClient, OAuthGrant, OAuthRequest, OAuthSession } from "./types.ts";
+import type { OAuthClient, OAuthRequest, OAuthSession } from "./types.ts";
 
 const TXN_TTL_MS = 10 * 60 * 1000;
 const CHALLENGE = /^[A-Za-z0-9._~-]{43,128}$/;
@@ -31,9 +31,7 @@ export function authorizeRoutes(app: Hono<AppEnv>, f: Flow): void {
     if (!o.settings.rememberConsent || splitScope(t.prompt).includes("consent")) return false;
     if (isLoopback(new URL(t.redirectUri))) return false;
     if (client.kind !== "static" && client.authMethod === "none") return false;
-    const g = o.db.prepare(
-      `SELECT * FROM _oauth_grants WHERE clientId = ? AND collection = ? AND recordId = ? AND resource = ?`,
-    ).get(t.clientId, s.collection, s.recordId, t.resource) as OAuthGrant | undefined;
+    const g = grantOf(o.db, t, s);
     if (!g || g.revokedAt || !g.rememberConsent) return false;
     const have = splitScope(g.scope);
     return splitScope(t.scope).every((x) => have.includes(x));
@@ -43,7 +41,7 @@ export function authorizeRoutes(app: Hono<AppEnv>, f: Flow): void {
   const proceed = async (c: C, t: OAuthRequest) => {
     const client = await resolveClient(o, t.clientId);
     if (!client) return f.errorPage(c, m.unknownApp, m.appGone);
-    const s = await loadSession(o, c, o.issuer(c));
+    const s = loadSession(o, c, o.issuer(c));
     const prompts = splitScope(t.prompt);
     // A session of another collection does not count for this request: sign in again, with no word as to why.
     const fresh = s && s.collection === t.collection && (!prompts.includes("login") || s.created >= t.created);
@@ -65,7 +63,7 @@ export function authorizeRoutes(app: Hono<AppEnv>, f: Flow): void {
       if (!f.consumeTxn(t)) return f.expired(c);
       const scopes = await decide(f, t, client, user);
       if (!scopes) return f.backError(c, t, "access_denied", "The authorization was refused.");
-      return f.back(c, t, { code: await issueCode(f, t, s, scopes) });
+      return f.back(c, t, { code: issueCode(f, t, s, scopes) });
     }
     if (prompts.includes("none")) {
       return f.consumeTxn(t)
@@ -73,27 +71,31 @@ export function authorizeRoutes(app: Hono<AppEnv>, f: Flow): void {
         : f.expired(c);
     }
     const redirect = new URL(t.redirectUri);
-    const data: ConsentData = {
-      appName: f.appName(),
-      txn: t.id,
-      csrf: s.csrf,
-      client: {
-        name: clientLabel(client, m.someApp),
-        logoUri: client.logoUri,
-        kind: client.kind,
-        id: client.kind === "cimd" ? new URL(client.id).host : client.id,
-        unverified: client.kind !== "static",
+    return f.page(
+      c,
+      "consent",
+      {
+        txn: t.id,
+        csrf: s.csrf,
+        client: {
+          name: clientLabel(client, m.someApp),
+          logoUri: client.logoUri,
+          kind: client.kind,
+          id: client.kind === "cimd" ? new URL(client.id).host : client.id,
+          unverified: client.kind !== "static",
+        },
+        redirectHost: redirect.host,
+        loopback: isLoopback(redirect),
+        resource: t.resource,
+        scopes: splitScope(t.scope).map((n) => ({
+          name: n,
+          description: m.scopeText[n] ?? o.scopes.get(n)?.description ?? "",
+        })),
+        user: { email: String(user.record.email ?? user.id) },
       },
-      redirectHost: redirect.host,
-      loopback: isLoopback(redirect),
-      resource: t.resource,
-      scopes: splitScope(t.scope).map((n) => ({
-        name: n,
-        description: m.scopeText[n] ?? o.scopes.get(n)?.description ?? "",
-      })),
-      user: { email: String(user.record.email ?? user.id) },
-    };
-    return f.page(c, renderPage(o.opts, "consent", data), 200, redirect.origin);
+      200,
+      redirect.origin,
+    );
   };
 
   /** Validates the client's request; a Response when it ends here (page or redirect), else the stored txn. */
@@ -148,29 +150,11 @@ export function authorizeRoutes(app: Hono<AppEnv>, f: Flow): void {
       consumed: 0,
       redirectUriSent: q.redirect_uri ? 1 : 0,
       csrf: randomToken(),
-      bindHash: await bindBrowser(c, o.issuer(c)),
+      bindHash: bindBrowser(c, o.issuer(c)),
       collection: col.slug,
       webTried: 0,
     };
-    o.db.prepare(
-      `INSERT INTO _oauth_requests (id, clientId, redirectUri, state, codeChallenge, resource, scope, prompt, created,
-        expires, redirectUriSent, csrf, bindHash, collection) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      row.id,
-      row.clientId,
-      row.redirectUri,
-      row.state,
-      row.codeChallenge,
-      row.resource,
-      row.scope,
-      row.prompt,
-      row.created,
-      row.expires,
-      row.redirectUriSent,
-      row.csrf,
-      row.bindHash,
-      row.collection,
-    );
+    insert(o.db, "_oauth_requests", row);
     return row;
   };
 
@@ -178,21 +162,21 @@ export function authorizeRoutes(app: Hono<AppEnv>, f: Flow): void {
    * A handoff code (POST /oauth/handoff) turns into this browser's session: single use, for this request only, and
    * only in the browser that opened it, so a code someone else obtained cannot sign this browser in to their account.
    */
-  const redeem = async (c: C, t: OAuthRequest, code: string): Promise<boolean> => {
-    const key = await sha256(code);
+  const redeem = (c: C, t: OAuthRequest, code: string): boolean => {
+    const key = sha256(code);
     const h = f.handoffs.get(key);
     f.handoffs.delete(key);
     const iss = o.issuer(c);
     if (
       !h || splitScope(t.prompt).includes("login") || h.expires < Date.now() || !safeEqual(h.txn, t.id) ||
       h.collection !== t.collection ||
-      !(await sameBrowser(c, iss, t.bindHash))
+      !sameBrowser(c, iss, t.bindHash)
     ) {
       return false;
     }
     const cred = o.http.s.credentials(o.db, h.collection, { id: h.recordId });
     if (!cred) return false;
-    await startSession(o, c, iss, h.collection, cred.id, cred.tokenKey);
+    startSession(o, c, iss, h.collection, cred);
     return true;
   };
 
@@ -205,7 +189,7 @@ export function authorizeRoutes(app: Hono<AppEnv>, f: Flow): void {
       if (q.handoff) {
         // Off the URL that carried the code, whether or not it signed the browser in: a code that fails (spent,
         // expired, another browser, an account of another collection) ends on the same login page as no code at all.
-        await redeem(c, t, q.handoff);
+        redeem(c, t, q.handoff);
         return f.resume(c, t);
       }
       return await proceed(c, t);

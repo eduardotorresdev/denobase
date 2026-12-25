@@ -2,27 +2,31 @@ import type { Context, Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv, Ctx } from "./app.ts";
 import type { CollectionConfig } from "../core/types.ts";
-import { ApiError, badRequest, forbidden, notFound, unauthorized } from "../core/errors.ts";
-import { getCollection } from "../core/registry.ts";
+import { badRequest, type FieldError, forbidden, notFound, unauthorized } from "../core/errors.ts";
 import { quoteIdent, tableName } from "../schema/mod.ts";
 import { MIN_PASSWORD } from "../engine/auth.ts";
-import { signToken, tokenClaims, type TokenType, verifyToken } from "../auth/jwt.ts";
+import { signToken, tokenClaims, type TokenType, type VerifiedToken, verifyToken } from "../auth/jwt.ts";
 import { renderTemplate, TEMPLATES } from "../auth/templates.ts";
 import { sendInBackground } from "../auth/mailer.ts";
 import { LEVEL } from "../logs/mod.ts";
 import { verifyPassword } from "../auth/password.ts";
 import { ownRecord } from "./routes.ts";
+import { findCollection, requireSuperuser } from "./guards.ts";
+import { notEmail, required, str, validate } from "./form.ts";
 
 /**
  * PB verification, password reset and email change flows, auth-methods and impersonate. Messages, codes
  * and statuses mirror PB so the official JS SDK works unchanged.
  */
 
-type FieldError = { code: string; message: string };
 const BASE = "/api/collections/:c";
 const SUPERUSERS = "_superusers";
 const RESEND_MS = 2 * 60 * 1000;
-const required: FieldError = { code: "validation_required", message: "Cannot be blank." };
+const MAILS = {
+  verification: TEMPLATES.verification,
+  passwordReset: TEMPLATES.resetPassword,
+  emailChange: TEMPLATES.confirmEmailChange,
+};
 const invalidToken: FieldError = { code: "validation_invalid_token", message: "Invalid or expired token." };
 const collectionMismatch: FieldError = {
   code: "validation_token_collection_mismatch",
@@ -40,8 +44,6 @@ async function form(c: Context<AppEnv>): Promise<Record<string, unknown>> {
   throw badRequest("An error occurred while loading the submitted data.");
 }
 
-const str = (v: unknown) => (typeof v === "string" ? v : "");
-
 function length(v: string, min: number, max: number): FieldError | null {
   return v.length < min || v.length > max
     ? { code: "validation_length_out_of_range", message: `The length must be between ${min} and ${max}.` }
@@ -50,17 +52,7 @@ function length(v: string, min: number, max: number): FieldError | null {
 
 function emailError(v: string): FieldError | null {
   if (!v) return required;
-  return length(v, 1, 255) ??
-    (z.email().safeParse(v).success
-      ? null
-      : { code: "validation_is_email", message: "Must be a valid email address." });
-}
-
-/** ozzo ValidateStruct: every failing field at once, under PB's generic message. */
-function validate(fields: Record<string, FieldError | null>): void {
-  const data: Record<string, FieldError> = {};
-  for (const [k, e] of Object.entries(fields)) if (e) data[k] = e;
-  if (Object.keys(data).length) throw badRequest("An error occurred while validating the submitted data.", data);
+  return length(v, 1, 255) ?? (z.email().safeParse(v).success ? null : notEmail);
 }
 
 export function authFlowRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
@@ -71,10 +63,7 @@ export function authFlowRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
   const throttled = (key: string) => (sentAt.get(key) ?? 0) > Date.now();
 
   function authCol(c: Context<AppEnv>): CollectionConfig {
-    let col: CollectionConfig | undefined;
-    try {
-      col = getCollection(c.req.param("c") ?? "", ctx.collections);
-    } catch { /* 404 below */ }
+    const col = findCollection(ctx, c.req.param("c") ?? "");
     if (!col?.auth) throw notFound("Missing or invalid auth collection context.");
     return col;
   }
@@ -86,36 +75,41 @@ export function authFlowRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
   const byId = (col: CollectionConfig, id: string) =>
     db.prepare(`SELECT * FROM ${quoteIdent(tableName(col.slug))} WHERE id = ?`).get(id) as Row | undefined;
 
-  async function mailOf(
-    to: string,
-    template: keyof typeof TEMPLATES,
-    col: CollectionConfig,
-    row: Row,
-    type: TokenType,
-    extra: { newEmail?: string } = {},
-  ) {
-    const token = await signToken(col.slug, row, type, { email: row.email, ...extra });
-    return { to, ...renderTemplate(TEMPLATES[template], ctx.settings.meta, { "{TOKEN}": token }) };
-  }
-
-  async function mail(...args: Parameters<typeof mailOf>) {
-    await ctx.mailer.send(await mailOf(...args));
+  async function tokenMail(to: string, col: CollectionConfig, row: Row, type: keyof typeof MAILS, newEmail?: string) {
+    const token = await signToken(col.slug, row, type, { email: row.email, newEmail });
+    return { to, ...renderTemplate(MAILS[type], ctx.settings.meta, { "{TOKEN}": token }) };
   }
 
   /**
    * PB sends the verification and reset mails in the background (the client sees 204 either way): the request never
    * waits for the provider. The resend window starts only once the mail went out; a failure is logged.
    */
-  async function mailInBackground(key: string, message: string, ...args: Parameters<typeof mailOf>) {
-    const m = await mailOf(...args);
-    sendInBackground(
-      () => ctx.mailer.send(m).then(() => void sentAt.set(key, Date.now() + RESEND_MS)),
-      (err) => ctx.logs.add(LEVEL.error, message, { error: err instanceof Error ? err.message : String(err) }, 0),
-    );
+  async function requestMail(c: Context<AppEnv>, col: CollectionConfig, type: "verification" | "passwordReset") {
+    const email = str((await form(c)).email);
+    validate({ email: emailError(email) });
+    const row = byEmail(col, email);
+    const key = `${type}:${col.slug}:${row?.id}`;
+    // Unknown email, resend window or already verified all answer 204, so accounts cannot be enumerated.
+    if (row && !(type === "verification" && row.verified) && !throttled(key)) {
+      const m = await tokenMail(row.email, col, row, type);
+      const what = type === "verification" ? "verification" : "password reset";
+      sendInBackground(
+        () => ctx.mailer.send(m).then(() => void sentAt.set(key, Date.now() + RESEND_MS)),
+        (err) =>
+          ctx.logs.add(LEVEL.error, `Failed to send ${what} email`, {
+            error: err instanceof Error ? err.message : String(err),
+          }, 0),
+      );
+    }
+    return c.body(null, 204);
   }
 
   /** Verified token of `type` for this route's collection, or the field error PB reports for it. */
-  async function checkToken(col: CollectionConfig, token: string, type: TokenType) {
+  async function checkToken(
+    col: CollectionConfig,
+    token: string,
+    type: TokenType,
+  ): Promise<{ error?: FieldError; v?: VerifiedToken }> {
     if (!token) return { error: required };
     const v = await verifyToken(db, token, type);
     if (!v) return { error: invalidToken };
@@ -144,78 +138,37 @@ export function authFlowRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
   app.post(`${BASE}/request-verification`, async (c) => {
     const col = authCol(c);
     if (col.slug === SUPERUSERS) throw badRequest("All superusers are verified by default.");
-    const email = str((await form(c)).email);
-    validate({ email: emailError(email) });
-    const row = byEmail(col, email);
-    const key = `verification:${col.slug}:${row?.id}`;
-    // Unknown email, resend window or already verified all answer 204, so accounts cannot be enumerated.
-    if (row && !row.verified && !throttled(key)) {
-      await mailInBackground(
-        key,
-        "Failed to send verification email",
-        row.email,
-        "verification",
-        col,
-        row,
-        "verification",
-      );
-    }
-    return c.body(null, 204);
+    return await requestMail(c, col, "verification");
   });
 
   app.post(`${BASE}/confirm-verification`, async (c) => {
     const col = authCol(c);
     if (col.slug === SUPERUSERS) throw badRequest("All superusers are verified by default.");
     const token = str((await form(c)).token);
-    let error: FieldError | null = null;
-    let found: Awaited<ReturnType<typeof checkToken>>["v"];
-    if (!token) error = required;
-    else if (!tokenClaims(token).email) {
-      error = { code: "validation_invalid_token_claims", message: "Missing email token claim." };
-    } else {
-      const r = await checkToken(col, token, "verification");
-      error = r.error ?? null;
-      found = r.v;
-      if (found && found.row.email !== found.claims.email) {
-        error = {
-          code: "validation_token_email_mismatch",
-          message: "The record email doesn't match with the requested token claims.",
-        };
-      }
+    let { error, v } = token && !tokenClaims(token).email
+      ? { error: { code: "validation_invalid_token_claims", message: "Missing email token claim." } }
+      : await checkToken(col, token, "verification");
+    if (v && v.row.email !== v.claims.email) {
+      error = {
+        code: "validation_token_email_mismatch",
+        message: "The record email doesn't match with the requested token claims.",
+      };
     }
     validate({ token: error });
-    if (!found!.row.verified) await save(col, found!.claims.id, { verified: true });
-    sentAt.delete(`verification:${col.slug}:${found!.claims.id}`);
+    if (!v!.row.verified) await save(col, v!.claims.id, { verified: true });
+    sentAt.delete(`verification:${col.slug}:${v!.claims.id}`);
     return c.body(null, 204);
   });
 
-  app.post(`${BASE}/request-password-reset`, async (c) => {
-    const col = authCol(c);
-    const email = str((await form(c)).email);
-    validate({ email: emailError(email) });
-    const row = byEmail(col, email);
-    const key = `passwordReset:${col.slug}:${row?.id}`;
-    if (row && !throttled(key)) {
-      await mailInBackground(
-        key,
-        "Failed to send password reset email",
-        row.email,
-        "resetPassword",
-        col,
-        row,
-        "passwordReset",
-      );
-    }
-    return c.body(null, 204);
-  });
+  app.post(`${BASE}/request-password-reset`, (c) => requestMail(c, authCol(c), "passwordReset"));
 
   app.post(`${BASE}/confirm-password-reset`, async (c) => {
     const col = authCol(c);
     const b = await form(c);
     const [token, password, passwordConfirm] = [str(b.token), str(b.password), str(b.passwordConfirm)];
-    const t = token ? await checkToken(col, token, "passwordReset") : { error: undefined, v: undefined };
+    const { error, v } = await checkToken(col, token, "passwordReset");
     validate({
-      token: token ? t.error ?? null : required,
+      token: error,
       password: password ? length(password, MIN_PASSWORD, 255) : required,
       passwordConfirm: !passwordConfirm
         ? required
@@ -223,7 +176,7 @@ export function authFlowRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
         ? { code: "validation_values_mismatch", message: "Values don't match." }
         : null,
     });
-    const { row, claims } = t.v!;
+    const { row, claims } = v!;
     // A reset link proves mailbox ownership, so PB also verifies the email it was sent to.
     const verify = !row.verified && row.email === claims.email ? { verified: true } : {};
     await save(col, claims.id, { password, passwordConfirm, ...verify });
@@ -249,7 +202,7 @@ export function authFlowRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     }
     validate({ newEmail: error });
     try {
-      await mail(newEmail, "confirmEmailChange", col, row, "emailChange", { newEmail });
+      await ctx.mailer.send(await tokenMail(newEmail, col, row, "emailChange", newEmail));
     } catch {
       throw badRequest("Failed to request email change.");
     }
@@ -261,43 +214,33 @@ export function authFlowRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     if (col.slug === SUPERUSERS) throw badRequest("All superusers can change their emails directly.");
     const b = await form(c);
     const [token, password] = [str(b.token), str(b.password)];
-    let tokenError: FieldError | null = null;
-    let found: Awaited<ReturnType<typeof checkToken>>["v"];
     const newEmail = str(tokenClaims(token).newEmail);
-    if (!token) tokenError = required;
-    else if (!newEmail) {
-      tokenError = {
-        code: "validation_invalid_token_payload",
-        message: "Invalid token payload - newEmail must be set.",
-      };
-    } else {
-      const r = await checkToken(col, token, "emailChange");
-      tokenError = r.error ?? null;
-      found = r.v;
-      if (found && byEmail(col, newEmail)) {
-        tokenError = { code: "validation_invalid_token_email", message: "The new email address is invalid." };
-        found = undefined;
+    let { error, v } = token && !newEmail
+      ? {
+        error: { code: "validation_invalid_token_payload", message: "Invalid token payload - newEmail must be set." },
       }
+      : await checkToken(col, token, "emailChange");
+    if (v && byEmail(col, newEmail)) {
+      error = { code: "validation_invalid_token_email", message: "The new email address is invalid." };
+      v = undefined;
     }
     let passwordError = password ? length(password, 1, 100) : required;
-    if (!passwordError && !(found && await verifyPassword(password, String(found.row.passwordHash ?? "")))) {
+    if (!passwordError && !(v && await verifyPassword(password, String(v.row.passwordHash ?? "")))) {
       passwordError = { code: "validation_invalid_password", message: "Missing or invalid auth record password." };
     }
-    validate({ token: tokenError, password: passwordError });
-    await save(col, found!.claims.id, { email: newEmail, verified: true });
+    validate({ token: error, password: passwordError });
+    await save(col, v!.claims.id, { email: newEmail, verified: true });
     return c.body(null, 204);
   });
 
   app.post(`${BASE}/impersonate/:id`, async (c) => {
-    const user = c.get("user");
-    if (!user) throw unauthorized("The request requires superuser authorization token.");
-    if (user.collection !== SUPERUSERS) throw forbidden("The authorized record is not allowed to perform this action.");
+    requireSuperuser(c);
     const col = authCol(c);
     const row = byId(col, c.req.param("id") ?? "");
     if (!row) throw notFound();
     const duration = (await form(c)).duration ?? 0;
     if (typeof duration !== "number" || !Number.isInteger(duration) || duration < 0) {
-      throw new ApiError(400, "An error occurred while validating the submitted data.", {
+      throw badRequest("An error occurred while validating the submitted data.", {
         duration: { code: "validation_min_greater_equal_than_required", message: "Must be no less than 0." },
       });
     }

@@ -1,9 +1,8 @@
 import { humanizeCron, lastRun, nextRun } from "../cron.js";
-import { badge, empty, errorState, formatDate, loading, page, toastError } from "../ui.js";
+import { badge, empty, formatDate, loaded, loadInto, page, table, toastError } from "../ui.js";
 import { healthAlarms, jobsTable, openJob, statusKind } from "./queue.js";
 import { alarms, timeCell, tzTip } from "../alerts.js";
-
-const pad = (n) => String(n).padStart(2, "0");
+import { pad } from "../time.js";
 
 /** "in 2h 05m" / "in 3d" relative text. */
 function relative(date, now = Date.now()) {
@@ -28,23 +27,16 @@ export function render(_route) {
     now: Date.now(),
   });
 
-  async function load() {
-    data.loading = true;
-    data.error = null;
-    try {
+  const load = () =>
+    loadInto(data, async () => {
       const [jobs, health] = await Promise.all([
-        app.pb.send("/api/queue/schedules?limit=10", { method: "GET" }),
-        app.pb.send("/api/queue/health", { method: "GET", requestKey: "crons-health" }).catch(() => null),
+        app.pb.send("/api/queue/schedules?limit=10"),
+        app.pb.send("/api/queue/health", { requestKey: "crons-health" }).catch(() => null),
       ]);
       data.jobs = jobs;
       data.health = health;
       data.now = Date.now();
-    } catch (err) {
-      if (!err?.isAbort) data.error = err;
-    } finally {
-      data.loading = false;
-    }
-  }
+    });
 
   async function run(id) {
     data.running[id] = true;
@@ -152,33 +144,17 @@ export function render(_route) {
   return page(
     "Crons",
     t.button({ className: "btn btn-sm btn-ghost", textContent: "Refresh", onclick: load }),
-    () => {
-      if (data.loading) return loading();
-      if (data.error) return errorState(data.error, load);
-      if (!data.jobs.length) return empty("No schedules.");
-      const top = data.health ? alarms(healthAlarms(data.health).filter((a) => /^Scheduler/.test(a.title))) : null;
-      return [
-        top,
-        t.div(
-          { className: "table-wrap" },
-          t.table(
-            { className: "table" },
-            t.thead(
-              {},
-              t.tr(
-                {},
-                t.th({ textContent: "Id" }),
-                t.th({ textContent: "Expression" }),
-                t.th({ textContent: "Next run", title: tzTip() }),
-                t.th({ textContent: "Last" }),
-                t.th({ textContent: "24h", title: "runs / failed, or failed only" }),
-                t.th({}),
-              ),
-            ),
-            t.tbody({}, data.jobs.flatMap(row)),
-          ),
-        ),
-      ];
-    },
+    () =>
+      loaded(data, load, () => {
+        if (!data.jobs.length) return empty("No schedules.");
+        const top = data.health ? alarms(healthAlarms(data.health).filter((a) => /^Scheduler/.test(a.title))) : null;
+        return [
+          top,
+          table(["Id", "Expression", { textContent: "Next run", title: tzTip() }, "Last", {
+            textContent: "24h",
+            title: "runs / failed, or failed only",
+          }, {}], data.jobs.flatMap(row)),
+        ];
+      }),
   );
 }

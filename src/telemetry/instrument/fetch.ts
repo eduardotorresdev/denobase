@@ -1,5 +1,5 @@
 import { currentSpan } from "../context.ts";
-import { formatTraceparent } from "../propagation.ts";
+import { traceparentOf } from "../propagation.ts";
 import { SpanKind, SpanStatus } from "../span.ts";
 import { failSpan } from "../tracer.ts";
 
@@ -39,7 +39,7 @@ export async function tracedFetch(
   let callInit = init;
   if (propagatesTo(url.hostname, parent.trace!.sink.settings().propagateHosts ?? [])) {
     const headers = new Headers(init?.headers ?? (isReq ? input.headers : undefined));
-    headers.set("traceparent", formatTraceparent({ traceId: span.traceId, spanId: span.id, sampled: span.sampled }));
+    headers.set("traceparent", traceparentOf(span));
     callInit = { ...init, headers };
   }
   try {

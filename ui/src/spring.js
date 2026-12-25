@@ -1,74 +1,45 @@
 /**
- * Tiny spring store modeled on Svelte's `spring` (svelte/motion).
- * Numbers only. Honors prefers-reduced-motion by jumping to the target.
+ * Tiny spring modeled on Svelte's `spring` (svelte/motion). Numbers only. Honors prefers-reduced-motion by jumping to
+ * the target.
  */
 
-const reduced = () => globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+import { reducedMotion } from "./ui.js";
 
-/**
- * @param {number} initial
- * @param {{stiffness?: number, damping?: number, precision?: number}} [opts]
- */
-export function spring(initial, { stiffness = 0.15, damping = 0.8, precision = 0.01 } = {}) {
+const PRECISION = 0.01;
+
+/** Calls `onchange` with `initial` now and with every step toward the target; returns the function that sets it. */
+export function spring(initial, { stiffness, damping }, onchange) {
   let value = initial, last = initial, target = initial;
   let frame = 0, lastTime = 0;
-  /** @type {Set<(v: number) => void>} */
-  const subs = new Set();
-  const emit = () => subs.forEach((fn) => fn(value));
+  onchange(value);
 
-  const s = {
-    stiffness,
-    damping,
-    precision,
-    /** @returns {number} */
-    get: () => value,
-    /**
-     * @param {number} next
-     * @param {{hard?: boolean}} [o] hard: jump without animating.
-     */
-    set(next, { hard = false } = {}) {
-      target = next;
-      if (hard || reduced()) {
-        cancelAnimationFrame(frame);
-        frame = 0;
-        value = last = target;
-        emit();
-        return;
-      }
-      if (!frame) {
-        lastTime = performance.now();
-        frame = requestAnimationFrame(tick);
-      }
-    },
-    /**
-     * @param {(v: number) => void} fn Called now and on every change.
-     * @returns {() => void} unsubscribe
-     */
-    subscribe(fn) {
-      subs.add(fn);
-      fn(value);
-      return () => subs.delete(fn);
-    },
-  };
-
-  /** @param {number} now */
   function tick(now) {
     const dt = ((now - lastTime) * 60) / 1000; // 1 = one frame at 60fps
     lastTime = now;
     const delta = target - value;
     const velocity = (value - last) / (dt || 1 / 60);
-    const accel = s.stiffness * delta - s.damping * velocity;
-    const d = (velocity + accel) * dt;
+    const d = (velocity + stiffness * delta - damping * velocity) * dt;
     last = value;
-    if (Math.abs(d) < s.precision && Math.abs(delta) < s.precision) {
+    if (Math.abs(d) < PRECISION && Math.abs(delta) < PRECISION) {
       value = last = target;
       frame = 0;
     } else {
       value += d;
       frame = requestAnimationFrame(tick);
     }
-    emit();
+    onchange(value);
   }
 
-  return s;
+  return (next) => {
+    target = next;
+    if (reducedMotion()) {
+      cancelAnimationFrame(frame);
+      frame = 0;
+      value = last = target;
+      onchange(value);
+    } else if (!frame) {
+      lastTime = performance.now();
+      frame = requestAnimationFrame(tick);
+    }
+  };
 }

@@ -1,9 +1,9 @@
 import type { Hono } from "hono";
 import type { AppEnv, Ctx } from "./app.ts";
 import { notFound } from "../core/errors.ts";
-import { requireSuperuser } from "./guards.ts";
+import { digits } from "./form.ts";
+import { superuser } from "./guards.ts";
 
-const int = (v: string | undefined) => (v && /^\d+$/.test(v) ? Number(v) : undefined);
 const TRACE_ID = /^[0-9a-f]{32}$/;
 /** `since` is a PB date ("2026-01-02 10:00:00.000Z"), compared as text with the stored created; anything else is ignored. */
 const since = (v: string | undefined) =>
@@ -14,8 +14,7 @@ const since = (v: string | undefined) =>
  * The tracing middleware skips these paths, so reading traces never records new ones.
  */
 export function traceRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
-  app.use("/api/traces", async (c, next) => (requireSuperuser(c), await next()));
-  app.use("/api/traces/*", async (c, next) => (requireSuperuser(c), await next()));
+  app.use("/api/traces/*", superuser);
   app.get("/api/traces", (c) => {
     const q = c.req.query();
     return c.json(
@@ -23,8 +22,8 @@ export function traceRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
         filter: q.filter,
         since: since(q.since),
         sort: q.sort,
-        page: int(q.page),
-        perPage: int(q.perPage),
+        page: digits(q.page),
+        perPage: digits(q.perPage),
       }),
     );
   });
@@ -37,7 +36,7 @@ export function traceRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     if (c.req.query("groupBy") === "name") return c.json(ctx.traces.slowest(filter));
     if (c.req.query("groupBy") === "total") return c.json(ctx.traces.overall(filter));
     if (c.req.query("groupBy") === "attribute") {
-      return c.json(ctx.traces.byAttribute(c.req.query("key") ?? "", filter, int(c.req.query("limit"))));
+      return c.json(ctx.traces.byAttribute(c.req.query("key") ?? "", filter, digits(c.req.query("limit"))));
     }
     return c.json(ctx.traces.stats(filter));
   });

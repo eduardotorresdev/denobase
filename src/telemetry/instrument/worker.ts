@@ -1,7 +1,7 @@
 import type { Trace, TraceSettings, TraceSink } from "../buffer.ts";
 import { Trace as TraceBuffer } from "../buffer.ts";
 import { currentSpan } from "../context.ts";
-import { formatTraceparent, parseTraceparent } from "../propagation.ts";
+import { parseTraceparent, traceparentOf } from "../propagation.ts";
 import { SpanKind, type SpanRecord } from "../span.ts";
 import { runInSpan } from "../tracer.ts";
 import { childSpan, traceSettings } from "./child.ts";
@@ -41,7 +41,7 @@ export async function traceWorkerRun<O>(
     const adopt = (spans?: SpanRecord[]) => spans?.length && currentSpan()?.trace?.adopt(spans);
     try {
       const { output, spans } = await run(
-        formatTraceparent({ traceId: span.traceId, spanId: span.id, sampled: span.sampled }),
+        traceparentOf(span),
         settings,
       );
       adopt(spans);

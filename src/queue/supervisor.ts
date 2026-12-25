@@ -7,12 +7,19 @@
 import type { DatabaseSync } from "node:sqlite";
 import { hostname } from "node:os";
 import { openDb } from "../core/db.ts";
-import { WAL_TRUNCATE_BYTES } from "../cron/tasks/maintenance.ts";
 import { argvFor, type Launch } from "./launch.ts";
-import { beatNode, ensureNodeTables, eventsAfter, lastEventSeq, type OutboxEvent, removeNode } from "./nodes.ts";
+import {
+  BEAT_MS,
+  beatNode,
+  ensureNodeTables,
+  eventsAfter,
+  lastEventSeq,
+  type OutboxEvent,
+  removeNode,
+} from "./nodes.ts";
 import { type CatalogEntry, encode, type FromExecutor, lines, MARK, type ToExecutor } from "./protocol.ts";
 import { fileId, isOrphan, readMarker, removeMarker, sameFileId } from "./restore_marker.ts";
-import { enqueueDue, walDue } from "./scheduler.ts";
+import { enqueueDue, truncateDue } from "./scheduler.ts";
 import {
   ack,
   canceledRunning,
@@ -20,12 +27,16 @@ import {
   ensureJobsTable,
   heartbeat,
   insertJob,
+  type JobDefaults,
+  jobDefaults,
   nack,
+  type Outcome,
   type Owner,
   release,
   requeue,
 } from "./table.ts";
-import type { JobErrorCode, JobRow, QueueName, ScheduleDef } from "./types.ts";
+import { checkpoint, walBytes } from "./wal.ts";
+import type { JobRow, QueueName, ScheduleDef } from "./types.ts";
 
 export interface SupervisorOptions {
   kind: "serve" | "worker";
@@ -54,10 +65,7 @@ export interface SupervisorState {
   schedules: ScheduleDef[];
   timezone: string;
   /** Job defaults for scheduled jobs: name -> queue and tries (what the serve's app knows). */
-  defs: Record<
-    string,
-    { queue: "normal" | "heavy"; maxAttempts: number; backoffMs: number; leaseMs: number; timeoutMs: number }
-  >;
+  defs: Record<string, JobDefaults>;
 }
 
 type Slot = "normal" | "isolated" | "heavy";
@@ -85,7 +93,6 @@ const KILL_GRACE_MS = 5_000;
 const DRAIN_MS = 2_000;
 const IDLE_MS = 1_000;
 const OUTBOX_POLL_MS = 50;
-const NODE_BEAT_MS = 5_000;
 
 /** A running executor subprocess. */
 export class Proc {
@@ -107,8 +114,8 @@ export class Proc {
     }).spawn();
     this.child = child;
     this.#writer = child.stdin.getWriter();
-    let ready!: (c: CatalogEntry[]) => void, fail!: (e: Error) => void;
-    this.ready = new Promise((res, rej) => ((ready = res), (fail = rej)));
+    const { promise, resolve: ready, reject: fail } = Promise.withResolvers<CatalogEntry[]>();
+    this.ready = promise;
     const read = (async () => {
       for await (const line of lines(child.stdout)) {
         // A job's own write to stdout without a newline glues itself in front of the next report: the report still counts.
@@ -223,7 +230,7 @@ export class Supervisor {
     }
     if (this.#o.kind === "serve") this.#outboxSeq = lastEventSeq(this.aux);
     this.#beatNode();
-    this.#timers.push(setInterval(() => this.#beatNode(), NODE_BEAT_MS));
+    this.#timers.push(setInterval(() => this.#beatNode(), BEAT_MS));
     this.#timers.push(setInterval(() => this.#beatJobs(), 1_000));
     if (this.#o.kind === "serve") {
       this.#timers.push(setInterval(() => this.#outboxTick(), OUTBOX_POLL_MS));
@@ -243,10 +250,9 @@ export class Supervisor {
       this.#bootError = undefined;
       if (this.#o.concurrency.normal > 0) await this.#startNormal();
     } catch (e) {
-      const delay = Math.min(60_000, 1_000 * 2 ** this.#launchFails++);
+      const delay = this.#backOff();
       this.#bootError = (e as Error).message;
-      console.error(`queue: executors did not start (${(e as Error).message}); next try in ${delay} ms`);
-      this.#launchHold = Date.now() + delay;
+      console.error(`queue: executors did not start (${this.#bootError}); next try in ${delay} ms`);
       if (!this.#stopping) setTimeout(() => !this.#stopping && !this.#normal && void this.#boot(), delay);
     }
   }
@@ -278,25 +284,14 @@ export class Supervisor {
   /** The long executor died (or was killed for a stuck job): its jobs are given back quarantined (§16 N5). */
   #normalExited(p: Proc): void {
     if (this.#normal === p) this.#normal = undefined;
-    const now = Date.now();
     const delay = this.#launchFailed(p);
     for (const f of this.#inflight.values()) {
       if (f.proc !== p || f.settled) continue;
-      if (f.lost) {
-        f.settled = true;
-        this.#inflight.delete(f.row.id);
-        continue;
-      }
-      const out = { node: this.#o.nodeId, start: f.start };
-      this.#finalize(f, () => {
-        if (f.aborted?.reason === "timeout") {
-          nack(this.db, f.owner, "Timed out and was killed.", "timeout", out, now, { deaths: this.#deaths });
-        } else if (f.aborted?.reason === "canceled") {
-          nack(this.db, f.owner, "Canceled.", "canceled_running", out, now, { final: true, status: "canceled" });
-        } else if (!p.up) {
-          release(this.db, f.owner, "Its executor did not start.", out, now, delay);
-        } else requeue(this.db, f.owner, "The executor it ran in stopped.", out, now, true, false, this.#deaths);
-      });
+      this.#gone(
+        f,
+        delay,
+        (out, now) => requeue(this.db, f.owner, "The executor it ran in stopped.", out, now, true, false, this.#deaths),
+      );
     }
     if (!this.#stopping && !this.#launchError) {
       setTimeout(() => {
@@ -304,6 +299,29 @@ export class Supervisor {
       }, Math.max(1_000, delay));
     }
     this.wake();
+  }
+
+  /**
+   * Settles a job whose process is gone. `died` writes it when the process did come up and nobody had aborted the job:
+   * what a death means depends on whether it ran alone.
+   */
+  #gone(f: Inflight, delay: number, died: (out: Outcome, now: number) => void): void {
+    if (f.lost) return this.#drop(f);
+    const out = { node: this.#o.nodeId, start: f.start };
+    const now = Date.now();
+    this.#finalize(f, () => {
+      if (f.aborted?.reason === "timeout") {
+        nack(this.db, f.owner, "Timed out and was killed.", "timeout", out, now, { deaths: this.#deaths });
+      } else if (f.aborted?.reason === "canceled") nack(this.db, f.owner, "Canceled.", "canceled_running", out, now);
+      else if (!f.proc!.up) release(this.db, f.owner, "Its executor did not start.", out, now, delay);
+      else died(out, now);
+    });
+  }
+
+  /** It lost its lease: another run owns the job now, so nothing is written. */
+  #drop(f: Inflight): void {
+    f.settled = true;
+    this.#inflight.delete(f.row.id);
   }
 
   #deaths = (name: string) => this.#catalog.find((c) => c.name === name)?.onDeath;
@@ -325,7 +343,7 @@ export class Supervisor {
       try {
         if (!this.#paused && this.#restoreCheck()) took = this.#claimRound();
       } catch (e) {
-        if (!/database is locked|SQLITE_BUSY/i.test((e as Error).message)) console.error("queue claim:", e);
+        if (!isBusy(e)) console.error("queue claim:", e);
       }
       if (took) continue;
       await new Promise<void>((r) => {
@@ -337,40 +355,21 @@ export class Supervisor {
   }
 
   #claimRound(): boolean {
-    const c = this.#o.concurrency;
-    const node = this.#o.nodeId;
-    let took = false;
     // Executors keep failing to start: no claim until the backoff passes (the jobs stay pending, tries intact).
-    if (Date.now() < this.#launchHold) return false;
-    if (!this.#launchError) {
-      if (c.normal > 0 && this.#normal && this.#count("normal") < c.normal) {
-        const row = claimJob(
-          this.db,
-          { queue: "normal", names: this.#names("normal"), isolate: false, deaths: this.#deaths },
-          node,
-          Date.now(),
-        );
-        if (row) (this.#dispatch(row, "normal"), took = true);
-      }
+    if (Date.now() < this.#launchHold || this.#launchError) return false;
+    const { normal, heavy } = this.#o.concurrency;
+    const slots: [Slot, QueueName, number][] = [
+      ["normal", "normal", this.#normal ? normal : 0],
       // One quarantine slot: a job given back after a crash runs alone, which tells the culprit (§16 N5).
-      if (c.normal > 0 && this.#count("isolated") < 1) {
-        const row = claimJob(
-          this.db,
-          { queue: "normal", names: this.#names("normal"), isolate: true, deaths: this.#deaths },
-          node,
-          Date.now(),
-        );
-        if (row) (this.#dispatch(row, "isolated"), took = true);
-      }
-      if (c.heavy > 0 && this.#count("heavy") < c.heavy) {
-        const row = claimJob(
-          this.db,
-          { queue: "heavy", names: this.#names("heavy"), deaths: this.#deaths },
-          node,
-          Date.now(),
-        );
-        if (row) (this.#dispatch(row, "heavy"), took = true);
-      }
+      ["isolated", "normal", Math.min(1, normal)],
+      ["heavy", "heavy", heavy],
+    ];
+    let took = false;
+    for (const [slot, queue, max] of slots) {
+      if (this.#count(slot) >= max) continue;
+      const filter = { queue, names: this.#names(queue), isolate: slot === "isolated", deaths: this.#deaths };
+      const row = claimJob(this.db, filter, this.#o.nodeId, Date.now());
+      if (row) (this.#dispatch(row, slot), took = true);
     }
     return took;
   }
@@ -399,48 +398,16 @@ export class Supervisor {
     void p.exited.then((status) => {
       // A process of its own that ended without reporting: it crashed, and it was the only job in it.
       if (f.settled) return;
-      if (f.lost) {
-        f.settled = true;
-        this.#inflight.delete(row.id);
-        return;
-      }
-      const delay = this.#launchFailed(p);
-      if (!p.up && !f.aborted) {
-        return this.#finalize(f, () => {
-          release(
-            this.db,
-            f.owner,
-            "Its executor did not start.",
-            { node: this.#o.nodeId, start: f.start },
-            Date.now(),
-            delay,
-          );
-        });
-      }
-      const code: JobErrorCode = f.aborted?.reason === "timeout" ? "timeout" : "crashed";
       // The exit says which death it was (a signal: killed from outside, OOM; a code: it stopped by itself).
       const how = status.signal ? `signal ${status.signal}` : `exit code ${status.code}`;
-      const msg = code === "timeout" ? "Timed out and was killed." : `The process running it died (${how}).`;
-      this.#finalize(f, () => {
-        if (f.aborted?.reason === "canceled") {
-          nack(
-            this.db,
-            f.owner,
-            "Canceled.",
-            "canceled_running",
-            { node: this.#o.nodeId, start: f.start },
-            Date.now(),
-            {
-              final: true,
-              status: "canceled",
-            },
-          );
-        } else {
-          nack(this.db, f.owner, msg, code, { node: this.#o.nodeId, start: f.start }, Date.now(), {
+      this.#gone(
+        f,
+        f.lost ? 0 : this.#launchFailed(p),
+        (out, now) =>
+          nack(this.db, f.owner, `The process running it died (${how}).`, "crashed", out, now, {
             deaths: this.#deaths,
-          });
-        }
-      });
+          }),
+      );
       this.wake();
     });
   }
@@ -450,37 +417,24 @@ export class Supervisor {
     const f = this.#inflight.get(m.id);
     if (!f || f.settled || f.owner.leaseId !== m.leaseId) return;
     if (f.slot !== "normal") void f.proc?.close();
-    if (f.lost || m.lost) {
-      f.settled = true;
-      this.#inflight.delete(m.id);
-      return this.wake();
-    }
-    const out = { node: this.#o.nodeId, start: f.start, traceId: m.traceId };
-    const now = Date.now();
-    this.#finalize(f, () => {
-      if (m.suspect && f.aborted?.reason !== "canceled") {
-        requeue(this.db, f.owner, m.suspect, out, now, true, false, this.#deaths);
-      } else if (m.ok) ack(this.db, f.owner, out, now, m.keepDone);
-      else if (m.code === "canceled_running" || f.aborted?.reason === "canceled") {
-        nack(this.db, f.owner, m.error ?? "Canceled.", "canceled_running", out, now, {
-          final: true,
-          status: "canceled",
-        });
-      } else {
-        nack(
-          this.db,
-          f.owner,
-          m.error ?? "failed",
-          f.aborted?.reason === "timeout" ? "timeout" : m.code ?? "handler",
-          out,
-          now,
-          {
+    if (f.lost || m.lost) this.#drop(f);
+    else {
+      const out = { node: this.#o.nodeId, start: f.start, traceId: m.traceId };
+      const now = Date.now(), aborted = f.aborted?.reason;
+      const canceled = aborted === "canceled" || m.code === "canceled_running";
+      const code = canceled ? "canceled_running" : aborted === "timeout" ? "timeout" : m.code ?? "handler";
+      this.#finalize(f, () => {
+        if (m.suspect && aborted !== "canceled") {
+          requeue(this.db, f.owner, m.suspect, out, now, true, false, this.#deaths);
+        } else if (m.ok) ack(this.db, f.owner, out, now, m.keepDone);
+        else {
+          nack(this.db, f.owner, m.error ?? (canceled ? "Canceled." : "failed"), code, out, now, {
             final: m.code === "unknown_job",
             deaths: this.#deaths,
-          },
-        );
-      }
-    });
+          });
+        }
+      });
+    }
     this.wake();
   }
 
@@ -514,7 +468,7 @@ export class Supervisor {
           } else if (r.cancel) this.#abort(f, "canceled");
         } catch (e) {
           // BUSY is "try again" (§16 B2): two renewals of slack before the lease lapses.
-          if (!/locked|BUSY/i.test((e as Error).message)) console.error("queue heartbeat:", e);
+          if (!isBusy(e)) console.error("queue heartbeat:", e);
         }
       }
       if (!f.aborted && now - f.start > f.row.timeoutMs) this.#abort(f, "timeout");
@@ -535,14 +489,18 @@ export class Supervisor {
       this.#launchFails = 0;
       return 0;
     }
-    const delay = Math.min(60_000, 1_000 * 2 ** this.#launchFails);
-    this.#launchFails++;
-    this.#launchHold = Date.now() + delay;
+    const delay = this.#backOff();
     if (this.#launchFails === 1 || this.#launchFails % 5 === 0) {
       console.error(
         `queue: an executor died before it was ready (${this.#launchFails} in a row); next try in ${delay} ms`,
       );
     }
+    return delay;
+  }
+
+  #backOff(): number {
+    const delay = Math.min(60_000, 1_000 * 2 ** this.#launchFails++);
+    this.#launchHold = Date.now() + delay;
     return delay;
   }
 
@@ -564,28 +522,11 @@ export class Supervisor {
     // The WAL checkpoints belong to the node, not to the scheduler service (§5).
     if (!this.#state.scheduling) return this.#checkpoint(now);
     try {
-      enqueueDue(this.db, this.#state.schedules, now, tz, (s) => {
-        const d = this.#state.defs[s.job];
-        return {
-          queue: d?.queue ?? "normal",
-          name: s.job,
-          payload: s.payload ?? null,
-          maxAttempts: d?.maxAttempts ?? 3,
-          backoffMs: d?.backoffMs ?? 10_000,
-          leaseMs: d?.leaseMs ?? 60_000,
-          timeoutMs: d?.timeoutMs ?? 15 * 60_000,
-        };
-      }, (fn) => {
-        this.db.exec("BEGIN IMMEDIATE");
-        try {
-          const r = fn();
-          this.db.exec("COMMIT");
-          return r;
-        } catch (e) {
-          this.db.exec("ROLLBACK");
-          throw e;
-        }
-      });
+      enqueueDue(this.db, this.#state.schedules, now, tz, (s) => ({
+        ...jobDefaults(this.#state.defs[s.job]),
+        name: s.job,
+        payload: s.payload ?? null,
+      }));
       this.wake();
     } catch (e) {
       console.error("queue scheduler:", e);
@@ -595,15 +536,10 @@ export class Supervisor {
   }
 
   #checkpoint(now: number): void {
-    const due = walDue(now, "UTC");
-    const paths: [DatabaseSync, string][] = [[this.db, this.#o.dbPath], [this.aux, this.#o.auxPath]];
+    const { dbPath, auxPath } = this.#o;
     try {
-      // PASSIVE never waits on a reader or writer; the next write restarts the WAL once every frame is in the db.
-      for (const [c] of paths) c.exec("PRAGMA wal_checkpoint(PASSIVE);");
-      if (due.truncate) {
-        for (const [c, p] of paths) if (walSize(p) > WAL_TRUNCATE_BYTES) c.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-      }
-      this.#wal = { at: now, dataBytes: walSize(this.#o.dbPath), auxBytes: walSize(this.#o.auxPath) };
+      checkpoint([[this.db, dbPath], [this.aux, auxPath]], truncateDue(now));
+      this.#wal = { at: now, dataBytes: walBytes(dbPath), auxBytes: walBytes(auxPath) };
     } catch (e) {
       this.#wal = { at: now, error: (e as Error).message };
     }
@@ -660,7 +596,7 @@ export class Supervisor {
   #beatNode(): void {
     this.#restoreCheck();
     const queues = this.#queues();
-    const handlers = [...new Set([...this.#catalog.map((c) => c.name)])];
+    const handlers = [...new Set(this.#catalog.map((c) => c.name))];
     try {
       beatNode(this.aux, {
         id: this.#o.nodeId,
@@ -696,7 +632,7 @@ export class Supervisor {
     try {
       f.pending();
     } catch (e) {
-      if (/locked|BUSY/i.test((e as Error).message)) {
+      if (isBusy(e)) {
         setTimeout(() => this.#flush(f), 100);
         return;
       }
@@ -761,10 +697,4 @@ export class Supervisor {
   }
 }
 
-function walSize(path: string): number {
-  try {
-    return Deno.statSync(`${path}-wal`).size;
-  } catch {
-    return 0;
-  }
-}
+const isBusy = (e: unknown) => /locked|busy/i.test((e as Error).message);

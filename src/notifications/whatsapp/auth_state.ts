@@ -20,8 +20,8 @@ export interface StoreAuthState {
   clear(): Promise<void>;
 }
 
-/** Baileys AuthenticationState kept in _whatsapp_auth (one row per key of a session), through the app's store. */
-export async function useStoreAuthState(store: Store, session: string): Promise<StoreAuthState> {
+/** The rows of a session in _whatsapp_auth, by key. */
+export function sessionRows(store: Store, session: string) {
   const rows = store.collection(whatsappAuth);
   const row = (key: string) => rows.query().where("session", "equals", session).where("key", "equals", key).first();
   const read = async <T>(key: string): Promise<T | null> => {
@@ -37,7 +37,15 @@ export async function useStoreAuthState(store: Store, session: string): Promise<
     const r = await row(key);
     if (r) await rows.delete(r.id);
   };
+  const clear = async () => {
+    for (const r of await rows.query().where("session", "equals", session).all()) await rows.delete(r.id);
+  };
+  return { read, write, remove, clear };
+}
 
+/** Baileys AuthenticationState kept in _whatsapp_auth (one row per key of a session), through the app's store. */
+export async function useStoreAuthState(store: Store, session: string): Promise<StoreAuthState> {
+  const { read, write, remove, clear } = sessionRows(store, session);
   const creds = (await read<AuthenticationCreds>("creds")) ?? initAuthCreds();
   const state: AuthenticationState = {
     creds,
@@ -67,7 +75,7 @@ export async function useStoreAuthState(store: Store, session: string): Promise<
     state,
     saveCreds: () => write("creds", state.creds),
     clear: async () => {
-      for (const r of await rows.query().where("session", "equals", session).all()) await rows.delete(r.id);
+      await clear();
       state.creds = initAuthCreds();
     },
   };

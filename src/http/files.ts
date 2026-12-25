@@ -1,12 +1,13 @@
 import type { Hono } from "hono";
 import type { AppEnv, Ctx } from "./app.ts";
-import type { CollectionConfig, Doc } from "../core/types.ts";
+import type { Doc } from "../core/types.ts";
 import { notFound, unauthorized } from "../core/errors.ts";
-import { getCollection } from "../core/registry.ts";
 import { findOne } from "../store/sqlite.ts";
 import { signToken, verifyToken } from "../auth/jwt.ts";
 import { allFields } from "../engine/fields.ts";
 import { recordDir } from "../engine/files.ts";
+import { truthy } from "./form.ts";
+import { findCollection } from "./guards.ts";
 import { serveContent } from "./serve_content.ts";
 import { DEFAULT_THUMB_SIZES, THUMB_CONTENT_TYPES, thumbName, thumbsDir, thumbsFor } from "../files/thumbs.ts";
 
@@ -62,12 +63,9 @@ const BY_EXT: Record<string, string> = {
 
 function contentType(name: string, uploaded: string): string {
   const ext = name.slice(name.lastIndexOf(".")).toLowerCase();
-  const manual = ext === ".svg" || ext === ".css" || ext === ".js" || ext === ".mjs" || ext === ".xlsx";
-  if (manual) return BY_EXT[ext];
-  return uploaded || BY_EXT[ext] || "application/octet-stream";
+  const manual = [".svg", ".css", ".js", ".mjs", ".xlsx"].includes(ext);
+  return (!manual && uploaded) || BY_EXT[ext] || "application/octet-stream";
 }
-
-const truthy = (v: string | undefined) => ["1", "t", "true"].includes((v ?? "").toLowerCase());
 
 export function fileRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
   app.post("/api/files/token", async (c) => {
@@ -80,12 +78,8 @@ export function fileRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
   });
 
   app.get("/api/files/:c/:id/:filename", async (c) => {
-    let col: CollectionConfig;
-    try {
-      col = getCollection(c.req.param("c"), ctx.collections);
-    } catch {
-      throw notFound();
-    }
+    const col = findCollection(ctx, c.req.param("c"));
+    if (!col) throw notFound();
     const id = c.req.param("id");
     const filename = c.req.param("filename");
     const doc = findOne(ctx.db, col, id) as Doc | undefined;

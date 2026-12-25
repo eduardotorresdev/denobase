@@ -20,6 +20,13 @@ const req = (ctx: McpCtx) => engine.makeReq(ctx.app.store, ctx.user);
 /** Record CRUD and batch through the engine as the principal: the REST API's rules, filters and hooks. */
 export function recordTools(host: McpHost, p: string): void {
   const slug = (name: string) => getCollection(name, host.http.collections).slug;
+  /** Where every operation acts, as whom, and what it hands back. */
+  const target = (a: { collection: string; expand?: string; fields?: string }, ctx: McpCtx) => ({
+    collection: slug(a.collection),
+    req: req(ctx),
+    expand: a.expand || undefined,
+    fields: a.fields || undefined,
+  });
 
   host.tool({
     name: `${p}list`,
@@ -39,12 +46,9 @@ export function recordTools(host: McpHost, p: string): void {
     }),
     handler: (a, ctx) =>
       engine.find({
-        collection: slug(a.collection),
-        req: req(ctx),
+        ...target(a, ctx),
         filter: a.filter || undefined,
         sort: a.sort || undefined,
-        expand: a.expand || undefined,
-        fields: a.fields || undefined,
         page: a.page ?? 1,
         perPage: a.perPage ?? 30,
         skipTotal: a.skipTotal,
@@ -59,11 +63,8 @@ export function recordTools(host: McpHost, p: string): void {
     input: z.object({ collection, id: z.string().min(1), expand, fields }),
     handler: (a, ctx) =>
       engine.findById({
-        collection: slug(a.collection),
-        req: req(ctx),
+        ...target(a, ctx),
         id: a.id,
-        expand: a.expand || undefined,
-        fields: a.fields || undefined,
       }),
   });
 
@@ -75,11 +76,8 @@ export function recordTools(host: McpHost, p: string): void {
     input: z.object({ collection, data, expand, fields }),
     handler: (a, ctx) =>
       engine.create({
-        collection: slug(a.collection),
-        req: req(ctx),
+        ...target(a, ctx),
         data: a.data,
-        expand: a.expand || undefined,
-        fields: a.fields || undefined,
       }),
   });
 
@@ -91,12 +89,9 @@ export function recordTools(host: McpHost, p: string): void {
     input: z.object({ collection, id: z.string().min(1), data, expand, fields }),
     handler: (a, ctx) =>
       engine.update({
-        collection: slug(a.collection),
-        req: req(ctx),
+        ...target(a, ctx),
         id: a.id,
         data: a.data,
-        expand: a.expand || undefined,
-        fields: a.fields || undefined,
       }),
   });
 
@@ -164,22 +159,22 @@ async function batchOne(
   ctx: McpCtx,
 ): Promise<unknown> {
   const data = r.data ?? {};
+  const create = () => engine.create({ collection, req: req(ctx), data: r.id ? { ...data, id: r.id } : data });
+  const update = (id: string) => engine.update({ collection, req: req(ctx), id, data });
   const needId = () => {
     if (!r.id) throw badRequest(`${r.action} needs an id.`);
     return r.id;
   };
   switch (r.action) {
     case "create":
-      return await engine.create({ collection, req: req(ctx), data: r.id ? { ...data, id: r.id } : data });
+      return await create();
     case "update":
-      return await engine.update({ collection, req: req(ctx), id: needId(), data });
+      return await update(needId());
     case "upsert": {
       // PB's PUT: an existing id updates, anything else creates with it. Existence is checked as the caller, so a
       // record it cannot read answers like a create (what REST create says too), never an update's rule error.
       const exists = r.id && await ctx.store.collection(collection).findOne(r.id);
-      return exists
-        ? await engine.update({ collection, req: req(ctx), id: r.id!, data })
-        : await engine.create({ collection, req: req(ctx), data: r.id ? { ...data, id: r.id } : data });
+      return exists ? await update(r.id!) : await create();
     }
     case "delete":
       await engine.remove({ collection, req: req(ctx), id: needId() });

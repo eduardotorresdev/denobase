@@ -29,9 +29,8 @@ import type {
   ReceiptStatus,
   SendResult,
 } from "../types.ts";
-import { type StoreAuthState, useStoreAuthState } from "./auth_state.ts";
+import { sessionRows, type StoreAuthState, useStoreAuthState } from "./auth_state.ts";
 import { silentLogger } from "./logger.ts";
-import { whatsappAuthCollection as whatsappAuth } from "../schema.ts";
 
 /** Row key of the address book inside the session's _whatsapp_auth rows: logout drops it with the session. */
 const CONTACTS_KEY = "pbs-contacts";
@@ -104,13 +103,9 @@ export interface WhatsAppMe {
 
 /** Baileys content and options of a quoted reply with mentions. */
 export function toReply(r: WhatsAppReply): { content: AnyMessageContent; quoted: WAMessage } {
-  const remoteJid = toJid(r.to);
   return {
     content: { text: r.text, mentions: r.mentions ?? [], linkPreview: null },
-    quoted: {
-      key: { remoteJid, id: r.quotedId, fromMe: false, participant: r.quotedAuthor || undefined },
-      message: { conversation: r.quotedText ?? "" },
-    },
+    ...quotedOf(toJid(r.to), { id: r.quotedId, author: r.quotedAuthor, text: r.quotedText })!,
   };
 }
 
@@ -247,9 +242,11 @@ export class WhatsAppWebProvider implements Provider {
   #stopped = true;
   #reconnect: ReturnType<typeof setTimeout> | undefined;
   readonly #session: string;
+  readonly #rows: ReturnType<typeof sessionRows>;
 
   constructor(private readonly store: Store, private readonly opts: WhatsAppWebOptions = {}) {
     this.#session = opts.session ?? "default";
+    this.#rows = sessionRows(store, this.#session);
   }
 
   status(): ProviderStatus {
@@ -290,14 +287,17 @@ export class WhatsAppWebProvider implements Provider {
 
   async send(msg: NotificationMessage): Promise<SendResult> {
     const to = toJid(msg.to);
-    const sent = await this.#ready().sendMessage(to, toContent(msg), quotedOf(to, msg.reply));
-    return { externalId: sent?.key.id ?? undefined };
+    return await this.#sendTo(to, toContent(msg), quotedOf(to, msg.reply));
   }
 
   /** Sends text quoting a received message and mentioning jids (the reply a group expects). */
   async reply(r: WhatsAppReply): Promise<SendResult> {
     const { content, quoted } = toReply(r);
-    const sent = await this.#ready().sendMessage(toJid(r.to), content, { quoted });
+    return await this.#sendTo(toJid(r.to), content, { quoted });
+  }
+
+  async #sendTo(jid: string, content: AnyMessageContent, opts?: { quoted: WAMessage }): Promise<SendResult> {
+    const sent = await this.#ready().sendMessage(jid, content, opts);
     return { externalId: sent?.key.id ?? undefined };
   }
 
@@ -350,10 +350,9 @@ export class WhatsAppWebProvider implements Provider {
   /** Reacts to a received message with an emoji; "" takes the reaction back. */
   async react(chatId: string, id: string, emoji: string, participant?: string): Promise<SendResult> {
     const remoteJid = toJid(chatId);
-    const sent = await this.#ready().sendMessage(remoteJid, {
+    return await this.#sendTo(remoteJid, {
       react: { text: emoji, key: { remoteJid, id, fromMe: false, participant } },
     });
-    return { externalId: sent?.key.id ?? undefined };
   }
 
   /** Bytes of an inbound media message (InboundMessage.raw). */
@@ -368,15 +367,7 @@ export class WhatsAppWebProvider implements Provider {
   #contacts: Record<string, WhatsAppContact> | null = null;
 
   async #book(): Promise<Record<string, WhatsAppContact>> {
-    if (this.#contacts) return this.#contacts;
-    const row = await this.#contactsRow();
-    this.#contacts = (row?.value as Record<string, WhatsAppContact> | undefined) ?? {};
-    return this.#contacts;
-  }
-
-  #contactsRow() {
-    return this.store.collection(whatsappAuth).query()
-      .where("session", "equals", this.#session).where("key", "equals", CONTACTS_KEY).first();
+    return this.#contacts ??= await this.#rows.read<Record<string, WhatsAppContact>>(CONTACTS_KEY) ?? {};
   }
 
   // Serialized: history sync fires contact batches back to back.
@@ -385,11 +376,7 @@ export class WhatsAppWebProvider implements Provider {
   #learn(updates: Parameters<typeof mergeContacts>[1]): void {
     this.#saving = this.#saving.then(async () => {
       const book = await this.#book();
-      if (!mergeContacts(book, updates)) return;
-      const rows = this.store.collection(whatsappAuth);
-      const row = await this.#contactsRow();
-      if (row) await rows.update(row.id, { value: book });
-      else await rows.create({ session: this.#session, key: CONTACTS_KEY, value: book });
+      if (mergeContacts(book, updates)) await this.#rows.write(CONTACTS_KEY, book);
     }).catch(() => {});
   }
 

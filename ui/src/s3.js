@@ -77,14 +77,9 @@ export const PROVIDERS = [
 
 export const provider = (id) => PROVIDERS.find((p) => p.id === id) || PROVIDERS.at(-1);
 
-const hostOf = (endpoint) => {
-  if (!endpoint) return "";
-  try {
-    return new URL(/^https?:\/\//i.test(endpoint) ? endpoint : `https://${endpoint}`).hostname.toLowerCase();
-  } catch {
-    return "";
-  }
-};
+/** URL of an endpoint typed with or without its scheme; null when it is not one. */
+const toUrl = (text) => URL.parse(/^https?:\/\//i.test(text) ? text : `https://${text}`);
+const hostOf = (endpoint) => toUrl(endpoint || "")?.hostname ?? "";
 
 /** Hosts a bucket subdomain can't resolve on (the server's check suggests the same). */
 export const needsPathStyle = (endpoint) => {
@@ -106,80 +101,59 @@ export function detectProvider(endpoint) {
   return { id: "other" };
 }
 
+/** Bucket URLs of the providers that name the region in the host: [host, provider], groups 1 = bucket, 2 = region. */
+const HOSTS = [
+  [/^(?:(.+)\.)?s3[.-]([a-z0-9-]+)\.amazonaws\.com$/, "aws"],
+  [/^(.+)\.s3\.amazonaws\.com$/, "aws"],
+  [/^(?:(.+)\.)?s3\.([a-z0-9-]+)\.backblazeb2\.com$/, "b2"],
+  [/^(?:(.+)\.)?([a-z]+\d)\.digitaloceanspaces\.com$/, "spaces"],
+];
+
 /**
  * Reads whatever a user copies from a provider console: an s3:// URI, a virtual-host or path-style bucket URL, an
  * object URL, or a bare endpoint. Returns the settings it pins down plus the provider; null when it is not a URL.
  */
 export function parseS3Url(text) {
-  const raw = String(text || "").trim();
-  if (!raw) return null;
-  let m;
-  if ((m = raw.match(/^s3:\/\/([^/\s]+)/i))) return { bucket: m[1] };
-  let u;
-  try {
-    u = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
-  } catch {
-    return null;
-  }
-  const h = u.hostname.toLowerCase();
+  const raw = text.trim();
+  const uri = raw.match(/^s3:\/\/([^/\s]+)/i);
+  if (uri) return { bucket: uri[1] };
+  const u = toUrl(raw);
+  const h = u?.hostname ?? "";
   if (!h.includes(".") && h !== "localhost") return null;
   const firstSeg = decodeURIComponent(u.pathname.split("/").filter(Boolean)[0] || "");
-  const origin = `${u.protocol}//${u.host}`;
 
-  // AWS: <bucket>.s3.<region>.amazonaws.com, <bucket>.s3.amazonaws.com, s3.<region>.amazonaws.com/<bucket>.
-  if ((m = h.match(/^(.+)\.s3[.-]([a-z0-9-]+)\.amazonaws\.com$/))) {
-    return out("aws", `https://s3.${m[2]}.amazonaws.com`, m[1], m[2], false);
+  for (const [re, id] of HOSTS) {
+    const m = h.match(re);
+    if (!m) continue;
+    const region = m[2] || "us-east-1";
+    // On AWS a bucket in the path says path style; B2 and Spaces show it there and still take the virtual host.
+    return out(id, provider(id).endpoint({ region }), m[1] || firstSeg, region, id === "aws" && !m[1] && !!firstSeg);
   }
-  if ((m = h.match(/^(.+)\.s3\.amazonaws\.com$/))) {
-    return out("aws", "https://s3.us-east-1.amazonaws.com", m[1], "us-east-1", false);
-  }
-  if ((m = h.match(/^s3[.-]([a-z0-9-]+)\.amazonaws\.com$/))) {
-    return out("aws", `https://s3.${m[1]}.amazonaws.com`, firstSeg, m[1], !!firstSeg);
-  }
+  const { id } = detectProvider(u.origin);
   // R2: <account>.r2.cloudflarestorage.com/<bucket> (also the eu/fedramp jurisdictions).
-  if ((m = h.match(/^([a-f0-9]{32})\.((?:[a-z]+\.)?r2\.cloudflarestorage\.com)$/))) {
-    return out("r2", `https://${m[1]}.${m[2]}`, firstSeg, "auto", true);
-  }
-  // B2: <bucket>.s3.<region>.backblazeb2.com or s3.<region>.backblazeb2.com/<bucket>.
-  if ((m = h.match(/^(.+)\.s3\.([a-z0-9-]+)\.backblazeb2\.com$/))) {
-    return out("b2", `https://s3.${m[2]}.backblazeb2.com`, m[1], m[2], false);
-  }
-  if ((m = h.match(/^s3\.([a-z0-9-]+)\.backblazeb2\.com$/))) {
-    return out("b2", `https://s3.${m[1]}.backblazeb2.com`, firstSeg, m[1], false);
-  }
-  // Spaces: <bucket>.<region>.digitaloceanspaces.com or <region>.digitaloceanspaces.com/<bucket>.
-  if ((m = h.match(/^(.+)\.([a-z]+\d)\.digitaloceanspaces\.com$/))) {
-    return out("spaces", `https://${m[2]}.digitaloceanspaces.com`, m[1], m[2], false);
-  }
-  if ((m = h.match(/^([a-z]+\d)\.digitaloceanspaces\.com$/))) {
-    return out("spaces", `https://${m[1]}.digitaloceanspaces.com`, firstSeg, m[1], false);
-  }
+  if (id === "r2") return out(id, `https://${h}`, firstSeg, "auto", true);
   // Anything else: the first path segment is the bucket (path style), as MinIO and most self-hosted servers show it.
-  const id = detectProvider(origin).id;
-  return out(id, origin, firstSeg, undefined, true);
+  return out(id, u.origin, firstSeg, undefined, true);
 
   function out(id, endpoint, bucket, region, pathStyle) {
-    const r = { provider: id, endpoint };
-    if (bucket) r.bucket = bucket;
-    if (region) r.region = region;
-    r.forcePathStyle = pathStyle || needsPathStyle(endpoint);
-    return r;
+    return {
+      provider: id,
+      endpoint,
+      ...(bucket && { bucket }),
+      ...(region && { region }),
+      forcePathStyle: pathStyle || needsPathStyle(endpoint),
+    };
   }
 }
 
 /** The URL `key` lives at with this config: what path style vs virtual host changes, shown before saving. */
 export function objectUrl(cfg, key) {
-  const endpoint = (cfg.endpoint || "").trim() || `https://s3.${cfg.region || "us-east-1"}.amazonaws.com`;
-  let u;
-  try {
-    u = new URL(/^https?:\/\//i.test(endpoint) ? endpoint : `https://${endpoint}`);
-  } catch {
-    return "";
-  }
+  const u = toUrl((cfg.endpoint || "").trim() || provider("aws").endpoint(cfg));
+  if (!u) return "";
   const bucket = cfg.bucket || "<bucket>";
   const base = u.pathname.replace(/\/$/, "");
   return cfg.forcePathStyle
-    ? `${u.protocol}//${u.host}${base}/${bucket}/${key}`
+    ? `${u.origin}${base}/${bucket}/${key}`
     : `${u.protocol}//${bucket}.${u.host}${base}/${key}`;
 }
 

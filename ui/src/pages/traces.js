@@ -3,6 +3,7 @@
 
 import {
   badge,
+  chip,
   confirm,
   copyButton,
   empty,
@@ -11,20 +12,22 @@ import {
   formattedDate,
   jsonView,
   loading,
+  loadInto,
   page,
-  pager,
-  pbDate,
+  searchBar,
+  table,
   toast,
+  toggleChip,
 } from "../ui.js";
-import { showLog, statsChart } from "./logs.js";
+import { chartHead, httpBadge, resultsBox, showLog, statsChart } from "./logs.js";
 
-export const KINDS = ["internal", "server", "client", "producer", "consumer"];
-// OTel's UNSET is "no error recorded": shown as ok, like an explicit OK; only errors stand out.
-const STATUS = [
-  { value: 0, label: "ok", kind: "neutral" },
-  { value: 1, label: "ok", kind: "neutral" },
-  { value: 2, label: "error", kind: "danger" },
-];
+/** Kind chips: label and filter. */
+const TYPES = {
+  http: ["HTTP", "kind=1"],
+  cron: ["Cron", 'name~"cron "'],
+  worker: ["Jobs", 'name~"worker "'],
+};
+const KINDS = ["internal", "server", "client", "producer", "consumer"];
 const TRACE_ID = /^[0-9a-f]{32}$/i;
 const PERIODS = [
   { label: "Last hour", ms: 3600_000 },
@@ -32,27 +35,11 @@ const PERIODS = [
   { label: "7d", ms: 7 * 864e5 },
 ];
 
-const api = (path, opts = {}) => app.pb.send(path, { method: "GET", ...opts });
 const slowMs = () => app.store.settings?.traces?.slowMs || 1000;
 const ms = (n) => (n == null ? "" : n >= 1000 ? `${(n / 1000).toFixed(2)}s` : `${Number(n).toFixed(n < 10 ? 2 : 1)}ms`);
-/** Span start is epoch µs; the API also gives `created` (PB date), used for display. */
-const startDate = (us) => pbDate(new Date(Math.floor(us / 1000)));
-
-export function statusBadge(status) {
-  const s = STATUS.find((x) => x.value === status) || STATUS[0];
-  return badge(s.label, s.kind);
-}
-
-function httpStatus(attrs) {
-  const code = attrs?.["http.response.status_code"];
-  if (!code) return null;
-  return badge(String(code), code >= 500 ? "danger" : code >= 400 ? "warning" : "success");
-}
-
-/** Hourly stats rows -> the bar chart rows logs.js draws ({ date, total, errors }). */
-function chartRows(stats) {
-  return stats.map((r) => ({ date: r.date, total: r.total, errors: r.errors }));
-}
+/** OTel's UNSET is "no error recorded": shown as ok, like an explicit OK; only errors stand out. */
+const statusBadge = (status) => status === 2 ? badge("error", "danger") : badge("ok");
+const httpStatus = (attrs) => httpBadge(attrs?.["http.response.status_code"]);
 
 /** Root filters: the chips speak of the trace (its root), not of any span inside it. */
 const ERRORS = "(root=1&&status=2)";
@@ -60,62 +47,45 @@ const slowFilter = () => `(root=1&&duration>=${slowMs()})`;
 
 function tracesTable(items, onOpen) {
   const max = Math.max(...items.map((x) => x.duration), 1);
-  return t.div(
-    { className: "table-wrap" },
-    t.table(
-      { className: "table table-dense" },
-      t.thead(
-        null,
-        t.tr(
+  return table(
+    ["Status", "Name", "HTTP", { textContent: "Duration", style: "width:180px" }, "Spans", "Trace id", "Started"],
+    items.map((tr) =>
+      t.tr(
+        {
+          className: "clickable",
+          onclick: () => onOpen(tr),
+        },
+        t.td(null, statusBadge(tr.status)),
+        t.td({ className: "mono ellipsis", title: tr.name, textContent: tr.name }),
+        t.td(null, httpStatus(tr.attributes)),
+        t.td(
           null,
-          t.th({ textContent: "Status" }),
-          t.th({ textContent: "Name" }),
-          t.th({ textContent: "HTTP" }),
-          t.th({ textContent: "Duration", style: "width:180px" }),
-          t.th({ textContent: "Spans" }),
-          t.th({ textContent: "Trace id" }),
-          t.th({ textContent: "Started" }),
-        ),
-      ),
-      t.tbody(
-        null,
-        ...items.map((tr) =>
-          t.tr(
-            { className: "clickable", onclick: () => onOpen(tr) },
-            t.td(null, statusBadge(tr.status)),
-            t.td({ className: "mono ellipsis", title: tr.name, textContent: tr.name }),
-            t.td(null, httpStatus(tr.attributes)),
-            t.td(
-              null,
-              t.div(
-                { className: "row", style: "flex-wrap:nowrap;gap:6px" },
-                t.div(
-                  { className: "trace-bar-track", style: "flex:1;margin:0" },
-                  t.i({
-                    className: `trace-bar ${tr.status === 2 ? "root" : ""}`,
-                    style: `left:0;width:${Math.max(1, (tr.duration / max) * 100).toFixed(2)}%`,
-                  }),
-                ),
-                t.span({
-                  className: "mono muted",
-                  style: "min-width:58px;text-align:right",
-                  textContent: ms(tr.duration),
-                }),
-              ),
+          t.div(
+            { className: "row", style: "flex-wrap:nowrap;gap:6px" },
+            t.div(
+              { className: "trace-bar-track", style: "flex:1;margin:0" },
+              t.i({
+                className: `trace-bar ${tr.status === 2 ? "root" : ""}`,
+                style: `left:0;width:${Math.max(1, (tr.duration / max) * 100).toFixed(2)}%`,
+              }),
             ),
-            t.td(
-              { className: "mono muted" },
-              `${tr.spanCount}`,
-              tr.errorCount
-                ? t.span({ style: "color:var(--danger, #c00)", textContent: ` · ${tr.errorCount} err` })
-                : null,
-            ),
-            t.td({ className: "mono muted", textContent: tr.traceId.slice(0, 12) }),
-            t.td(null, formattedDate(tr.created || startDate(tr.start))),
-          )
+            t.span({
+              className: "mono muted",
+              style: "min-width:58px;text-align:right",
+              textContent: ms(tr.duration),
+            }),
+          ),
         ),
-      ),
+        t.td(
+          { className: "mono muted" },
+          `${tr.spanCount}`,
+          tr.errorCount ? t.span({ style: "color:var(--danger, #c00)", textContent: ` · ${tr.errorCount} err` }) : null,
+        ),
+        t.td({ className: "mono muted", textContent: tr.traceId.slice(0, 12) }),
+        t.td(null, formattedDate(tr.created)),
+      )
     ),
+    "table table-dense",
   );
 }
 
@@ -142,105 +112,64 @@ function listPage(route) {
     error: null,
   });
 
-  function fullFilter() {
-    const parts = [];
-    if (s.filter.trim()) parts.push(`(${s.filter.trim()})`);
-    if (s.errorsOnly) parts.push(ERRORS);
-    if (s.slowOnly) parts.push(slowFilter());
-    if (s.kind === "http") parts.push("kind=1");
-    if (s.kind === "cron") parts.push('name~"cron "');
-    if (s.kind === "worker") parts.push('name~"worker "');
-    return parts.join("&&");
-  }
+  const fullFilter = () =>
+    [
+      s.filter.trim() && `(${s.filter.trim()})`,
+      s.errorsOnly && ERRORS,
+      s.slowOnly && slowFilter(),
+      TYPES[s.kind]?.[1],
+    ].filter(Boolean).join("&&");
 
-  async function load() {
-    s.loading = true;
-    s.error = null;
-    const filter = fullFilter();
-    // The period goes apart from the filter: the server applies it to the roots by index.
-    const p = PERIODS[s.period];
-    const since = p ? new Date(Date.now() - p.ms).toISOString().replace("T", " ") : "";
-    try {
+  const load = () =>
+    loadInto(s, async () => {
+      const filter = fullFilter();
+      // The period goes apart from the filter: the server applies it to the roots by index.
+      const p = PERIODS[s.period];
+      const since = p ? new Date(Date.now() - p.ms).toISOString().replace("T", " ") : "";
       const q = (o) => new URLSearchParams({ ...o, since }).toString();
       const [list, stats, sum] = await Promise.all([
-        api(`/api/traces?${q({ filter, sort: "-start", page: s.page, perPage: s.perPage })}`, {
+        app.pb.send(`/api/traces?${q({ filter, sort: "-start", page: s.page, perPage: s.perPage })}`, {
           requestKey: "traces-list",
         }),
-        api(`/api/traces/stats?${q({ filter })}`, { requestKey: "traces-stats" }),
-        api(`/api/traces/stats?${q({ filter, groupBy: "total" })}`, { requestKey: "traces-total" }),
+        app.pb.send(`/api/traces/stats?${q({ filter })}`, { requestKey: "traces-stats" }),
+        app.pb.send(`/api/traces/stats?${q({ filter, groupBy: "total" })}`, { requestKey: "traces-total" }),
       ]);
-      s.sum = sum;
-      s.items = list.items;
-      s.totalItems = list.totalItems;
-      s.totalPages = list.totalPages;
-      s.stats = stats;
-    } catch (err) {
-      if (err?.isAbort) return;
-      s.error = err;
-    } finally {
-      s.loading = false;
-    }
-  }
+      Object.assign(s, { sum, stats, items: list.items, totalItems: list.totalItems, totalPages: list.totalPages });
+    });
 
   function reload() {
     s.page = 1;
     load();
   }
 
-  function search(e) {
-    e.preventDefault();
+  function search() {
     const v = s.draft.trim();
     if (TRACE_ID.test(v)) {
       globalThis.location.hash = `#/traces/${v.toLowerCase()}`;
-      return;
+    } else {
+      s.filter = v;
+      reload();
     }
-    s.filter = v;
-    reload();
   }
 
-  const chip = (label, active, onclick, black = false) =>
-    t.button({
-      type: "button",
-      className: () => `chip ${active() ? "active" : ""} ${black ? "chip-black" : ""}`,
-      textContent: label,
-      onclick,
-    });
-
   const chartBox = t.div({ className: "card" });
-  const tableBox = t.div({ className: "stack" });
 
   watch(() => {
     const sum = s.sum;
     chartBox.replaceChildren(
-      t.div(
-        { className: "card-head" },
-        t.div({ className: "card-title", style: "margin:0", textContent: "Traces per hour" }),
-        t.div(
-          { className: "legend" },
-          t.span({}, t.i(), `${sum.total} traces`),
-          t.span({}, t.i({ className: "err" }), `${sum.errors} errors`),
-          sum.total
-            ? t.span({
-              className: "mono muted",
-              textContent: `p50 ${ms(sum.p50)} · p95 ${ms(sum.p95)} · p99 ${ms(sum.p99)}`,
-            })
-            : null,
-        ),
+      chartHead(
+        "Traces per hour",
+        "traces",
+        sum.total,
+        sum.errors,
+        sum.total
+          ? t.span({
+            className: "mono muted",
+            textContent: `p50 ${ms(sum.p50)} · p95 ${ms(sum.p95)} · p99 ${ms(sum.p99)}`,
+          })
+          : null,
       ),
-      s.stats.length ? statsChart(chartRows(s.stats)) : s.loading ? loading() : empty("No traces for this filter."),
-    );
-  });
-
-  watch(() => {
-    if (s.error) return tableBox.replaceChildren(errorState(s.error, load));
-    if (s.loading && !s.items.length) return tableBox.replaceChildren(loading());
-    if (!s.items.length) return tableBox.replaceChildren(empty("No traces match the filter."));
-    tableBox.replaceChildren(
-      tracesTable(s.items, (tr) => (globalThis.location.hash = `#/traces/${tr.traceId}`)),
-      pager(s, (p) => {
-        s.page = p;
-        load();
-      }),
+      s.stats.length ? statsChart(s.stats) : s.loading ? loading() : empty("No traces for this filter."),
     );
   });
 
@@ -249,7 +178,7 @@ function listPage(route) {
   async function clearAll() {
     if (!(await confirm("Delete every stored trace?", { danger: true, yes: "Delete all" }))) return;
     try {
-      await api("/api/traces", { method: "DELETE" });
+      await app.pb.send("/api/traces", { method: "DELETE" });
       toast("Traces deleted.", "success");
       reload();
     } catch (err) {
@@ -266,39 +195,13 @@ function listPage(route) {
     ),
     t.div(
       { className: "card stack" },
-      t.form(
-        { className: "searchbar", onsubmit: search },
-        t.input({
-          className: "input",
-          placeholder: 'Trace id, or filter e.g. name~"/api/collections" && duration>100',
-          value: () => s.draft,
-          oninput: (e) => (s.draft = e.target.value),
-        }),
-        t.button({ className: "btn btn-sm", type: "submit", textContent: "Search" }),
-        t.button({
-          className: "btn btn-sm btn-ghost",
-          type: "button",
-          textContent: "Clear",
-          hidden: () => !s.filter,
-          onclick: () => {
-            s.draft = "";
-            s.filter = "";
-            reload();
-          },
-        }),
-      ),
+      searchBar(s, 'Trace id, or filter e.g. name~"/api/collections" && duration>100', search),
       t.div(
         { className: "chips" },
-        chip("Errors only", () => s.errorsOnly, () => {
-          s.errorsOnly = !s.errorsOnly;
-          reload();
-        }, true),
-        chip(() => `Slow (≥${slowMs()}ms)`, () => s.slowOnly, () => {
-          s.slowOnly = !s.slowOnly;
-          reload();
-        }),
+        toggleChip("Errors only", s, "errorsOnly", reload, true),
+        toggleChip(() => `Slow (≥${slowMs()}ms)`, s, "slowOnly", reload),
         t.span({ className: "muted", style: "font-size:12px;margin:0 4px", textContent: "Type" }),
-        ...[["http", "HTTP"], ["cron", "Cron"], ["worker", "Jobs"]].map(([k, label]) =>
+        ...Object.entries(TYPES).map(([k, [label]]) =>
           chip(label, () => s.kind === k, () => {
             s.kind = s.kind === k ? "" : k;
             reload();
@@ -314,7 +217,12 @@ function listPage(route) {
       ),
     ),
     chartBox,
-    tableBox,
+    resultsBox(
+      s,
+      load,
+      "No traces match the filter.",
+      (items) => tracesTable(items, (tr) => (globalThis.location.hash = `#/traces/${tr.traceId}`)),
+    ),
   );
 }
 
@@ -323,17 +231,14 @@ function attrsTable(attrs) {
   if (!rows.length) return t.div({ className: "muted", textContent: "No attributes." });
   return t.div(
     { className: "trace-attrs" },
-    ...rows.map(([k, v]) =>
-      t.div(
+    ...rows.map(([k, v]) => {
+      const text = typeof v === "string" ? v : JSON.stringify(v);
+      return t.div(
         { className: "trace-attr" },
         t.span({ className: "mono muted", textContent: k }),
-        t.span({
-          className: "mono",
-          title: typeof v === "string" ? v : JSON.stringify(v),
-          textContent: typeof v === "string" ? v : JSON.stringify(v),
-        }),
-      )
-    ),
+        t.span({ className: "mono", title: text, textContent: text }),
+      );
+    }),
   );
 }
 
@@ -421,17 +326,18 @@ function waterfall(root, onSelect) {
 
 /** One trace: header, waterfall, the selected span's attributes and events, and its logs. */
 async function detailPage(id) {
+  const back = t.a({ className: "btn btn-sm btn-ghost", href: "#/traces", textContent: "Back" });
   let tr;
   try {
-    tr = await api(`/api/traces/${encodeURIComponent(id)}`, { requestKey: "trace-view" });
+    tr = await app.pb.send(`/api/traces/${encodeURIComponent(id)}`, { requestKey: "trace-view" });
   } catch (err) {
     return page(
       "Trace",
-      t.a({ className: "btn btn-sm btn-ghost", href: "#/traces", textContent: "Back" }),
+      back,
       err?.status === 404 ? empty(`Trace ${id} not found (not sampled, or already cleaned up).`) : errorState(err),
     );
   }
-  const root = tr.root;
+  const { root, logs } = tr;
   const sel = store({ span: root });
   const detailBox = t.div({ className: "card" });
   watch(() => detailBox.replaceChildren(spanDetail(sel.span)));
@@ -440,10 +346,10 @@ async function detailPage(id) {
     "Trace",
     t.div(
       { className: "row" },
-      t.a({ className: "btn btn-sm btn-ghost", href: "#/traces", textContent: "Back" }),
+      back,
       // Only request traces write activity logs (crons, workers and the logs API itself do not): 0 says so.
-      tr.logs?.length
-        ? t.a({ className: "btn btn-sm", href: logsHref, textContent: `View logs (${tr.logs.length})` })
+      logs.length
+        ? t.a({ className: "btn btn-sm", href: logsHref, textContent: `View logs (${logs.length})` })
         : t.button({ className: "btn btn-sm", disabled: true, title: "No logs in this trace", textContent: "No logs" }),
     ),
     t.div(
@@ -454,7 +360,7 @@ async function detailPage(id) {
         httpStatus(root.attributes),
         t.strong({ className: "mono", textContent: root.name }),
         t.div({ className: "spacer" }),
-        formattedDate(root.created || startDate(root.start)),
+        formattedDate(root.created),
       ),
       t.div(
         { className: "row" },
@@ -464,17 +370,17 @@ async function detailPage(id) {
         t.div({ className: "spacer" }),
         t.span({
           className: "mono muted",
-          textContent: `${ms(root.duration)} · ${tr.spans} spans · ${tr.logs?.length || 0} logs`,
+          textContent: `${ms(root.duration)} · ${tr.spans} spans · ${logs.length} logs`,
         }),
       ),
     ),
     t.div({ className: "card" }, waterfall(root, (n) => (sel.span = n))),
     detailBox,
-    tr.logs?.length
+    logs.length
       ? t.div(
         { className: "card" },
         t.div({ className: "card-title", textContent: "Logs in this trace" }),
-        ...tr.logs.map((l) =>
+        ...logs.map((l) =>
           t.div(
             { className: "log-line clickable", onclick: () => showLog(l) },
             t.span({ className: "mono muted", textContent: formatDate(l.created).slice(11) }),

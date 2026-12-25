@@ -5,7 +5,7 @@ import type { CollectionConfig, Doc } from "../core/types.ts";
 import { badRequest, forbidden, notFound, unauthorized } from "../core/errors.ts";
 import { isSameAuth } from "../realtime/mod.ts";
 import { getCollection } from "../core/registry.ts";
-import { readBody } from "./form.ts";
+import { readBody, required, str, truthy, validate } from "./form.ts";
 import { authAlert } from "../auth/alert.ts";
 import { realIp } from "./logs.ts";
 import { LEVEL } from "../logs/mod.ts";
@@ -23,8 +23,8 @@ function authCollection(ctx: Ctx, slug: string): CollectionConfig {
   return col;
 }
 
-function otpEnabled(col: CollectionConfig): boolean {
-  return typeof col.auth === "object" && !!col.auth.otp?.enabled;
+export function otpEnabled(col: CollectionConfig | undefined): boolean {
+  return typeof col?.auth === "object" && !!col.auth.otp?.enabled;
 }
 
 /**
@@ -33,14 +33,8 @@ function otpEnabled(col: CollectionConfig): boolean {
  */
 export function loginAlert(c: Context<AppEnv>, ctx: Ctx, col: CollectionConfig, recordId: string): void {
   if (typeof col.auth !== "object" || !col.auth.authAlert?.enabled) return;
-  const avisar = (e: unknown) => {
-    const error = e instanceof Error ? e.message : String(e);
-    try {
-      ctx.logs.add(LEVEL.warn, "[recordAuthResponse] Failed to send login alert", { error }, 0);
-    } catch {
-      console.error("login alert failed", error);
-    }
-  };
+  const failed = (e: unknown) =>
+    mailFailed(ctx, LEVEL.warn, "[recordAuthResponse] Failed to send login alert", e, "login alert failed");
   try {
     authAlert(ctx.db, ctx.mailer, {
       collection: col.slug,
@@ -48,20 +42,24 @@ export function loginAlert(c: Context<AppEnv>, ctx: Ctx, col: CollectionConfig, 
       ip: realIp(c, ctx),
       userAgent: c.req.header("user-agent") ?? "",
       meta: ctx.settings.meta,
-      onMailError: avisar,
+      onMailError: failed,
     });
   } catch (e) {
-    avisar(e);
+    failed(e);
   }
 }
 
 /** PB logs a failed OTP mail as an error; the request already answered with the otpId. */
-export function otpMailFailed(ctx: Ctx, e: unknown): void {
+export const otpMailFailed = (ctx: Ctx, e: unknown): void =>
+  mailFailed(ctx, LEVEL.error, "Failed to send OTP email", e);
+
+/** To the activity log, or to the console when that fails too. */
+function mailFailed(ctx: Ctx, level: number, message: string, e: unknown, fallback = message): void {
   const error = e instanceof Error ? e.message : String(e);
   try {
-    ctx.logs.add(LEVEL.error, "Failed to send OTP email", { error }, 0);
+    ctx.logs.add(level, message, { error }, 0);
   } catch {
-    console.error("Failed to send OTP email", error);
+    console.error(fallback, error);
   }
 }
 
@@ -71,6 +69,12 @@ function requestHeaders(c: Context<AppEnv>): Record<string, string> {
   c.req.raw.headers.forEach((v, k) => (out[k.toLowerCase().replaceAll("-", "_")] = v));
   return out;
 }
+
+/** What the reader asked to get back: ?expand and ?fields. */
+const shape = (c: Context<AppEnv>) => ({
+  expand: c.req.query("expand") || undefined,
+  fields: c.req.query("fields") || undefined,
+});
 
 /** GET/POST /api/collections/:c/records, GET/PATCH/DELETE /records/:id. */
 export function recordRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
@@ -88,27 +92,14 @@ export function recordRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
       sort: q.sort || undefined,
       page: int(q.page, 1),
       perPage: Math.min(int(q.perPage, 30), 1000),
-      expand: q.expand || undefined,
-      fields: q.fields || undefined,
+      ...shape(c),
       requestInfo: { query: q, headers: requestHeaders(c) },
-      skipTotal: ["1", "t", "true"].includes((q.skipTotal ?? "").toLowerCase()),
+      skipTotal: truthy(q.skipTotal),
     });
     return c.json(out);
   });
   app.get(`${BASE}/records/:id`, async (c) => {
-    const q = c.req.query();
-    const doc = await s.findById({
-      collection: slug(c),
-      req: req(c),
-      id: c.req.param("id"),
-      expand: q.expand || undefined,
-      fields: q.fields || undefined,
-    });
-    return c.json(doc);
-  });
-  const shape = (c: Context<AppEnv>) => ({
-    expand: c.req.query("expand") || undefined,
-    fields: c.req.query("fields") || undefined,
+    return c.json(await s.findById({ collection: slug(c), req: req(c), id: c.req.param("id"), ...shape(c) }));
   });
   app.post(`${BASE}/records`, async (c) => {
     const doc = await s.create({ collection: slug(c), req: req(c), data: await readBody(c, col(c)), ...shape(c) });
@@ -141,8 +132,7 @@ export function ownRecord(ctx: Ctx, col: CollectionConfig, id: string, c?: Conte
     req: ctx.s.makeReq(ctx.store, self),
     id,
     overrideAccess: true,
-    expand: c?.req.query("expand") || undefined,
-    fields: c?.req.query("fields") || undefined,
+    ...(c && shape(c)),
   });
 }
 
@@ -159,15 +149,11 @@ export function authRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
   app.post(`${BASE}/auth-with-password`, async (c) => {
     const col = authCollection(ctx, c.req.param("c") ?? "");
     const b = await readBody(c);
-    const identity = typeof b.identity === "string" ? b.identity.trim() : "";
-    const password = typeof b.password === "string" ? b.password : "";
-    if (!identity || !password) {
-      const blank = { code: "validation_required", message: "Cannot be blank." };
-      throw badRequest("Failed to authenticate.", {
-        ...(identity ? {} : { identity: blank }),
-        ...(password ? {} : { password: blank }),
-      });
-    }
+    const [identity, password] = [str(b.identity).trim(), str(b.password)];
+    validate(
+      { identity: identity ? null : required, password: password ? null : required },
+      "Failed to authenticate.",
+    );
     const cred = s.credentials(db, col.slug, { email: identity });
     // Same message for unknown email and wrong password so accounts can't be enumerated.
     if (!cred || !cred.passwordHash || !(await s.verifyPassword(password, cred.passwordHash))) {
@@ -181,13 +167,8 @@ export function authRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
   app.post(`${BASE}/request-otp`, async (c) => {
     const col = authCollection(ctx, c.req.param("c") ?? "");
     if (!otpEnabled(col)) throw badRequest("The collection is not configured to allow OTP authentication.");
-    const b = await readBody(c);
-    const email = typeof b.email === "string" ? b.email.trim() : "";
-    if (!email) {
-      throw badRequest("An error occurred while validating the submitted data.", {
-        email: { code: "validation_required", message: "Cannot be blank." },
-      });
-    }
+    const email = str((await readBody(c)).email).trim();
+    validate({ email: email ? null : required });
     return c.json(
       await s.requestOtp(db, ctx.mailer, col.slug, email, ctx.settings.meta, (e) => otpMailFailed(ctx, e)),
     );
@@ -197,8 +178,7 @@ export function authRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     const col = authCollection(ctx, c.req.param("c") ?? "");
     if (!otpEnabled(col)) throw badRequest("The collection is not configured to allow OTP authentication.");
     const b = await readBody(c);
-    const otpId = typeof b.otpId === "string" ? b.otpId : "";
-    const password = typeof b.password === "string" ? b.password : "";
+    const [otpId, password] = [str(b.otpId), str(b.password)];
     if (!otpId || !password) throw badRequest("Failed to authenticate.");
     const doc = await s.verifyOtp(db, col.slug, otpId, password);
     const res = await authResponse(c, col, doc.id);
@@ -220,11 +200,8 @@ export function authRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
 /** GET /api/realtime (SSE) and POST /api/realtime (set subscriptions), as in PB. */
 export function realtimeRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
   const rt = ctx.realtime;
-  // Deno.serve hands the connection info to Hono as env; app.request in tests has none, so the IP check is skipped.
-  const ipOf = clientIp;
-
   // No request.signal: Deno aborts it once the response starts; the stream's cancel() is the disconnect signal.
-  app.get("/api/realtime", (c) => rt.connect(ipOf(c)));
+  app.get("/api/realtime", (c) => rt.connect(clientIp(c)));
 
   app.post("/api/realtime", async (c) => {
     let b: unknown;
@@ -234,23 +211,25 @@ export function realtimeRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
       throw badRequest();
     }
     const form = (b && typeof b === "object" && !Array.isArray(b) ? b : {}) as Record<string, unknown>;
-    const clientId = typeof form.clientId === "string" ? form.clientId : "";
+    const clientId = str(form.clientId);
     const subs = Array.isArray(form.subscriptions) ? form.subscriptions : form.subscriptions == null ? [] : null;
-    const errs: Record<string, { code: string; message: string }> = {};
-    if (!clientId) errs.clientId = { code: "validation_required", message: "Cannot be blank." };
-    else if (clientId.length > 255) {
-      errs.clientId = { code: "validation_length_out_of_range", message: "The length must be between 1 and 255." };
-    }
-    if (subs === null || subs.some((s) => typeof s !== "string")) {
-      errs.subscriptions = { code: "validation_invalid_value", message: "Must be a list of strings." };
-    } else if (subs.length > 1000) {
-      errs.subscriptions = { code: "validation_length_too_long", message: "The length must be no more than 1000." };
-    }
-    if (Object.keys(errs).length) throw badRequest(undefined, errs);
+    validate({
+      clientId: !clientId
+        ? required
+        : clientId.length > 255
+        ? { code: "validation_length_out_of_range", message: "The length must be between 1 and 255." }
+        : null,
+      subscriptions: !subs || subs.some((s) => typeof s !== "string")
+        ? { code: "validation_invalid_value", message: "Must be a list of strings." }
+        : subs.length > 1000
+        ? { code: "validation_length_too_long", message: "The length must be no more than 1000." }
+        : null,
+    }, "Something went wrong while processing your request.");
 
     const client = rt.clients.get(clientId);
     if (!client) throw notFound("Missing or invalid client id.");
-    if (client.ip !== "" && client.ip !== ipOf(c)) throw badRequest("Invalid realtime client.");
+    // app.request in tests has no connection, so no IP to check.
+    if (client.ip !== "" && client.ip !== clientIp(c)) throw badRequest("Invalid realtime client.");
     const auth = c.get("user");
     if (client.auth && !isSameAuth(client.auth, auth)) {
       throw forbidden("The current and the previous request authorization don't match.");
@@ -273,7 +252,7 @@ export function healthRoutes(app: Hono<AppEnv>): void {
   });
 }
 
-/** PB e.RealIP without trusted proxy headers: the connection's remote address. */
+/** PB e.RealIP without trusted proxy headers: the connection's remote address, which Deno.serve hands Hono as env. */
 export function clientIp(c: Context<AppEnv>): string {
   return (c.env as { remoteAddr?: { hostname?: string } } | undefined)?.remoteAddr?.hostname ?? "";
 }

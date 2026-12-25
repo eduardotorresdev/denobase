@@ -19,12 +19,13 @@ const WORKER = new URL("./thumb_worker.ts", import.meta.url);
 /** Long enough for an image at the pixel guard on a slow core; past it the original is served. */
 const RENDER_TIMEOUT_MS = 30_000;
 
-interface Pending {
+interface Thumb {
+  bytes: Uint8Array;
+  type: string;
+}
+
+interface Pending extends PromiseWithResolvers<Thumb> {
   job: ThumbJob;
-  resolve: (r: { bytes: Uint8Array; type: string }) => void;
-  reject: (e: Error) => void;
-  /** Removes the abort listener once the job settles, so a long-lived signal keeps no finished job alive. */
-  unlisten?: () => void;
 }
 
 interface Seat {
@@ -51,46 +52,34 @@ export class ThumbPool {
    * a queued job, and for a running one terminates its worker: the seat frees at once, so a caller's semaphore that
    * releases on the rejection never counts a seat the pool still holds.
    */
-  render(
-    bytes: Uint8Array,
-    type: string,
-    size: string,
-    signal?: AbortSignal,
-  ): Promise<{ bytes: Uint8Array; type: string }> {
-    if (signal?.aborted) return Promise.reject(new Error("thumb generation canceled"));
-    return new Promise((resolve, reject) => {
-      const p: Pending = {
-        job: { id: this.#nextId++, bytes, type, size },
-        resolve: (r) => {
-          p.unlisten?.();
-          resolve(r);
-        },
-        reject: (e) => {
-          p.unlisten?.();
-          reject(e);
-        },
-      };
-      if (signal) {
-        const onAbort = () => {
-          const err = new Error("thumb generation canceled");
-          const q = this.#queue.indexOf(p);
-          if (q >= 0) {
-            this.#queue.splice(q, 1);
-            p.reject(err);
-            return;
-          }
-          const seat = this.#seats.find((s) => s.busy === p);
-          if (seat) {
-            this.#retire(seat, err);
-            this.#pump();
-          }
-        };
-        signal.addEventListener("abort", onAbort, { once: true });
-        p.unlisten = () => signal.removeEventListener("abort", onAbort);
+  async render(bytes: Uint8Array, type: string, size: string, signal?: AbortSignal): Promise<Thumb> {
+    const canceled = () => new Error("thumb generation canceled");
+    if (signal?.aborted) throw canceled();
+    const p: Pending = { job: { id: this.#nextId++, bytes, type, size }, ...Promise.withResolvers<Thumb>() };
+    const onAbort = () => {
+      const q = this.#queue.indexOf(p);
+      if (q >= 0) {
+        this.#queue.splice(q, 1);
+        p.reject(canceled());
+        return;
       }
+      const seat = this.#seats.find((s) => s.busy === p);
+      if (seat) {
+        this.#retire(seat, canceled());
+        this.#pump();
+      }
+    };
+    // #pump may throw before the await below; a rejection that comes later must not go unhandled.
+    p.promise.catch(() => {});
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
       this.#queue.push(p);
       this.#pump();
-    });
+      return await p.promise;
+    } finally {
+      // A long-lived signal keeps no finished job alive.
+      signal?.removeEventListener("abort", onAbort);
+    }
   }
 
   /** Terminates every worker; the next render spawns fresh ones. */
