@@ -4,7 +4,7 @@ import { ApiError, badRequest, forbidden } from "../core/errors.ts";
 import { tx } from "../core/db.ts";
 import { getCollection } from "../core/registry.ts";
 import { findOne } from "../store/sqlite.ts";
-import { formEntries, JSON_PAYLOAD, uploadLimit } from "./form.ts";
+import { formEntries, JSON_PAYLOAD, required, uploadLimit, validate } from "./form.ts";
 import { allFields } from "../engine/fields.ts";
 import { boundaryOf, multipartBody, spoolMultipart } from "../files/spool.ts";
 
@@ -44,22 +44,16 @@ export function batchRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     } catch {
       throw badRequest("Failed to read the submitted batch data.");
     }
-    const requests = form?.requests;
-    if (!Array.isArray(requests) || requests.length === 0) {
-      throw badRequest("Invalid batch request data.", {
-        requests: { code: "validation_required", message: "Cannot be blank." },
-      });
-    }
-    if (requests.length > cfg.maxRequests) {
-      throw badRequest("Invalid batch request data.", {
-        requests: {
-          code: "validation_length_too_long",
-          message: `The length must be no more than ${cfg.maxRequests}.`,
-        },
-      });
-    }
+    const requests = (Array.isArray(form?.requests) ? form.requests : []) as InternalRequest[];
+    validate({
+      requests: !requests.length
+        ? required
+        : requests.length > cfg.maxRequests
+        ? { code: "validation_length_too_long", message: `The length must be no more than ${cfg.maxRequests}.` }
+        : null,
+    }, "Invalid batch request data.");
     try {
-      const results = await withTimeout(tx(ctx.db, () => run(app, c, ctx, requests as InternalRequest[])), cfg.timeout);
+      const results = await withTimeout(tx(ctx.db, () => run(app, c, ctx, requests)), cfg.timeout);
       return c.json(results);
     } catch (e) {
       if (!(e instanceof SubRequestFailed)) throw badRequest("Batch transaction failed.");

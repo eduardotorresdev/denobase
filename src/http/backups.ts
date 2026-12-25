@@ -6,6 +6,7 @@ import { backupName, isZip, validKey } from "../backups/mod.ts";
 import { backupInUse, createBackup, restoreBackup } from "../backups/ops.ts";
 import { requireSuperuser } from "./guards.ts";
 import { serveContent } from "./serve_content.ts";
+import { str, validate } from "./form.ts";
 import { boundaryOf, spoolMultipart } from "../files/spool.ts";
 
 const NAME = /^[a-z0-9_-]+\.zip$/;
@@ -53,21 +54,19 @@ export function backupRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
         throw badRequest("An error occurred while loading the submitted data.");
       }
     }
-    let name = typeof body.name === "string" ? body.name : "";
-    if (name) {
-      let error: { code: string; message: string } | null = null;
-      if (name.length > 150) {
-        error = { code: "validation_length_too_long", message: "The length must be no more than 150." };
-      } else if (!NAME.test(name)) error = { code: "validation_match_invalid", message: "Must be in a valid format." };
-      else if (await b.exists(name)) {
-        error = {
-          code: "validation_backup_name_exists",
-          message: "The backup file name is invalid or already exists.",
-        };
-      }
-      if (error) throw badRequest("An error occurred while validating the submitted data.", { name: error });
-    } else name = backupName(ctx.settings.meta.appName, "pb_backup_");
-    await createBackup(ctx.queue, b, name);
+    const name = str(body.name);
+    validate({
+      name: !name
+        ? null
+        : name.length > 150
+        ? { code: "validation_length_too_long", message: "The length must be no more than 150." }
+        : !NAME.test(name)
+        ? { code: "validation_match_invalid", message: "Must be in a valid format." }
+        : await b.exists(name)
+        ? { code: "validation_backup_name_exists", message: "The backup file name is invalid or already exists." }
+        : null,
+    });
+    await createBackup(ctx.queue, b, name || backupName(ctx.settings.meta.appName, "pb_backup_"));
     return c.body(null, 204);
   });
 

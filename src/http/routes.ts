@@ -5,7 +5,7 @@ import type { CollectionConfig, Doc } from "../core/types.ts";
 import { badRequest, forbidden, notFound, unauthorized } from "../core/errors.ts";
 import { isSameAuth } from "../realtime/mod.ts";
 import { getCollection } from "../core/registry.ts";
-import { readBody } from "./form.ts";
+import { readBody, required, str, validate } from "./form.ts";
 import { authAlert } from "../auth/alert.ts";
 import { realIp } from "./logs.ts";
 import { LEVEL } from "../logs/mod.ts";
@@ -159,15 +159,11 @@ export function authRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
   app.post(`${BASE}/auth-with-password`, async (c) => {
     const col = authCollection(ctx, c.req.param("c") ?? "");
     const b = await readBody(c);
-    const identity = typeof b.identity === "string" ? b.identity.trim() : "";
-    const password = typeof b.password === "string" ? b.password : "";
-    if (!identity || !password) {
-      const blank = { code: "validation_required", message: "Cannot be blank." };
-      throw badRequest("Failed to authenticate.", {
-        ...(identity ? {} : { identity: blank }),
-        ...(password ? {} : { password: blank }),
-      });
-    }
+    const [identity, password] = [str(b.identity).trim(), str(b.password)];
+    validate(
+      { identity: identity ? null : required, password: password ? null : required },
+      "Failed to authenticate.",
+    );
     const cred = s.credentials(db, col.slug, { email: identity });
     // Same message for unknown email and wrong password so accounts can't be enumerated.
     if (!cred || !cred.passwordHash || !(await s.verifyPassword(password, cred.passwordHash))) {
@@ -181,13 +177,8 @@ export function authRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
   app.post(`${BASE}/request-otp`, async (c) => {
     const col = authCollection(ctx, c.req.param("c") ?? "");
     if (!otpEnabled(col)) throw badRequest("The collection is not configured to allow OTP authentication.");
-    const b = await readBody(c);
-    const email = typeof b.email === "string" ? b.email.trim() : "";
-    if (!email) {
-      throw badRequest("An error occurred while validating the submitted data.", {
-        email: { code: "validation_required", message: "Cannot be blank." },
-      });
-    }
+    const email = str((await readBody(c)).email).trim();
+    validate({ email: email ? null : required });
     return c.json(
       await s.requestOtp(db, ctx.mailer, col.slug, email, ctx.settings.meta, (e) => otpMailFailed(ctx, e)),
     );
@@ -197,8 +188,7 @@ export function authRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     const col = authCollection(ctx, c.req.param("c") ?? "");
     if (!otpEnabled(col)) throw badRequest("The collection is not configured to allow OTP authentication.");
     const b = await readBody(c);
-    const otpId = typeof b.otpId === "string" ? b.otpId : "";
-    const password = typeof b.password === "string" ? b.password : "";
+    const [otpId, password] = [str(b.otpId), str(b.password)];
     if (!otpId || !password) throw badRequest("Failed to authenticate.");
     const doc = await s.verifyOtp(db, col.slug, otpId, password);
     const res = await authResponse(c, col, doc.id);
@@ -234,19 +224,20 @@ export function realtimeRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
       throw badRequest();
     }
     const form = (b && typeof b === "object" && !Array.isArray(b) ? b : {}) as Record<string, unknown>;
-    const clientId = typeof form.clientId === "string" ? form.clientId : "";
+    const clientId = str(form.clientId);
     const subs = Array.isArray(form.subscriptions) ? form.subscriptions : form.subscriptions == null ? [] : null;
-    const errs: Record<string, { code: string; message: string }> = {};
-    if (!clientId) errs.clientId = { code: "validation_required", message: "Cannot be blank." };
-    else if (clientId.length > 255) {
-      errs.clientId = { code: "validation_length_out_of_range", message: "The length must be between 1 and 255." };
-    }
-    if (subs === null || subs.some((s) => typeof s !== "string")) {
-      errs.subscriptions = { code: "validation_invalid_value", message: "Must be a list of strings." };
-    } else if (subs.length > 1000) {
-      errs.subscriptions = { code: "validation_length_too_long", message: "The length must be no more than 1000." };
-    }
-    if (Object.keys(errs).length) throw badRequest(undefined, errs);
+    validate({
+      clientId: !clientId
+        ? required
+        : clientId.length > 255
+        ? { code: "validation_length_out_of_range", message: "The length must be between 1 and 255." }
+        : null,
+      subscriptions: !subs || subs.some((s) => typeof s !== "string")
+        ? { code: "validation_invalid_value", message: "Must be a list of strings." }
+        : subs.length > 1000
+        ? { code: "validation_length_too_long", message: "The length must be no more than 1000." }
+        : null,
+    }, "Something went wrong while processing your request.");
 
     const client = rt.clients.get(clientId);
     if (!client) throw notFound("Missing or invalid client id.");

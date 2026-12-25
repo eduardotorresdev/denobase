@@ -2,7 +2,7 @@ import type { Context, Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv, Ctx } from "./app.ts";
 import type { CollectionConfig } from "../core/types.ts";
-import { ApiError, badRequest, forbidden, notFound, unauthorized } from "../core/errors.ts";
+import { badRequest, type FieldError, forbidden, notFound, unauthorized } from "../core/errors.ts";
 import { getCollection } from "../core/registry.ts";
 import { quoteIdent, tableName } from "../schema/mod.ts";
 import { MIN_PASSWORD } from "../engine/auth.ts";
@@ -13,17 +13,16 @@ import { LEVEL } from "../logs/mod.ts";
 import { verifyPassword } from "../auth/password.ts";
 import { ownRecord } from "./routes.ts";
 import { requireSuperuser } from "./guards.ts";
+import { notEmail, required, str, validate } from "./form.ts";
 
 /**
  * PB verification, password reset and email change flows, auth-methods and impersonate. Messages, codes
  * and statuses mirror PB so the official JS SDK works unchanged.
  */
 
-type FieldError = { code: string; message: string };
 const BASE = "/api/collections/:c";
 const SUPERUSERS = "_superusers";
 const RESEND_MS = 2 * 60 * 1000;
-const required: FieldError = { code: "validation_required", message: "Cannot be blank." };
 const invalidToken: FieldError = { code: "validation_invalid_token", message: "Invalid or expired token." };
 const collectionMismatch: FieldError = {
   code: "validation_token_collection_mismatch",
@@ -41,8 +40,6 @@ async function form(c: Context<AppEnv>): Promise<Record<string, unknown>> {
   throw badRequest("An error occurred while loading the submitted data.");
 }
 
-const str = (v: unknown) => (typeof v === "string" ? v : "");
-
 function length(v: string, min: number, max: number): FieldError | null {
   return v.length < min || v.length > max
     ? { code: "validation_length_out_of_range", message: `The length must be between ${min} and ${max}.` }
@@ -51,17 +48,7 @@ function length(v: string, min: number, max: number): FieldError | null {
 
 function emailError(v: string): FieldError | null {
   if (!v) return required;
-  return length(v, 1, 255) ??
-    (z.email().safeParse(v).success
-      ? null
-      : { code: "validation_is_email", message: "Must be a valid email address." });
-}
-
-/** ozzo ValidateStruct: every failing field at once, under PB's generic message. */
-function validate(fields: Record<string, FieldError | null>): void {
-  const data: Record<string, FieldError> = {};
-  for (const [k, e] of Object.entries(fields)) if (e) data[k] = e;
-  if (Object.keys(data).length) throw badRequest("An error occurred while validating the submitted data.", data);
+  return length(v, 1, 255) ?? (z.email().safeParse(v).success ? null : notEmail);
 }
 
 export function authFlowRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
@@ -296,7 +283,7 @@ export function authFlowRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     if (!row) throw notFound();
     const duration = (await form(c)).duration ?? 0;
     if (typeof duration !== "number" || !Number.isInteger(duration) || duration < 0) {
-      throw new ApiError(400, "An error occurred while validating the submitted data.", {
+      throw badRequest("An error occurred while validating the submitted data.", {
         duration: { code: "validation_min_greater_equal_than_required", message: "Must be no less than 0." },
       });
     }

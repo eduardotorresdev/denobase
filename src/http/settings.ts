@@ -3,7 +3,7 @@ import type { AppEnv, Ctx } from "./app.ts";
 import { badRequest } from "../core/errors.ts";
 import { mergeSettings, publicSettings, saveSettings, type Settings, validateSettings } from "../settings/mod.ts";
 import { renderTemplate, TEMPLATES } from "../auth/templates.ts";
-import { readBody } from "./form.ts";
+import { loadBody, notEmail, notInList, readBody, required, str, validate } from "./form.ts";
 import { superuser } from "./guards.ts";
 import { S3Storage } from "../files/s3/storage.ts";
 
@@ -29,15 +29,9 @@ export function settingsRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
   app.get("/api/settings", (c) => c.json(publicSettings(ctx.settings)));
 
   app.patch("/api/settings", async (c) => {
-    let body: Record<string, unknown>;
-    try {
-      body = await readBody(c);
-    } catch {
-      throw badRequest("An error occurred while loading the submitted data.");
-    }
+    const body = await loadBody(c);
     const next = mergeSettings<Settings>(structuredClone(ctx.settings), body);
-    const errs = validateSettings(next);
-    if (Object.keys(errs).length) throw badRequest("An error occurred while saving the new settings.", errs);
+    validate(validateSettings(next), "An error occurred while saving the new settings.");
     const prevS3 = structuredClone(ctx.settings.s3);
     saveSettings(ctx.db, next);
     // Same object everywhere (ctx, app.settings): routes and jobs read the new values from now on.
@@ -50,18 +44,11 @@ export function settingsRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
 
   app.post("/api/settings/test/email", async (c) => {
     const b = await readBody(c);
-    const email = typeof b.email === "string" ? b.email : "";
-    const template = typeof b.template === "string" ? b.template : "";
-    const errs: Record<string, { code: string; message: string }> = {};
-    if (!email) errs.email = { code: "validation_required", message: "Cannot be blank." };
-    else if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
-      errs.email = { code: "validation_is_email", message: "Must be a valid email address." };
-    }
-    if (!template) errs.template = { code: "validation_required", message: "Cannot be blank." };
-    else if (!(template in TEST_TEMPLATES)) {
-      errs.template = { code: "validation_in_invalid", message: "Must be a valid value." };
-    }
-    if (Object.keys(errs).length) throw badRequest("Failed to send the test email.", errs);
+    const [email, template] = [str(b.email), str(b.template)];
+    validate({
+      email: !email ? required : /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) ? null : notEmail,
+      template: !template ? required : template in TEST_TEMPLATES ? null : notInList,
+    }, "Failed to send the test email.");
     const key = TEST_TEMPLATES[template];
     const mail = key
       ? renderTemplate(TEMPLATES[key], ctx.settings.meta, {
@@ -80,23 +67,11 @@ export function settingsRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
 
   // PB forms.TestS3Filesystem: write and delete a throwaway object with the saved config of that filesystem.
   app.post("/api/settings/test/s3", async (c) => {
-    let b: Record<string, unknown>;
-    try {
-      b = await readBody(c);
-    } catch {
-      throw badRequest("An error occurred while loading the submitted data.");
-    }
-    const fs = typeof b.filesystem === "string" ? b.filesystem : "";
-    if (!fs) {
-      throw badRequest("Failed to test the S3 filesystem.", {
-        filesystem: { code: "validation_required", message: "Cannot be blank." },
-      });
-    }
-    if (fs !== "storage" && fs !== "backups") {
-      throw badRequest("Failed to test the S3 filesystem.", {
-        filesystem: { code: "validation_in_invalid", message: "Must be a valid value." },
-      });
-    }
+    const fs = str((await loadBody(c)).filesystem);
+    validate(
+      { filesystem: !fs ? required : fs === "storage" || fs === "backups" ? null : notInList },
+      "Failed to test the S3 filesystem.",
+    );
     const cfg = fs === "backups" ? ctx.settings.backups.s3 : ctx.settings.s3;
     try {
       if (!cfg.enabled) throw new Error("S3 storage filesystem is not enabled");
