@@ -195,75 +195,41 @@ const json: Matcher = (raw, limit) => {
   }
 };
 
-/** A tokenizer that accepts a JSON text cut short: every token so far is valid and the nesting is consistent. */
+const JSON_TOKEN = /[ \t\n\r]*(?:([{}[\],:])|("(?:[^"\\]|\\[^])*")|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/y;
+/** What is left when the cut fell inside a string, a number or a literal. */
+const JSON_CUT = /^(?:-?\d*\.?\d*(?:[eE][+-]?\d*)?|t(?:r(?:ue?)?)?|f(?:a(?:l(?:se?)?)?)?|n(?:u(?:ll?)?)?)$/;
+
+/** Accepts a JSON text cut short: every token so far is valid and the nesting is consistent. */
 function jsonPrefixOk(s: string): boolean {
-  const stack: string[] = [];
-  // What may come next: "value", "key", "colon", "comma" (or a close).
-  let want: "value" | "key" | "colon" | "after" = "value";
-  let i = 0;
-  const n = s.length;
-  const close = (c: string) => {
-    if (stack.pop() !== c) return false;
-    want = "after";
-    return true;
-  };
-  while (i < n) {
-    const c = s[i];
-    if (c === " " || c === "\t" || c === "\n" || c === "\r") {
-      i++;
-      continue;
-    }
-    if (want === "after") {
-      if (!stack.length) return false;
-      if (c === ",") want = stack.at(-1) === "{" ? "key" : "value";
-      else if (c === "}" || c === "]") {
-        if (!close(c === "}" ? "{" : "[")) return false;
-      } else return false;
-      i++;
-      continue;
-    }
-    if (want === "colon") {
-      if (c !== ":") return false;
-      want = "value";
-      i++;
-      continue;
-    }
-    if (c === '"') {
-      let j = i + 1;
-      while (j < n && s[j] !== '"') j += s[j] === "\\" ? 2 : 1;
-      if (j >= n) return true;
-      want = want === "key" ? "colon" : "after";
-      i = j + 1;
-      continue;
-    }
-    if (want === "key") {
-      if (c === "}" && stack.at(-1) === "{" && s.slice(0, i).trimEnd().endsWith("{")) {
-        if (!close("{")) return false;
-        i++;
-        continue;
-      }
-      return false;
-    }
-    if (c === "{" || c === "[") {
-      stack.push(c);
-      want = c === "{" ? "key" : "value";
-      i++;
-      continue;
-    }
-    if (c === "]" && stack.at(-1) === "[" && s.slice(0, i).trimEnd().endsWith("[")) {
-      if (!close("[")) return false;
-      i++;
-      continue;
-    }
-    const m = s.slice(i).match(/^(-?\d+(\.\d+)?([eE][+-]?\d+)?|true|false|null)/);
+  const open: string[] = [];
+  let want: "value" | "key" | ":" | "," = "value";
+  let prev = "";
+  for (let at = 0;; at = JSON_TOKEN.lastIndex) {
+    JSON_TOKEN.lastIndex = at;
+    const m = JSON_TOKEN.exec(s);
     if (!m) {
-      // A literal or number cut at the end.
-      return /^(-?\d*\.?\d*([eE][+-]?\d*)?|t(r(ue?)?)?|f(a(l(se?)?)?)?|n(u(ll?)?)?)$/.test(s.slice(i));
+      const rest = s.slice(at).replace(/^[ \t\n\r]+/, "");
+      return !rest || (rest[0] === '"' ? want === "value" || want === "key" : want === "value" && JSON_CUT.test(rest));
     }
-    i += m[0].length;
-    want = "after";
+    const [, mark, string] = m;
+    if (mark === "}" || mark === "]") {
+      const opener = mark === "}" ? "{" : "[";
+      // A close comes after a member, or right after its own opener.
+      if ((want !== "," && prev !== opener) || open.pop() !== opener) return false;
+      want = ",";
+    } else if (want === "," || want === ":") {
+      if (mark !== want || !open.length) return false;
+      want = want === "," && open.at(-1) === "{" ? "key" : "value";
+    } else if (want === "key") {
+      if (!string) return false;
+      want = ":";
+    } else if (mark === "{" || mark === "[") {
+      open.push(mark);
+      want = mark === "{" ? "key" : "value";
+    } else if (mark) return false;
+    else want = ",";
+    prev = mark;
   }
-  return true;
 }
 
 /** mimetype's sv(): encoding/csv over at most 10 records, consistent field counts, more than 1 field and 1 line. */
