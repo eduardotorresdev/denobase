@@ -87,10 +87,10 @@ function liveCard(title, fn, opts = {}) {
     title
       ? t.div(
         { className: "home-card-head" },
-        t.div({ className: "card-title", textContent: title, title: opts.tip || "" }),
+        t.div({ className: "card-title", textContent: title }),
         note,
         t.div({ className: "spacer" }),
-        opts.href ? t.a({ className: "home-link", href: opts.href, textContent: opts.linkText || "Open" }) : null,
+        opts.href && t.a({ className: "home-link", href: opts.href, textContent: opts.linkText }),
       )
       : null,
     body,
@@ -162,6 +162,10 @@ function last24h(rows, blank) {
   return out;
 }
 
+/** SVG path through [x, y] points; a null point is a gap in the line. */
+const linePath = (points) =>
+  points.map((p, i) => p && `${points[i - 1] ? "L" : "M"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join("");
+
 /** A 24-point sparkline; nulls are gaps. */
 function sparkline(values, cls = "") {
   // Fewer than two points with a value draw a flat or single-step line that says nothing: leave the space empty.
@@ -172,12 +176,7 @@ function sparkline(values, cls = "") {
   const span = max - min || 1;
   const x = (i) => P + (i / Math.max(1, values.length - 1)) * (W - 2 * P);
   const y = (v) => H - P - ((v - min) / span) * (H - 2 * P);
-  let d = "", pen = false;
-  values.forEach((v, i) => {
-    if (v == null) return void (pen = false);
-    d += `${pen ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`;
-    pen = true;
-  });
+  const d = linePath(values.map((v, i) => v == null ? null : [x(i), y(v)]));
   return t.div({
     className: `spark ${cls}`,
     innerHTML: `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true"><path d="${d}"/></svg>`,
@@ -187,32 +186,23 @@ function sparkline(values, cls = "") {
 /** "+12%" against the previous 24h (said in the tooltip), coloured by whether the change is good; empty when there is
  * nothing to compare with. */
 function delta(cur, prev, { higherIsBad = false, asPoints = false } = {}) {
-  const none = () => t.span({ className: "kpi-delta" });
-  const same = () => t.span({ className: "kpi-delta muted", title: "vs previous 24h", textContent: "±0" });
-  if (cur == null || prev == null) return none();
-  let text, change;
-  if (asPoints) {
-    change = (cur - prev) * 100;
-    if (Math.abs(change) < 0.005) return same();
-    text = `${change > 0 ? "+" : "−"}${Math.abs(change).toFixed(2)} pts`;
-  } else {
-    if (!prev) return none();
-    change = (cur - prev) / prev;
-    if (Math.abs(change) < 0.005) return same();
-    text = `${change > 0 ? "+" : "−"}${Math.abs(change * 100).toFixed(Math.abs(change) < 0.1 ? 1 : 0)}%`;
-  }
-  const bad = higherIsBad ? change > 0 : change < 0;
+  if (cur == null || prev == null || (!prev && !asPoints)) return t.span({ className: "kpi-delta" });
+  const change = asPoints ? (cur - prev) * 100 : (cur - prev) / prev;
+  const size = Math.abs(change);
+  if (size < 0.005) return t.span({ className: "kpi-delta muted", title: "vs previous 24h", textContent: "±0" });
+  const text = asPoints ? `${size.toFixed(2)} pts` : `${(size * 100).toFixed(size < 0.1 ? 1 : 0)}%`;
+  const tone = !higherIsBad ? "neutral" : change > 0 ? "bad" : "good";
   return t.span(
-    { className: `kpi-delta ${higherIsBad ? (bad ? "bad" : "good") : "neutral"}`, title: "vs previous 24h" },
-    t.b({ textContent: text }),
+    { className: `kpi-delta ${tone}`, title: "vs previous 24h" },
+    t.b({ textContent: `${change > 0 ? "+" : "−"}${text}` }),
   );
 }
 
-function kpi(label, value, sub, deltaEl, spark, opts = {}) {
+function kpi(label, value, deltaEl, spark, { href, sub, alert, tip = "" }) {
   return t.a(
-    { className: `card kpi home-kpi${opts.alert ? " is-alert" : ""}`, href: opts.href || "#/", title: opts.tip || "" },
+    { className: `card kpi home-kpi${alert ? " is-alert" : ""}`, href, title: tip },
     t.span({ className: "kpi-label", textContent: label }),
-    t.div({ className: "kpi-value" }, value, sub ? t.span({ className: "kpi-sub", textContent: sub }) : null),
+    t.div({ className: "kpi-value" }, value, sub && t.span({ className: "kpi-sub", textContent: sub })),
     t.div({ className: "kpi-bottom" }, deltaEl, spark),
   );
 }
@@ -225,7 +215,7 @@ const tracesHref = (filter) => `#/traces?filter=${encodeURIComponent(filter)}`;
 
 /** Red only when the matching attention rule fired, so a card and the strip never disagree. */
 function kpiRow(traffic, jobs, attn) {
-  const fired = (...prefixes) => attn.items.some((i) => prefixes.some((p) => i.id.startsWith(p)));
+  const fired = (prefix) => attn.items.some((i) => i.id.startsWith(prefix));
   const c = traffic.current, p = traffic.previous;
   // The hour in progress is partial: in a sparkline it reads as a drop, so the lines end at the last full hour.
   const hours = last24h(traffic.hours, { total: 0, e4xx: 0, e5xx: 0, p50: null, p95: null }).slice(0, -1);
@@ -241,15 +231,13 @@ function kpiRow(traffic, jobs, attn) {
     kpi(
       "Requests",
       fmtInt(c.total),
-      "",
-      delta(c.total, has(p) ? p.total : null),
+      delta(c.total, p.total),
       sparkline(hours.map((h) => h.total)),
       { href: tracesHref(HTTP), tip: has(c) ? avg : "The admin's own calls are not counted" },
     ),
     kpi(
       "5xx",
       fmtPct(rate),
-      "",
       delta(rate, prate, { higherIsBad: true, asPoints: true }),
       sparkline(hours.map((h) => (h.total ? h.e5xx / h.total : null)), "bad"),
       {
@@ -261,16 +249,14 @@ function kpiRow(traffic, jobs, attn) {
     kpi(
       "p95",
       fmtMs(c.p95),
-      c.p50 != null ? `p50 ${fmtMs(c.p50)}` : "",
       delta(c.p95, has(p) ? p.p95 : null, { higherIsBad: true }),
       sparkline(hours.map((h) => h.p95)),
-      { href: tracesHref(HTTP), alert: fired("http:p95") },
+      { href: tracesHref(HTTP), alert: fired("http:p95"), sub: c.p50 != null ? `p50 ${fmtMs(c.p50)}` : null },
     ),
     kpi(
       "Failed jobs",
       fmtInt(f.current),
-      "",
-      delta(f.current, f.previous || f.current ? f.previous : null, { higherIsBad: true }),
+      delta(f.current, f.previous, { higherIsBad: true }),
       sparkline(fhours.map((h) => h.failed), "bad"),
       {
         href: "#/queue?status=failed",
@@ -374,15 +360,7 @@ function requestsSvg(rows, W, H) {
   });
   for (const key of ["p50", "p95"]) {
     const pts = rows.map((r, i) => (r[key] > 0 ? [PL + i * bw + bw / 2, ly(r[key])] : null));
-    let d = "", pen = false;
-    for (const p of pts) {
-      if (!p) {
-        pen = false;
-        continue;
-      }
-      d += `${pen ? "L" : "M"}${p[0].toFixed(1)},${p[1].toFixed(1)}`;
-      pen = true;
-    }
+    const d = linePath(pts);
     if (d) g += `<path d="${d}" class="lat lat-${key}"/>`;
     for (const p of pts) if (p) g += `<circle cx="${p[0]}" cy="${p[1]}" r="2" class="lat-dot lat-${key}"/>`;
   }
@@ -446,7 +424,7 @@ async function routes(tracesP) {
       t.a(
         {
           className: "route",
-          href: `#/traces?filter=${encodeURIComponent(`name="${r.name.replace(/"/g, '\\"')}"`)}`,
+          href: tracesHref(`name="${r.name.replace(/"/g, '\\"')}"`),
           title: `${r.name}\n${plural(r.total, "trace")} · ${fmtInt(r.errors)} failed · p50 ${fmtMs(r.p50)} · p95 ${
             fmtMs(r.p95)
           }`,
@@ -548,7 +526,7 @@ async function jobs(jobsP) {
       : t.span({ className: "bad", textContent: "none" }),
   );
   const fails = [
-    ["Failed emails", j.mailFailed24h, `#/traces?filter=${encodeURIComponent('name="mail.send"&&status=2')}`],
+    ["Failed emails", j.mailFailed24h, tracesHref('name="mail.send"&&status=2')],
     ...(j.notificationsFailed24h == null
       ? []
       : [["Failed notifications", j.notificationsFailed24h, "#/notifications"]]),
