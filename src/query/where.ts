@@ -1,6 +1,6 @@
 import type { CollectionConfig, Field, Where, WhereOp } from "../core/types.ts";
 import { badRequest } from "../core/errors.ts";
-import { quoteIdent } from "../schema/mod.ts";
+import { isMany, quoteIdent } from "../schema/mod.ts";
 
 /** Parameterized SQL fragment; joins carry LEFT JOINs needed by dotted relation paths. */
 export interface SqlFragment {
@@ -36,19 +36,13 @@ const AUTH_FIELDS: Field[] = [
   { name: "verified", type: "checkbox" },
 ];
 
-const OPS = new Set([
-  "equals",
-  "not_equals",
-  "in",
-  "not_in",
-  "like",
-  "not_like",
-  "exists",
-  "greater_than",
-  "less_than",
-  "greater_than_equal",
-  "less_than_equal",
-]);
+const COMPARE: Record<string, string> = {
+  greater_than: ">",
+  less_than: "<",
+  greater_than_equal: ">=",
+  less_than_equal: "<=",
+};
+const OPS = new Set(["equals", "not_equals", "in", "not_in", "like", "not_like", "exists", ...Object.keys(COMPARE)]);
 
 /** Fields reachable from queries: hidden and virtual ones never are, so filters cannot probe secrets. */
 export function queryableField(c: CollectionConfig, name: string): Field | undefined {
@@ -56,16 +50,18 @@ export function queryableField(c: CollectionConfig, name: string): Field | undef
   return f && !f.hidden && !f.virtual ? f : undefined;
 }
 
-function isHasMany(f: Field): boolean {
-  return ((f.type === "select" || f.type === "relationship") && !!f.hasMany) ||
-    (f.type === "file" && (f.maxSelect ?? 1) > 1);
-}
+const newCtx = (all: CollectionConfig[], opts: Pick<Ctx, "inline" | "prefix"> = {}): Ctx => ({
+  all,
+  params: [],
+  joins: [],
+  joinAliases: new Map(),
+  counter: { n: 0 },
+  ...opts,
+});
 
 /** Compiles a Payload Where against a collection (resolving dotted relation paths) to SQL. */
 export function whereToSql(c: CollectionConfig, w: Where, all: CollectionConfig[]): SqlFragment {
-  const ctx: Ctx = { all, params: [], joins: [], joinAliases: new Map(), counter: { n: 0 } };
-  const sql = compileWhere(ctx, quoteIdent(c.slug), c, w, 0);
-  return { sql, params: ctx.params, joins: ctx.joins };
+  return whereToSqlAt(c, c.slug, w, all);
 }
 
 /** Like whereToSql, but rooted at a join alias (a joined collection's read rule, PB's listRuleJoins). */
@@ -74,9 +70,9 @@ export function whereToSqlAt(
   alias: string,
   w: Where,
   all: CollectionConfig[],
-  prefix: string,
+  prefix?: string,
 ): SqlFragment {
-  const ctx: Ctx = { all, params: [], joins: [], joinAliases: new Map(), counter: { n: 0 }, prefix };
+  const ctx = newCtx(all, { prefix });
   const sql = compileWhere(ctx, quoteIdent(alias), c, w, 0);
   return { sql, params: ctx.params, joins: ctx.joins };
 }
@@ -110,34 +106,40 @@ function nextAlias(ctx: Ctx, prefix: string): string {
   return quoteIdent(`${ctx.prefix ?? ""}${prefix}${++ctx.counter.n}`);
 }
 
+function targetOf(ctx: Ctx, f: Extract<Field, { type: "relationship" }>): CollectionConfig {
+  const target = ctx.all.find((x) => x.slug === f.relationTo);
+  if (!target) throw badRequest(`Unknown relation target "${f.relationTo}".`);
+  return target;
+}
+
+/** The alias a single relation's row is joined under; the same path from the same row reuses its join. */
+function joinOne(ctx: Ctx, alias: string, f: Field, target: CollectionConfig): string {
+  const col = `${alias}.${quoteIdent(f.name)}`;
+  let ja = ctx.joinAliases.get(col);
+  if (!ja) {
+    ctx.joinAliases.set(col, ja = nextAlias(ctx, "j"));
+    ctx.joins.push(`LEFT JOIN ${quoteIdent(target.slug)} AS ${ja} ON ${ja}."id" = ${col}`);
+  }
+  return ja;
+}
+
 function compilePath(ctx: Ctx, alias: string, c: CollectionConfig, segs: string[], op: string, v: unknown): string {
   const [name, ...rest] = segs;
   const f = queryableField(c, name);
   if (!f) throw badRequest(`Invalid filter field "${segs.join(".")}" on "${c.slug}".`);
   const col = `${alias}.${quoteIdent(f.name)}`;
-  if (rest.length === 0) return isHasMany(f) ? arrayCond(ctx, col, f, op, v) : scalarCond(ctx, col, f, op, v);
+  if (rest.length === 0) return isMany(f) ? arrayCond(ctx, col, f, op, v) : scalarCond(ctx, col, f, op, v);
   if (f.type !== "relationship") throw badRequest(`"${name}" is not a relation.`);
-  const target = ctx.all.find((x) => x.slug === f.relationTo);
-  if (!target) throw badRequest(`Unknown relation target "${f.relationTo}".`);
-  const table = quoteIdent(target.slug);
-  if (!f.hasMany) {
-    const key = `${alias}.${f.name}`;
-    let ja = ctx.joinAliases.get(key);
-    if (!ja) {
-      ja = nextAlias(ctx, "j");
-      ctx.joinAliases.set(key, ja);
-      ctx.joins.push(`LEFT JOIN ${table} AS ${ja} ON ${ja}."id" = ${col}`);
-    }
-    return compilePath(ctx, ja, target, rest, op, v);
-  }
+  const target = targetOf(ctx, f);
+  if (!f.hasMany) return compilePath(ctx, joinOne(ctx, alias, f, target), target, rest, op, v);
   // hasMany relation: any related row matching makes the record match, like PB's multi-match default.
   const je = nextAlias(ctx, "e");
   const t = nextAlias(ctx, "t");
   const sub: Ctx = { ...ctx, joins: [], joinAliases: new Map() };
   const cond = compilePath(sub, t, target, rest, op, v);
-  return `EXISTS (SELECT 1 FROM json_each(COALESCE(${col}, '[]')) AS ${je} JOIN ${table} AS ${t} ON ${t}."id" = ${je}."value" ${
-    sub.joins.join(" ")
-  } WHERE ${cond})`;
+  return `EXISTS (SELECT 1 FROM json_each(COALESCE(${col}, '[]')) AS ${je} JOIN ${
+    quoteIdent(target.slug)
+  } AS ${t} ON ${t}."id" = ${je}."value" ${sub.joins.join(" ")} WHERE ${cond})`;
 }
 
 function toParam(f: Field, v: unknown): Param {
@@ -208,12 +210,8 @@ function scalarCond(ctx: Ctx, e: string, f: Field, op: string, v: unknown): stri
     case "exists":
       return v ? `(${e} IS NOT NULL AND ${e} <> '')` : `(${e} IS NULL OR ${e} = '')`;
     default:
-      return `${e} ${cmp(op)} ${push(ctx, toParam(f, v))}`;
+      return `${e} ${COMPARE[op]} ${push(ctx, toParam(f, v))}`;
   }
-}
-
-function cmp(op: string): string {
-  return { greater_than: ">", less_than: "<", greater_than_equal: ">=", less_than_equal: "<=" }[op]!;
 }
 
 /** hasMany columns hold JSON arrays; operators apply to elements, mirroring PB's any-of match. */
@@ -222,18 +220,9 @@ function arrayCond(ctx: Ctx, e: string, f: Field, op: string, v: unknown): strin
     const je = nextAlias(ctx, "e");
     return `EXISTS (SELECT 1 FROM json_each(COALESCE(${e}, '[]')) AS ${je} WHERE ${cond(`${je}."value"`)})`;
   };
-  switch (op) {
-    case "exists":
-      return v ? `json_array_length(COALESCE(${e}, '[]')) > 0` : `json_array_length(COALESCE(${e}, '[]')) = 0`;
-    case "not_equals":
-      return `NOT ${each((x) => scalarCond(ctx, x, f, "equals", v))}`;
-    case "not_in":
-      return `NOT ${each((x) => scalarCond(ctx, x, f, "in", v))}`;
-    case "not_like":
-      return `NOT ${each((x) => scalarCond(ctx, x, f, "like", v))}`;
-    default:
-      return each((x) => scalarCond(ctx, x, f, op, v));
-  }
+  if (op === "exists") return `json_array_length(COALESCE(${e}, '[]')) ${v ? ">" : "="} 0`;
+  if (op.startsWith("not_")) return `NOT ${each((x) => scalarCond(ctx, x, f, op.slice(4), v))}`;
+  return each((x) => scalarCond(ctx, x, f, op, v));
 }
 
 /** Joins and column expressions shared by a whole view query, so equal relation paths reuse one join. */
@@ -245,7 +234,7 @@ export interface PathScope {
 
 export function pathScope(c: CollectionConfig, all: CollectionConfig[]): PathScope {
   return {
-    ctx: { all, params: [], joins: [], joinAliases: new Map(), counter: { n: 0 }, inline: true },
+    ctx: newCtx(all, { inline: true }),
     alias: quoteIdent(c.slug),
     c,
   };
@@ -253,26 +242,15 @@ export function pathScope(c: CollectionConfig, all: CollectionConfig[]): PathSco
 
 /** Column expression and field of a dotted path through single relations; views select and group by these. */
 export function resolvePath(scope: PathScope, path: string): { sql: string; field: Field } {
-  let alias = scope.alias;
-  let c = scope.c;
+  let { alias, c } = scope;
   const segs = path.split(".");
-  for (let i = 0; i < segs.length; i++) {
-    const f = queryableField(c, segs[i]);
+  for (const [i, seg] of segs.entries()) {
+    const f = queryableField(c, seg);
     if (!f) throw badRequest(`Invalid field "${path}" on "${scope.c.slug}".`);
-    const col = `${alias}.${quoteIdent(f.name)}`;
-    if (i === segs.length - 1) return { sql: col, field: f };
-    if (f.type !== "relationship" || f.hasMany) throw badRequest(`"${segs[i]}" in "${path}" is not a single relation.`);
-    const target = scope.ctx.all.find((x) => x.slug === f.relationTo);
-    if (!target) throw badRequest(`Unknown relation target "${f.relationTo}".`);
-    const key = `${alias}.${f.name}`;
-    let ja = scope.ctx.joinAliases.get(key);
-    if (!ja) {
-      ja = nextAlias(scope.ctx, "j");
-      scope.ctx.joinAliases.set(key, ja);
-      scope.ctx.joins.push(`LEFT JOIN ${quoteIdent(target.slug)} AS ${ja} ON ${ja}."id" = ${col}`);
-    }
-    alias = ja;
-    c = target;
+    if (i === segs.length - 1) return { sql: `${alias}.${quoteIdent(f.name)}`, field: f };
+    if (f.type !== "relationship" || f.hasMany) throw badRequest(`"${seg}" in "${path}" is not a single relation.`);
+    c = targetOf(scope.ctx, f);
+    alias = joinOne(scope.ctx, alias, f, c);
   }
   throw badRequest(`Invalid field "${path}".`);
 }
