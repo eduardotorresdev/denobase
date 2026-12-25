@@ -140,6 +140,3 @@ async function send(
     ? new ApiError(w.status, w.message, (w.data ?? {}) as ErrorData, w.code)
     : new Error(w.message);
 }
-
-/** Nothing pooled to close any more (one client per call); kept for callers that tidy up. */
-export function closeClients(): void {}

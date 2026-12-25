@@ -1,7 +1,7 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { socketPath, sweepSockets } from "./socket.ts";
 import { ApiError } from "../core/errors.ts";
-import { callOver, closeClients, serveCalls } from "./rpc.ts";
+import { callOver, serveCalls } from "./rpc.ts";
 
 const req = { service: "s", method: "m", args: [], idem: null };
 const opts = { deadlineMs: 2_000, traceparent: null };
@@ -39,7 +39,6 @@ Deno.test("a call that never reached the serve is service_unavailable; one dropp
     assertEquals(Deno.statSync(`${dir}/slow.sock`).mode! & 0o777, 0o600);
     await slow.close();
   } finally {
-    closeClients();
     await Deno.remove(dir, { recursive: true });
   }
 });
@@ -57,7 +56,6 @@ Deno.test("a pb_data too deep for a socket address listens from a private dir in
     await s.close();
     assertEquals(socketPath(base).startsWith(base), true);
   } finally {
-    closeClients();
     await Deno.remove(base, { recursive: true });
   }
 });
@@ -106,7 +104,6 @@ Deno.test("two serves with the same pid on one pb_data (containers in a swap) ge
     assertEquals(await callOver(next, req, opts), "next");
     await b.close();
   } finally {
-    closeClients();
     await Deno.remove(dir, { recursive: true });
   }
 });
