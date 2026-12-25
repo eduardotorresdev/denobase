@@ -3,7 +3,7 @@ import type { CollectionConfig, Doc, Field, Where } from "../core/types.ts";
 import { andWhere, type CompiledQuery, type SqlFragment } from "../query/mod.ts";
 import { decoderFor, fromDb, quoteIdent } from "../schema/mod.ts";
 import { deps } from "../engine/deps.ts";
-import { storedFields } from "../engine/fields.ts";
+import { perSchema, storedFields } from "../engine/fields.ts";
 import { nowStamp } from "../core/time.ts";
 import type { Query } from "./query.ts";
 import { prepared } from "../core/db.ts";
@@ -25,43 +25,37 @@ function fragment(c: CollectionConfig, where?: Where): SqlFragment {
   return isEmpty(where) ? { sql: "", params: [], joins: [] } : deps.whereToSql(c, where!, deps.collections());
 }
 
-function table(c: CollectionConfig): string {
-  return quoteIdent(deps.tableName(c.slug));
+function table({ slug }: { slug: string }): string {
+  return quoteIdent(deps.tableName(slug));
 }
 
-type RowDecoder = (row: Record<string, unknown>) => Doc;
+type Row = Record<string, unknown>;
 
-/**
- * One decoder per collection, rebuilt when what it was compiled from changes: the fields array (views and migrations
- * swap it), auth (adds implicit fields) or the deps.fromDb seam (engine tests swap it).
- */
-const decoders = new WeakMap<
-  CollectionConfig,
-  { fields: Field[]; length: number; auth: unknown; fromDb: unknown; decode: RowDecoder }
->();
+/** Runs sql, kept prepared, under a query span named after its verb (SELECT, INSERT, UPDATE and DELETE have 6 letters). */
+function query(db: DatabaseSync, slug: string, sql: string, params: SQLInputValue[]): Row[] {
+  return traceQuery(sql.slice(0, 6), slug, sql, () => prepared(db, sql).all(...params)) as Row[];
+}
 
-function rowDecoder(c: CollectionConfig): RowDecoder {
-  const hit = decoders.get(c);
-  if (
-    hit && hit.fields === c.fields && hit.length === c.fields.length && hit.auth === c.auth &&
-    hit.fromDb === deps.fromDb
-  ) return hit.decode;
+type RowDecoder = (row: Row) => Doc;
+
+function compileDecoder(c: CollectionConfig, decoderOf: (f: Field) => (v: unknown) => unknown): RowDecoder {
   const stored = storedFields(c);
-  const names = stored.map((f) => f.name);
-  const seam = deps.fromDb;
-  const fns = stored.map((f) => seam === fromDb ? decoderFor(f) : (v: unknown) => seam(f, v));
   // A generated object literal gives every record of the collection one shape, built in a single allocation (V8
   // builds keyed stores in a loop through shape transitions, ~10x slower). Names enter the source as JSON strings.
   const k = (name: string) => JSON.stringify(name);
   const props = ["id", "created", "updated"].map((x) => `${k(x)}: row[${k(x)}]`)
-    .concat(names.map((x, i) => `${k(x)}: fns[${i}](row[${k(x)}])`));
-  const decode = new Function("fns", `return (row) => ({ ${props.join(", ")} });`)(fns) as RowDecoder;
-  decoders.set(c, { fields: c.fields, length: c.fields.length, auth: c.auth, fromDb: seam, decode });
-  return decode;
+    .concat(stored.map((f, i) => `${k(f.name)}: fns[${i}](row[${k(f.name)}])`));
+  return new Function("fns", `return (row) => ({ ${props.join(", ")} });`)(stored.map(decoderOf));
 }
 
+const schemaDecoder = perSchema((c) => compileDecoder(c, decoderFor));
+
+/** The engine tests' own deps.fromDb is compiled each time: it may change with the schema standing still. */
+const rowDecoder = (c: CollectionConfig): RowDecoder =>
+  deps.fromDb === fromDb ? schemaDecoder(c) : compileDecoder(c, (f) => (v) => deps.fromDb(f, v));
+
 /** A stored row as a record: id, created, updated, then every stored field in config order, PB zero values. */
-export function decode(c: CollectionConfig, row: Record<string, unknown>): Doc {
+export function decode(c: CollectionConfig, row: Row): Doc {
   return rowDecoder(c)(row);
 }
 
@@ -73,7 +67,16 @@ function body(
   c: CollectionConfig,
   where?: Where,
   pb?: CompiledQuery,
-): { sql: string; params: SQLInputValue[]; joined: boolean } {
+): {
+  sql: string;
+  params: SQLInputValue[];
+  /**
+   * Only joins (relation paths fanning out on hasMany) can repeat a row: DISTINCT is paid only then, as PB does. That
+   * holds for views too: PB requires a view's id to be unique, and a DISTINCT over a view makes SQLite materialize and
+   * compare every row of it before LIMIT, however few the page shows.
+   */
+  joined: boolean;
+} {
   const f = fragment(c, where);
   const joins = [...(pb?.joins ?? []), ...f.joins].join(" ");
   const conds = [f.sql, pb?.where].filter(Boolean);
@@ -83,15 +86,6 @@ function body(
     joined: joins.length > 0,
     params: [...(pb?.joinParams ?? []), ...f.params, ...(pb?.params ?? [])],
   };
-}
-
-/**
- * Only joins (relation paths fanning out on hasMany) can repeat a row: DISTINCT is paid only then, as PB does. That
- * holds for views too: PB requires a view's id to be unique, and a DISTINCT over a view makes SQLite materialize and
- * compare every row of it before LIMIT, however few the page shows.
- */
-function distinct(joined: boolean): boolean {
-  return joined;
 }
 
 /** Rows matching the query. pb carries a compiled PB filter and/or sort (its ORDER BY replaces q.orderBy). */
@@ -113,11 +107,8 @@ export function findMany(db: DatabaseSync, c: CollectionConfig, q: Query = {}, p
     : q.offset
     ? [q.offset]
     : [];
-  const sql = `SELECT ${distinct(b.joined) ? "DISTINCT " : ""}${t}.* ${b.sql} ${order}${page}`;
-  const rows = traceQuery("SELECT", c.slug, sql, () => prepared(db, sql).all(...b.params, ...pageParams)) as Record<
-    string,
-    unknown
-  >[];
+  const sql = `SELECT ${b.joined ? "DISTINCT " : ""}${t}.* ${b.sql} ${order}${page}`;
+  const rows = query(db, c.slug, sql, [...b.params, ...pageParams]);
   const dec = rowDecoder(c);
   const out = new Array<Doc>(rows.length);
   for (let i = 0; i < rows.length; i++) out[i] = dec(rows[i]);
@@ -128,9 +119,9 @@ export function count(db: DatabaseSync, c: CollectionConfig, where?: Where, pb?:
   const b = body(c, where, pb);
   // A view may repeat an id (a SELECT the database cannot hold to a key): the total counts ids, as PB's
   // COUNT(DISTINCT id), while the page lists every row it selects.
-  const n = distinct(b.joined) || c.view ? `COUNT(DISTINCT ${table(c)}."id")` : "COUNT(*)";
+  const n = b.joined || c.view ? `COUNT(DISTINCT ${table(c)}."id")` : "COUNT(*)";
   const sql = `SELECT ${n} AS n ${b.sql}`;
-  return Number(traceQuery("SELECT", c.slug, sql, () => prepared(db, sql).get(...b.params) as { n: number }).n);
+  return Number(query(db, c.slug, sql, b.params)[0].n);
 }
 
 /** One row by id, optionally constrained by an access Where (null when filtered out or missing). */
@@ -148,8 +139,7 @@ export function insert(db: DatabaseSync, c: CollectionConfig, id: string, data: 
   const cols = columns(c, data);
   const names = ['"id"', '"created"', '"updated"', ...cols.map(([f]) => quoteIdent(f.name))];
   const sql = `INSERT INTO ${table(c)} (${names.join(", ")}) VALUES (${names.map(() => "?").join(", ")}) RETURNING *`;
-  const row = traceQuery("INSERT", c.slug, sql, () => prepared(db, sql).get(id, now, now, ...cols.map(([, v]) => v)));
-  return decode(c, row as Record<string, unknown>);
+  return decode(c, query(db, c.slug, sql, [id, now, now, ...cols.map(([, v]) => v)])[0]);
 }
 
 /** Updates the row and returns it as stored, or null when no row has that id (RETURNING *: no read after the write). */
@@ -157,8 +147,8 @@ export function update(db: DatabaseSync, c: CollectionConfig, id: string, data: 
   const cols = columns(c, data);
   const sets = ['"updated" = ?', ...cols.map(([f]) => `${quoteIdent(f.name)} = ?`)];
   const sql = `UPDATE ${table(c)} SET ${sets.join(", ")} WHERE "id" = ? RETURNING *`;
-  const row = traceQuery("UPDATE", c.slug, sql, () => prepared(db, sql).get(nowStamp(), ...cols.map(([, v]) => v), id));
-  return row ? decode(c, row as Record<string, unknown>) : null;
+  const [row] = query(db, c.slug, sql, [nowStamp(), ...cols.map(([, v]) => v), id]);
+  return row ? decode(c, row) : null;
 }
 
 /** Bound values per statement, under SQLite's default cap of 32766. */
@@ -204,18 +194,13 @@ export function updateMany(
 
 export function remove(db: DatabaseSync, c: CollectionConfig, id: string): void {
   const sql = `DELETE FROM ${table(c)} WHERE "id" = ?`;
-  traceQuery("DELETE", c.slug, sql, () => prepared(db, sql).run(id));
+  query(db, c.slug, sql, [id]);
 }
 
 /** Whether another row already holds value in field (the unique check validate() cannot see). */
 export function taken(db: DatabaseSync, c: CollectionConfig, f: Field, value: unknown, exceptId: string): boolean {
   const sql = `SELECT 1 FROM ${table(c)} WHERE ${quoteIdent(f.name)} = ? AND "id" != ? LIMIT 1`;
-  return !!traceQuery(
-    "SELECT",
-    c.slug,
-    sql,
-    () => prepared(db, sql).get(deps.toDb(f, value) as SQLInputValue, exceptId),
-  );
+  return query(db, c.slug, sql, [deps.toDb(f, value) as SQLInputValue, exceptId]).length > 0;
 }
 
 /**
@@ -225,24 +210,20 @@ export function taken(db: DatabaseSync, c: CollectionConfig, f: Field, value: un
 export function allExist(db: DatabaseSync, targetSlug: string, ids: string[]): boolean {
   const unicos = [...new Set(ids)];
   if (!unicos.length) return true;
-  const t = quoteIdent(deps.tableName(targetSlug));
-  const sql = `SELECT count(*) AS n FROM ${t} WHERE "id" IN (SELECT value FROM json_each(?))`;
-  return traceQuery("SELECT", targetSlug, sql, () => {
-    const row = prepared(db, sql).get(JSON.stringify(unicos)) as { n: number } | undefined;
-    return Number(row?.n ?? 0) === unicos.length;
-  });
+  const sql = `SELECT count(*) AS n FROM ${table({ slug: targetSlug })} WHERE "id" IN (SELECT value FROM json_each(?))`;
+  return Number(query(db, targetSlug, sql, [JSON.stringify(unicos)])[0].n) === unicos.length;
 }
 
 /** The raw row (stored columns as SQLite has them), for relaying a delete to another thread. */
-export function selectRow(db: DatabaseSync, slug: string, id: string): Record<string, unknown> | undefined {
-  const sql = `SELECT * FROM ${quoteIdent(deps.tableName(slug))} WHERE "id" = ?`;
-  return db.prepare(sql).get(id) as Record<string, unknown> | undefined;
+export function selectRow(db: DatabaseSync, slug: string, id: string): Row | undefined {
+  const sql = `SELECT * FROM ${table({ slug })} WHERE "id" = ?`;
+  return db.prepare(sql).get(id) as Row | undefined;
 }
 
 /** Puts a raw row back as it was (selectRow's output); only inside a transaction that will roll it back. */
-export function reinsertRow(db: DatabaseSync, slug: string, row: Record<string, unknown>): void {
+export function reinsertRow(db: DatabaseSync, slug: string, row: Row): void {
   const names = Object.keys(row);
-  const sql = `INSERT INTO ${quoteIdent(deps.tableName(slug))} (${names.map(quoteIdent).join(", ")}) VALUES (${
+  const sql = `INSERT INTO ${table({ slug })} (${names.map(quoteIdent).join(", ")}) VALUES (${
     names.map(() => "?").join(", ")
   })`;
   db.prepare(sql).run(...names.map((n) => row[n] as SQLInputValue));

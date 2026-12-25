@@ -46,16 +46,19 @@ function report(e: unknown): void {
   console.error("record listener failed:", e);
 }
 
+/** Fire and forget: one listener that fails, now or later, does not stop the others. */
+function tell(call: () => void | Promise<void>): void {
+  try {
+    Promise.resolve(call()).catch(report);
+  } catch (e) {
+    report(e);
+  }
+}
+
 export function notifyChanged(e: RecordEvent): void {
   if (!listeners.size) return;
   afterCommit(e.db, () => {
-    for (const l of listeners) {
-      try {
-        Promise.resolve(l.changed?.(e)).catch(report);
-      } catch (err) {
-        report(err);
-      }
-    }
+    for (const l of listeners) tell(() => l.changed?.(e));
   });
 }
 
@@ -75,13 +78,5 @@ export async function notifyDeleting(e: RecordEvent): Promise<void> {
 
 /** A write another thread committed, to the listeners that hear remote writes. */
 export function notifyRemote(e: RecordEvent): void {
-  for (const l of listeners) {
-    if (!l.remote) continue;
-    try {
-      const r = e.action === "delete" ? l.deletedElsewhere?.(e) : l.changed?.(e);
-      Promise.resolve(r).catch(report);
-    } catch (err) {
-      report(err);
-    }
-  }
+  for (const l of listeners) if (l.remote) tell(() => e.action === "delete" ? l.deletedElsewhere?.(e) : l.changed?.(e));
 }

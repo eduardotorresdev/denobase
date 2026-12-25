@@ -1,7 +1,7 @@
-import type { CollectionConfig, Field, IdConfig, Req } from "../core/types.ts";
+import type { CollectionConfig, IdConfig, Req } from "../core/types.ts";
 import { newId, txState } from "../core/db.ts";
 import * as sql from "../store/sqlite.ts";
-import { allFields, storedFields } from "./fields.ts";
+import { allFields, perSchema, storedFields } from "./fields.ts";
 import { failed } from "./validate.ts";
 
 /** What a write may carry: the record id, known keys only, defaults, and the db-backed checks validate() cannot see. */
@@ -51,17 +51,7 @@ export function known(c: CollectionConfig, data: Record<string, unknown>): Recor
   return Object.fromEntries(Object.entries(data).filter(([k]) => names.has(k) && !IMPLICIT.has(k)));
 }
 
-/** The field names of a collection, memoized per fields array (what changes when the schema does). */
-const fieldNamesOf = new WeakMap<CollectionConfig, { fields: Field[]; size: number; names: Set<string> }>();
-
-function fieldNames(c: CollectionConfig): Set<string> {
-  const all = allFields(c);
-  const hit = fieldNamesOf.get(c);
-  if (hit?.fields === all && hit.size === all.length) return hit.names;
-  const out = new Set(all.map((f) => f.name));
-  fieldNamesOf.set(c, { fields: all, size: all.length, names: out });
-  return out;
-}
+const fieldNames = perSchema((c) => new Set(allFields(c).map((f) => f.name)));
 
 /** Checks DB-backed rules validate() cannot see: uniqueness and relation targets existing. */
 export function checkDb(

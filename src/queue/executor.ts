@@ -5,8 +5,7 @@
  */
 import type { QueueOptions } from "./queue.ts";
 import { openDb } from "../core/db.ts";
-import { onRecordEvent } from "../engine/events.ts";
-import { selectRow } from "../store/sqlite.ts";
+import { sendRecordEvents } from "../engine/bus.ts";
 import { FsStorage } from "../files/storage.ts";
 import { type App, createApp, loadSetup } from "../app.ts";
 import { appendEvent } from "./nodes.ts";
@@ -35,23 +34,7 @@ function divertConsole(): void {
 
 /** Records and topics written here reach the serves' realtime through the outbox (§7). */
 function forwardEvents(app: App): void {
-  onRecordEvent({
-    changed: (e) => {
-      if (e.db !== app.db || e.remote) return;
-      appendEvent(app.logs.db, { kind: "record", slug: e.collection.slug, id: e.id, action: e.action }, Date.now());
-    },
-    deleting: (e) => {
-      if (e.db !== app.db || e.remote) return Promise.resolve();
-      const row = selectRow(app.db, e.collection.slug, e.id) ?? undefined;
-      return Promise.resolve(() =>
-        appendEvent(
-          app.logs.db,
-          { kind: "record", slug: e.collection.slug, id: e.id, action: "delete", row },
-          Date.now(),
-        )
-      );
-    },
-  });
+  sendRecordEvents(app.db, (e) => appendEvent(app.logs.db, { kind: "record", ...e }, Date.now()));
   app.realtime.forward((topic, data, access) =>
     appendEvent(app.logs.db, { kind: "topic", topic, data, access }, Date.now())
   );
