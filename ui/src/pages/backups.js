@@ -10,6 +10,7 @@ import {
   loadInto,
   modal,
   page,
+  stepper,
   switchButton,
   table,
   toast,
@@ -222,38 +223,7 @@ export function render(_route) {
         ),
         field(
           "Max backups to keep",
-          t.div(
-            { className: "stepper" },
-            t.button({
-              type: "button",
-              className: "stepper-btn",
-              ariaLabel: "Decrease by 1",
-              textContent: "\u2212",
-              disabled: () => off() || f.keep <= 1,
-              onclick: () => f.keep = Math.max(1, f.keep - 1),
-            }),
-            t.input({
-              className: "input stepper-input",
-              type: "number",
-              inputMode: "numeric",
-              min: 1,
-              step: 1,
-              disabled: off,
-              value: () => String(f.keep),
-              oninput: (e) => {
-                const v = Number(e.target.value);
-                if (Number.isFinite(v) && e.target.value !== "") f.keep = Math.max(1, Math.trunc(v));
-              },
-            }),
-            t.button({
-              type: "button",
-              className: "stepper-btn",
-              ariaLabel: "Increase by 1",
-              textContent: "+",
-              disabled: off,
-              onclick: () => f.keep += 1,
-            }),
-          ),
+          stepper({ value: () => f.keep, set: (v) => f.keep = v, step: 1, min: 1, off }),
         ),
         field(
           "Storage",

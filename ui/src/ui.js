@@ -364,6 +364,40 @@ export function switchButton(on, onclick, props) {
   );
 }
 
+/** Whole number with − and + buttons; `value` and `off` are functions. `onempty` runs when the field is cleared. */
+export function stepper({ value, set, step, min, off, onempty, ...input }) {
+  const put = (v) => set(Math.max(min, Math.trunc(v)));
+  const button = (ariaLabel, textContent, disabled, by) =>
+    t.button({
+      type: "button",
+      className: "stepper-btn",
+      ariaLabel,
+      textContent,
+      disabled,
+      onclick: () => put(value() + by),
+    });
+  return t.div(
+    { className: "stepper" },
+    button(`Decrease by ${step}`, "\u2212", () => off() || value() <= min, -step),
+    t.input({
+      className: "input stepper-input",
+      type: "number",
+      inputMode: "numeric",
+      min,
+      step: 1,
+      disabled: off,
+      value: () => String(value()),
+      oninput: (e) => {
+        const v = e.target.value;
+        if (v === "") onempty?.();
+        else if (Number.isFinite(Number(v))) put(Number(v));
+      },
+      ...input,
+    }),
+    button(`Increase by ${step}`, "+", off, step),
+  );
+}
+
 /** Labeled form field wrapper; error is a string or () => string. */
 export function field(label, input, error = "") {
   return t.label(

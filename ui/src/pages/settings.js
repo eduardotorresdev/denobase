@@ -9,6 +9,7 @@ import {
   modal,
   onUnmount,
   page,
+  stepper,
   switchButton,
   table,
   toast,
@@ -298,45 +299,17 @@ export function render(route) {
   }
 
   function retention(sec, key, err) {
-    return stepper(sec, key, err, 5, 1, () => !loggingOn(sec, key));
-  }
-
-  function stepper(sec, key, err, step = 5, min = 0, off = () => false) {
-    const val = () => Number(data.form?.[sec]?.[key] ?? 0);
-    const set = (v) => data.form[sec][key] = Math.max(min, Math.trunc(v));
-    return t.div(
-      { className: "stepper" },
-      t.button({
-        type: "button",
-        className: "stepper-btn",
-        ariaLabel: `Decrease by ${step}`,
-        textContent: "\u2212",
-        disabled: () => off() || val() <= min,
-        onclick: () => set(val() - step),
-      }),
-      t.input({
-        className: () => err() ? "input stepper-input invalid" : "input stepper-input",
-        type: "number",
-        inputMode: "numeric",
-        min,
-        step: 1,
-        id: `settings-${sec}-${key}`,
-        disabled: off,
-        value: () => String(val()),
-        oninput: (e) => {
-          const v = e.target.value;
-          if (v === "" || Number.isFinite(Number(v))) set(v === "" ? min : Number(v));
-        },
-      }),
-      t.button({
-        type: "button",
-        className: "stepper-btn",
-        ariaLabel: `Increase by ${step}`,
-        textContent: "+",
-        disabled: off,
-        onclick: () => set(val() + step),
-      }),
-    );
+    const set = (v) => data.form[sec][key] = v;
+    return stepper({
+      value: () => Number(data.form?.[sec]?.[key] ?? 0),
+      set,
+      step: 5,
+      min: 1,
+      off: () => !loggingOn(sec, key),
+      onempty: () => set(1),
+      className: () => err() ? "input stepper-input invalid" : "input stepper-input",
+      id: `settings-${sec}-${key}`,
+    });
   }
 
   function input(sec, key, type) {
