@@ -4,7 +4,7 @@ import { badRequest, forbidden } from "../core/errors.ts";
 import { verifyToken } from "../auth/jwt.ts";
 import { backupName, isZip, validKey } from "../backups/mod.ts";
 import { backupInUse, createBackup, restoreBackup } from "../backups/ops.ts";
-import { requireSuperuser } from "./guards.ts";
+import { superuser } from "./guards.ts";
 import { serveContent } from "./serve_content.ts";
 import { str, validate } from "./form.ts";
 import { boundaryOf, spoolMultipart } from "../files/spool.ts";
@@ -37,13 +37,9 @@ export function backupRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     return ctx.backups;
   };
 
-  app.get("/api/backups", async (c) => {
-    requireSuperuser(c);
-    return c.json(await fs().list());
-  });
+  app.get("/api/backups", superuser, async (c) => c.json(await fs().list()));
 
-  app.post("/api/backups", async (c) => {
-    requireSuperuser(c);
+  app.post("/api/backups", superuser, async (c) => {
     const b = fs();
     let body: { name?: unknown } = {};
     const text = await c.req.text();
@@ -70,8 +66,7 @@ export function backupRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     return c.body(null, 204);
   });
 
-  app.post("/api/backups/upload", async (c) => {
-    requireSuperuser(c);
+  app.post("/api/backups/upload", superuser, async (c) => {
     const b = fs();
     let file: File | undefined;
     // Spooled to a temp file as it arrives: formData() would hold a multi-GB zip in memory.
@@ -121,8 +116,7 @@ export function backupRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     });
   });
 
-  app.delete("/api/backups/:key", async (c) => {
-    requireSuperuser(c);
+  app.delete("/api/backups/:key", superuser, async (c) => {
     const key = c.req.param("key");
     const b = fs();
     if (backupInUse(ctx.queue, key)) throw badRequest("The backup is currently being used and cannot be deleted.");
@@ -131,8 +125,7 @@ export function backupRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     return c.body(null, 204);
   });
 
-  app.post("/api/backups/:key/restore", async (c) => {
-    requireSuperuser(c);
+  app.post("/api/backups/:key/restore", superuser, async (c) => {
     const b = fs();
     const key = c.req.param("key");
     if (!(await b.exists(key))) throw badRequest("Missing or invalid backup file.");

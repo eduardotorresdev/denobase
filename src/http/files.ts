@@ -63,9 +63,8 @@ const BY_EXT: Record<string, string> = {
 
 function contentType(name: string, uploaded: string): string {
   const ext = name.slice(name.lastIndexOf(".")).toLowerCase();
-  const manual = ext === ".svg" || ext === ".css" || ext === ".js" || ext === ".mjs" || ext === ".xlsx";
-  if (manual) return BY_EXT[ext];
-  return uploaded || BY_EXT[ext] || "application/octet-stream";
+  const manual = [".svg", ".css", ".js", ".mjs", ".xlsx"].includes(ext);
+  return (!manual && uploaded) || BY_EXT[ext] || "application/octet-stream";
 }
 
 export function fileRoutes(app: Hono<AppEnv>, ctx: Ctx): void {

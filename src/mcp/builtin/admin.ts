@@ -119,8 +119,7 @@ export function adminTools(host: McpHost, p: string): void {
     visibility: su,
     annotations: { readOnly: true, idempotent: true },
     input: z.object({}),
-    handler: () =>
-      Promise.resolve({ items: cronList(app().queue).map((j) => ({ id: j.id, expression: j.expression })) }),
+    handler: () => Promise.resolve({ items: cronList(app().queue) }),
   });
 
   host.tool({
