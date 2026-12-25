@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import bcrypt from "bcrypt";
 
 /** Cost from BCRYPT_COST env (default 10); tests set 4. */
@@ -17,6 +18,5 @@ export async function verifyPassword(plain: string, hash: string): Promise<boole
 }
 /** Random tokenKey; rotating it invalidates every JWT of the record. */
 export function newTokenKey(): string {
-  const b = crypto.getRandomValues(new Uint8Array(32));
-  return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  return randomBytes(32).toString("hex");
 }

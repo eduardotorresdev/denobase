@@ -39,55 +39,55 @@ export function clearSessionCookie(c: Context<AppEnv>, issuer: string): void {
  * The browser session of /oauth/*, or null: unknown or expired id, or the user is gone or changed tokenKey
  * (password change, logout everywhere). Only the id's hash is stored.
  */
-export async function loadSession(o: OAuthCtx, c: Context<AppEnv>, issuer: string): Promise<OAuthSession | null> {
+export function loadSession(o: OAuthCtx, c: Context<AppEnv>, issuer: string): OAuthSession | null {
   const id = readCookie(c, cookieName(issuer));
   if (!id || id.length > 100) return null;
-  const s = o.db.prepare(`SELECT * FROM _oauth_sessions WHERE idHash = ?`).get(await sha256(id)) as
+  const s = o.db.prepare(`SELECT * FROM _oauth_sessions WHERE idHash = ?`).get(sha256(id)) as
     | OAuthSession
     | undefined;
   if (!s || s.expires <= Date.now()) return null;
   if (o.authCollection()?.slug !== s.collection) return null;
   const cred = o.http.s.credentials(o.db, s.collection, { id: s.recordId });
-  if (!cred || !safeEqual(await sha256(cred.tokenKey), s.keyHash)) return null;
+  if (!cred || !safeEqual(sha256(cred.tokenKey), s.keyHash)) return null;
   return s;
 }
 
 /**
  * A new session after a login, always under a fresh id (no fixation): the previous one, if any, is deleted.
  */
-export async function startSession(
+export function startSession(
   o: OAuthCtx,
   c: Context<AppEnv>,
   issuer: string,
   collection: string,
   cred: { id: string; tokenKey: string },
-): Promise<OAuthSession> {
+): OAuthSession {
   const old = readCookie(c, cookieName(issuer));
-  if (old) o.db.prepare(`DELETE FROM _oauth_sessions WHERE idHash = ?`).run(await sha256(old));
+  if (old) o.db.prepare(`DELETE FROM _oauth_sessions WHERE idHash = ?`).run(sha256(old));
   const id = randomToken();
   const now = Date.now();
   const ttl = o.settings.sessionTTL;
   const s: OAuthSession = {
-    idHash: await sha256(id),
+    idHash: sha256(id),
     collection,
     recordId: cred.id,
     csrf: randomToken(),
-    keyHash: await sha256(cred.tokenKey),
+    keyHash: sha256(cred.tokenKey),
     created: now,
     expires: now + ttl * 1000,
   };
   insert(o.db, "_oauth_sessions", {
     ...s,
     userAgent: (c.req.header("user-agent") ?? "").slice(0, 200),
-    ipHash: await sha256(realIp(c, o.http)),
+    ipHash: sha256(realIp(c, o.http)),
   });
   setSessionCookie(c, issuer, id, ttl);
   return s;
 }
 
-export async function endSession(o: OAuthCtx, c: Context<AppEnv>, issuer: string): Promise<void> {
+export function endSession(o: OAuthCtx, c: Context<AppEnv>, issuer: string): void {
   const id = readCookie(c, cookieName(issuer));
-  if (id) o.db.prepare(`DELETE FROM _oauth_sessions WHERE idHash = ?`).run(await sha256(id));
+  if (id) o.db.prepare(`DELETE FROM _oauth_sessions WHERE idHash = ?`).run(sha256(id));
   clearSessionCookie(c, issuer);
 }
 
@@ -99,20 +99,20 @@ const bindName = (issuer: string) => issuer.startsWith("https:") ? `__Host-${BIN
  * /oauth/authorize. A pending request remembers its hash, so only that browser can sign in to it (no login CSRF, no
  * handoff code used elsewhere).
  */
-export async function bindBrowser(c: Context<AppEnv>, issuer: string): Promise<string> {
+export function bindBrowser(c: Context<AppEnv>, issuer: string): string {
   let id = readCookie(c, bindName(issuer));
   if (!id || id.length > 100) {
     id = randomToken();
     const secure = issuer.startsWith("https:") ? "; Secure" : "";
     c.header("Set-Cookie", `${bindName(issuer)}=${id}; Path=/; HttpOnly; SameSite=Lax${secure}`, { append: true });
   }
-  return await sha256(id);
+  return sha256(id);
 }
 
 /** Whether this request comes from the browser whose binding hash is `bindHash`. */
-export async function sameBrowser(c: Context<AppEnv>, issuer: string, bindHash: string): Promise<boolean> {
+export function sameBrowser(c: Context<AppEnv>, issuer: string, bindHash: string): boolean {
   const id = readCookie(c, bindName(issuer));
-  return !!id && !!bindHash && id.length <= 100 && safeEqual(await sha256(id), bindHash);
+  return !!id && !!bindHash && id.length <= 100 && safeEqual(sha256(id), bindHash);
 }
 
 /**

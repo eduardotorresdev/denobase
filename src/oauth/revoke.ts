@@ -53,7 +53,7 @@ async function revoke(o: OAuthCtx, client: OAuthClient, token: string): Promise<
   const row = o.db.prepare(
     `SELECT r.familyId, g.clientId FROM _oauth_refresh_tokens r JOIN _oauth_grants g ON g.id = r.grantId
      WHERE r.hash = ?`,
-  ).get(await sha256(token)) as { familyId: string; clientId: string } | undefined;
+  ).get(sha256(token)) as { familyId: string; clientId: string } | undefined;
   if (row) {
     if (row.clientId === client.id) {
       o.db.prepare(`DELETE FROM _oauth_refresh_tokens WHERE familyId = ?`).run(row.familyId);
@@ -69,7 +69,7 @@ async function revoke(o: OAuthCtx, client: OAuthClient, token: string): Promise<
 async function introspect(o: OAuthCtx, token: string, iss: string): Promise<Record<string, unknown>> {
   const inactive = { active: false };
   if (!token) return inactive;
-  const r = o.db.prepare(`SELECT * FROM _oauth_refresh_tokens WHERE hash = ?`).get(await sha256(token)) as
+  const r = o.db.prepare(`SELECT * FROM _oauth_refresh_tokens WHERE hash = ?`).get(sha256(token)) as
     | { grantId: string; scope: string; expires: number; consumedAt: number | null }
     | undefined;
   if (r) {

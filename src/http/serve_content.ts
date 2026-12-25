@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { BlobInfo, BlobRange } from "../files/storage.ts";
 
 /**
@@ -88,11 +89,6 @@ function goError(status: number, text: string, headers: Headers): Response {
   return new Response(text + "\n", { status, headers });
 }
 
-function randomBoundary(): string {
-  const b = crypto.getRandomValues(new Uint8Array(30));
-  return [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
-}
-
 export interface ServeContentOptions {
   request: Request;
   info: BlobInfo;
@@ -172,7 +168,7 @@ export async function serveContent(o: ServeContentOptions): Promise<Response> {
   }
 
   // multipart/byteranges, byte for byte what Go's mime/multipart writer emits.
-  const boundary = randomBoundary();
+  const boundary = randomBytes(30).toString("hex");
   const enc = new TextEncoder();
   const parts = ranges.map((r, i) =>
     enc.encode(

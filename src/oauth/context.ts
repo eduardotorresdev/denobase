@@ -13,7 +13,7 @@ import type { OAuthClient, OAuthScope, ResolvedOAuthOptions, StaticClient } from
 export class OAuthCtx {
   readonly scopes: Map<string, OAuthScope>;
   readonly limiter: RateLimiter = new RateLimiter();
-  readonly #static = new Map<string, { client: StaticClient; secretHash: Promise<string> }>();
+  readonly #static = new Map<string, { client: StaticClient; secretHash: string }>();
 
   constructor(readonly http: Ctx, readonly opts: ResolvedOAuthOptions) {
     // One registry for the server and the MCP filter: the host built it from the same options.
@@ -58,7 +58,7 @@ export class OAuthCtx {
     return this.http.collections.find((c) => c.slug === "_superusers" && c.auth);
   }
 
-  staticClient(id: string): { client: OAuthClient; secretHash: Promise<string> } | null {
+  staticClient(id: string): { client: OAuthClient; secretHash: string } | null {
     const s = this.#static.get(id);
     if (!s) return null;
     const c = s.client;

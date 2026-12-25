@@ -29,7 +29,7 @@ export async function decide(f: Flow, t: OAuthRequest, client: OAuthClient, user
 }
 
 /** Records the grant (scopes merged, consent remembered) and returns a fresh code for the client. */
-export async function issueCode(f: Flow, t: OAuthRequest, s: OAuthSession, scopes: string[]): Promise<string> {
+export function issueCode(f: Flow, t: OAuthRequest, s: OAuthSession, scopes: string[]): string {
   const { db, settings } = f.o;
   const now = new Date().toISOString();
   let g = grantOf(db, t, s);
@@ -50,7 +50,7 @@ export async function issueCode(f: Flow, t: OAuthRequest, s: OAuthSession, scope
   } else insert(db, "_oauth_grants", { id: grantId, ...given, rememberConsent: remember, created: now, lastUsed: now });
   const code = randomToken();
   insert(db, "_oauth_codes", {
-    codeHash: await sha256(code),
+    codeHash: sha256(code),
     grantId,
     ...given,
     redirectUri: t.redirectUri,
@@ -71,7 +71,7 @@ export function consentRoutes(app: Hono<AppEnv>, f: Flow): void {
     const p = await f.post(c);
     if (p instanceof Response) return p;
     const { iss, form, t } = p;
-    const s = await loadSession(o, c, iss);
+    const s = loadSession(o, c, iss);
     if (!s) return f.errorPage(c, m.signedOut, m.sessionEnded, 401);
     if (!csrfValid(s, form.get("csrf"))) return f.errorPage(c, m.forbidden, m.invalidForm, 403);
     const client = await resolveClient(o, t.clientId);
@@ -84,7 +84,7 @@ export function consentRoutes(app: Hono<AppEnv>, f: Flow): void {
     if (form.get("action") !== "allow") return denied("The user denied the request.");
     const scopes = await decide(f, t, client, user);
     if (!scopes) return denied("The authorization was refused.");
-    return f.done(c, t, who, { code: await issueCode(f, t, s, scopes) });
+    return f.done(c, t, who, { code: issueCode(f, t, s, scopes) });
   });
 
   app.post("/oauth/logout", async (c) => {
@@ -92,9 +92,9 @@ export function consentRoutes(app: Hono<AppEnv>, f: Flow): void {
     const iss = o.issuer(c);
     if (!sameOrigin(c, iss)) return f.errorPage(c, m.forbidden, m.crossSite, 403);
     const form = await formOf(c);
-    const s = await loadSession(o, c, iss);
+    const s = loadSession(o, c, iss);
     if (s && !csrfValid(s, form.get("csrf"))) return f.errorPage(c, m.forbidden, m.invalidForm, 403);
-    await endSession(o, c, iss);
+    endSession(o, c, iss);
     const t = f.loadTxn(form.get("txn"));
     if (t) return f.resume(c, t);
     return f.errorPage(c, m.signedOut, m.youSignedOut, 200);

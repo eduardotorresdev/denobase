@@ -41,7 +41,7 @@ export function authorizeRoutes(app: Hono<AppEnv>, f: Flow): void {
   const proceed = async (c: C, t: OAuthRequest) => {
     const client = await resolveClient(o, t.clientId);
     if (!client) return f.errorPage(c, m.unknownApp, m.appGone);
-    const s = await loadSession(o, c, o.issuer(c));
+    const s = loadSession(o, c, o.issuer(c));
     const prompts = splitScope(t.prompt);
     // A session of another collection does not count for this request: sign in again, with no word as to why.
     const fresh = s && s.collection === t.collection && (!prompts.includes("login") || s.created >= t.created);
@@ -63,7 +63,7 @@ export function authorizeRoutes(app: Hono<AppEnv>, f: Flow): void {
       if (!f.consumeTxn(t)) return f.expired(c);
       const scopes = await decide(f, t, client, user);
       if (!scopes) return f.backError(c, t, "access_denied", "The authorization was refused.");
-      return f.back(c, t, { code: await issueCode(f, t, s, scopes) });
+      return f.back(c, t, { code: issueCode(f, t, s, scopes) });
     }
     if (prompts.includes("none")) {
       return f.consumeTxn(t)
@@ -150,7 +150,7 @@ export function authorizeRoutes(app: Hono<AppEnv>, f: Flow): void {
       consumed: 0,
       redirectUriSent: q.redirect_uri ? 1 : 0,
       csrf: randomToken(),
-      bindHash: await bindBrowser(c, o.issuer(c)),
+      bindHash: bindBrowser(c, o.issuer(c)),
       collection: col.slug,
       webTried: 0,
     };
@@ -162,21 +162,21 @@ export function authorizeRoutes(app: Hono<AppEnv>, f: Flow): void {
    * A handoff code (POST /oauth/handoff) turns into this browser's session: single use, for this request only, and
    * only in the browser that opened it, so a code someone else obtained cannot sign this browser in to their account.
    */
-  const redeem = async (c: C, t: OAuthRequest, code: string): Promise<boolean> => {
-    const key = await sha256(code);
+  const redeem = (c: C, t: OAuthRequest, code: string): boolean => {
+    const key = sha256(code);
     const h = f.handoffs.get(key);
     f.handoffs.delete(key);
     const iss = o.issuer(c);
     if (
       !h || splitScope(t.prompt).includes("login") || h.expires < Date.now() || !safeEqual(h.txn, t.id) ||
       h.collection !== t.collection ||
-      !(await sameBrowser(c, iss, t.bindHash))
+      !sameBrowser(c, iss, t.bindHash)
     ) {
       return false;
     }
     const cred = o.http.s.credentials(o.db, h.collection, { id: h.recordId });
     if (!cred) return false;
-    await startSession(o, c, iss, h.collection, cred);
+    startSession(o, c, iss, h.collection, cred);
     return true;
   };
 
@@ -189,7 +189,7 @@ export function authorizeRoutes(app: Hono<AppEnv>, f: Flow): void {
       if (q.handoff) {
         // Off the URL that carried the code, whether or not it signed the browser in: a code that fails (spent,
         // expired, another browser, an account of another collection) ends on the same login page as no code at all.
-        await redeem(c, t, q.handoff);
+        redeem(c, t, q.handoff);
         return f.resume(c, t);
       }
       return await proceed(c, t);

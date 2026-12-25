@@ -200,7 +200,7 @@ export class Flow {
     const p = await this.post(c);
     if (p instanceof Response) return p;
     const sent = p.form.get("csrf") ?? "";
-    if (!p.t.csrf || !sent || !safeEqual(sent, p.t.csrf) || !(await sameBrowser(c, p.iss, p.t.bindHash))) {
+    if (!p.t.csrf || !sent || !safeEqual(sent, p.t.csrf) || !sameBrowser(c, p.iss, p.t.bindHash)) {
       return this.errorPage(c, this.m.forbidden, this.m.invalidForm, 403);
     }
     const client = await resolveClient(this.o, p.t.clientId);

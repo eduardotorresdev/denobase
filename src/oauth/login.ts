@@ -38,8 +38,8 @@ export function loginRoutes(app: Hono<AppEnv>, f: Flow): void {
     o.limiter.hit(`fail:${account}`, ...LIMITS.accountFail);
   };
 
-  const signedIn = async (c: C, p: FormPost, col: CollectionConfig, cred: { id: string; tokenKey: string }) => {
-    await startSession(o, c, p.iss, col.slug, cred);
+  const signedIn = (c: C, p: FormPost, col: CollectionConfig, cred: { id: string; tokenKey: string }) => {
+    startSession(o, c, p.iss, col.slug, cred);
     loginAlert(c, o.http, col, cred.id);
     return f.resume(c, p.t);
   };
@@ -162,7 +162,7 @@ export function loginRoutes(app: Hono<AppEnv>, f: Flow): void {
       const now = Date.now();
       if (f.handoffs.size > 1_000) { for (const [k, h] of f.handoffs) if (h.expires < now) f.handoffs.delete(k); }
       const code = randomToken();
-      f.handoffs.set(await sha256(code), {
+      f.handoffs.set(sha256(code), {
         txn: t.id,
         collection: user.collection,
         recordId: user.id,

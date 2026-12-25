@@ -121,13 +121,13 @@ export async function authenticateClient(
   }
   const client = await resolveClient(o, id);
   if (!client) throw new OAuthError("invalid_client", "Unknown client.", 401);
-  const expected = client.kind === "static" ? await o.staticClient(id)!.secretHash : client.secretHash;
+  const expected = client.kind === "static" ? o.staticClient(id)!.secretHash : client.secretHash;
   if (client.authMethod === "none") {
     if (secret) throw new OAuthError("invalid_client", "This client is public: send no secret.", 401);
     return client;
   }
   // Either secret method is accepted for a confidential client; what matters is the secret.
-  if (method === "none" || !secret || !safeEqual(await sha256(secret), expected)) {
+  if (method === "none" || !secret || !safeEqual(sha256(secret), expected)) {
     throw new OAuthError("invalid_client", "Client authentication failed.", 401);
   }
   return client;
@@ -150,7 +150,7 @@ function httpsOrEmpty(v: unknown): string | null {
  * RFC 7591 registration. Returns the response body; the secret (confidential clients only) is shown once and
  * stored as its hash.
  */
-export async function registerClient(o: OAuthCtx, body: unknown): Promise<Record<string, unknown>> {
+export function registerClient(o: OAuthCtx, body: unknown): Record<string, unknown> {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new OAuthError("invalid_client_metadata", "Body must be a JSON object.");
   }
@@ -208,7 +208,7 @@ export async function registerClient(o: OAuthCtx, body: unknown): Promise<Record
     grantTypes: JSON.stringify(grants),
     scope,
     authMethod: method,
-    secretHash: secret ? await sha256(secret) : "",
+    secretHash: secret ? sha256(secret) : "",
     metadataJSON: JSON.stringify(b).slice(0, 10_000),
     created: now.toISOString(),
   });

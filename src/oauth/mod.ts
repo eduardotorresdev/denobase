@@ -60,7 +60,7 @@ export function oauthRoutes(app: Hono<AppEnv>, ctx: Ctx): OAuthCtx | null {
       const body = await c.req.json().catch(() => {
         throw new OAuthError("invalid_client_metadata", "Body must be JSON.");
       });
-      return c.json(await registerClient(o, body), 201, NO_STORE);
+      return c.json(registerClient(o, body), 201, NO_STORE);
     }, NO_STORE),
   );
 

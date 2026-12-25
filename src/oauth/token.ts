@@ -85,7 +85,7 @@ const invalidGrant = (msg: string) => new OAuthError("invalid_grant", msg);
 async function byCode(o: OAuthCtx, client: OAuthClient, form: URLSearchParams) {
   const code = form.get("code") ?? "";
   if (!code) throw new OAuthError("invalid_request", "code is required.");
-  const hash = await sha256(code);
+  const hash = sha256(code);
   const row = o.db.prepare(`SELECT * FROM _oauth_codes WHERE codeHash = ?`).get(hash) as CodeRow | undefined;
   if (!row) throw invalidGrant("Invalid authorization code.");
   // Everything that proves the caller is the client the code was issued to comes first: someone who only saw the
@@ -117,7 +117,7 @@ async function byCode(o: OAuthCtx, client: OAuthClient, form: URLSearchParams) {
 async function byRefresh(o: OAuthCtx, client: OAuthClient, form: URLSearchParams) {
   const token = form.get("refresh_token") ?? "";
   if (!token) throw new OAuthError("invalid_request", "refresh_token is required.");
-  const hash = await sha256(token);
+  const hash = sha256(token);
   const row = o.db.prepare(`SELECT * FROM _oauth_refresh_tokens WHERE hash = ?`).get(hash) as RefreshRow | undefined;
   if (!row) throw invalidGrant("Invalid refresh token.");
   const grant = o.db.prepare(`SELECT * FROM _oauth_grants WHERE id = ?`).get(row.grantId) as OAuthGrant | undefined;
@@ -142,7 +142,7 @@ async function byRefresh(o: OAuthCtx, client: OAuthClient, form: URLSearchParams
   if (Number(claimed.changes) !== 1) throw reused();
   activeGrant(o, grant.id);
   const cred = o.http.s.credentials(o.db, grant.collection, { id: grant.recordId });
-  if (!cred || !safeEqual(await sha256(cred.tokenKey), row.keyHash)) {
+  if (!cred || !safeEqual(sha256(cred.tokenKey), row.keyHash)) {
     o.db.prepare(`DELETE FROM _oauth_refresh_tokens WHERE familyId = ?`).run(row.familyId);
     throw invalidGrant("The user's credentials changed; authorize again.");
   }
@@ -186,11 +186,11 @@ async function issue(
   if (wantsRefresh) {
     refresh = randomToken();
     insert(o.db, "_oauth_refresh_tokens", {
-      hash: await sha256(refresh),
+      hash: sha256(refresh),
       grantId: grant.id,
       familyId,
       scope: refreshScope.join(" "),
-      keyHash: await sha256(cred.tokenKey),
+      keyHash: sha256(cred.tokenKey),
       expires: now + o.settings.refreshTokenTTL * 1000,
       created: now,
     });
