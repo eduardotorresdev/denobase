@@ -14,21 +14,14 @@ import {
   loading,
   loadInto,
   page,
-  pbDate,
   searchBar,
   table,
   toast,
   toggleChip,
 } from "../ui.js";
-import { chartHead, resultsBox, showLog, statsChart } from "./logs.js";
+import { chartHead, httpBadge, resultsBox, showLog, statsChart } from "./logs.js";
 
 export const KINDS = ["internal", "server", "client", "producer", "consumer"];
-// OTel's UNSET is "no error recorded": shown as ok, like an explicit OK; only errors stand out.
-const STATUS = [
-  { value: 0, label: "ok", kind: "neutral" },
-  { value: 1, label: "ok", kind: "neutral" },
-  { value: 2, label: "error", kind: "danger" },
-];
 const TRACE_ID = /^[0-9a-f]{32}$/i;
 const PERIODS = [
   { label: "Last hour", ms: 3600_000 },
@@ -39,19 +32,9 @@ const PERIODS = [
 const api = (path, opts = {}) => app.pb.send(path, { method: "GET", ...opts });
 const slowMs = () => app.store.settings?.traces?.slowMs || 1000;
 const ms = (n) => (n == null ? "" : n >= 1000 ? `${(n / 1000).toFixed(2)}s` : `${Number(n).toFixed(n < 10 ? 2 : 1)}ms`);
-/** Span start is epoch µs; the API also gives `created` (PB date), used for display. */
-const startDate = (us) => pbDate(new Date(Math.floor(us / 1000)));
-
-export function statusBadge(status) {
-  const s = STATUS.find((x) => x.value === status) || STATUS[0];
-  return badge(s.label, s.kind);
-}
-
-function httpStatus(attrs) {
-  const code = attrs?.["http.response.status_code"];
-  if (!code) return null;
-  return badge(String(code), code >= 500 ? "danger" : code >= 400 ? "warning" : "success");
-}
+/** OTel's UNSET is "no error recorded": shown as ok, like an explicit OK; only errors stand out. */
+const statusBadge = (status) => status === 2 ? badge("error", "danger") : badge("ok");
+const httpStatus = (attrs) => httpBadge(attrs?.["http.response.status_code"]);
 
 /** Root filters: the chips speak of the trace (its root), not of any span inside it. */
 const ERRORS = "(root=1&&status=2)";
@@ -94,7 +77,7 @@ function tracesTable(items, onOpen) {
           tr.errorCount ? t.span({ style: "color:var(--danger, #c00)", textContent: ` · ${tr.errorCount} err` }) : null,
         ),
         t.td({ className: "mono muted", textContent: tr.traceId.slice(0, 12) }),
-        t.td(null, formattedDate(tr.created || startDate(tr.start))),
+        t.td(null, formattedDate(tr.created)),
       )
     ),
     "table table-dense",
@@ -381,7 +364,7 @@ async function detailPage(id) {
         httpStatus(root.attributes),
         t.strong({ className: "mono", textContent: root.name }),
         t.div({ className: "spacer" }),
-        formattedDate(root.created || startDate(root.start)),
+        formattedDate(root.created),
       ),
       t.div(
         { className: "row" },

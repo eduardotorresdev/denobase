@@ -33,11 +33,9 @@ export function levelBadge(level) {
   return badge(l?.label || `L${level}`, l?.kind || "neutral");
 }
 
-function statusKind(s) {
-  if (!s) return "neutral";
-  if (s >= 500) return "danger";
-  if (s >= 400) return "warning";
-  return "success";
+/** Badge of an HTTP status code (none without one). */
+export function httpBadge(code) {
+  return code ? badge(String(code), code >= 500 ? "danger" : code >= 400 ? "warning" : "success") : null;
 }
 
 /** Merges the errors-only /api/logs/stats into the full stats: rows gain `errors` (0 when none). */
@@ -111,7 +109,7 @@ export function showLog(log) {
         { className: "row" },
         levelBadge(log.level),
         d.method ? badge(d.method, "accent") : null,
-        d.status ? badge(String(d.status), statusKind(d.status)) : null,
+        httpBadge(d.status),
         t.span({ className: "muted mono", textContent: log.id }),
         copyButton(log.id, "Copy id"),
         d.traceId
@@ -236,7 +234,7 @@ export function render(route) {
             { className: "clickable", onclick: () => showLog(log) },
             t.td(null, levelBadge(log.level)),
             t.td({ className: "mono", textContent: d.method || "" }),
-            t.td(null, d.status ? badge(String(d.status), statusKind(d.status)) : null),
+            t.td(null, httpBadge(d.status)),
             t.td({ className: "mono ellipsis", title: d.url || log.message, textContent: d.url || log.message }),
             t.td({
               className: "muted mono",
