@@ -1,6 +1,7 @@
 import { errMessage } from "../pb.js";
 import {
   badge,
+  dialogActions,
   errorState,
   field,
   loading,
@@ -531,25 +532,19 @@ export function render(route) {
             textContent: "Delete the files from the previous storage at the end (only if nothing failed)",
           }),
         ),
-        t.div(
-          { className: "row" },
-          t.span({ className: "spacer" }),
-          t.button({ type: "button", className: "btn btn-ghost", textContent: "Not now", onclick: close }),
-          t.button({
-            type: "button",
-            className: "btn btn-primary",
-            disabled: () => f.busy || !f.plan,
-            textContent: () => f.busy ? "Starting..." : "Migrate files",
-            onclick: async () => {
-              f.busy = true;
-              if (await migrationCall("", { deleteSource: f.deleteSource })) {
-                close();
-                data.tab = "s3";
-              }
-              f.busy = false;
-            },
-          }),
-        ),
+        dialogActions(close, f, "Migrate files", "Starting...", {
+          type: "button",
+          cancel: "Not now",
+          disabled: () => f.busy || !f.plan,
+          onclick: async () => {
+            f.busy = true;
+            if (await migrationCall("", { deleteSource: f.deleteSource })) {
+              close();
+              data.tab = "s3";
+            }
+            f.busy = false;
+          },
+        }),
       ), { title: "Migrate files to the new storage", size: "md" });
     loadMigration();
     try {

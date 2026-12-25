@@ -1,6 +1,7 @@
 import { errMessage, fieldErrors } from "../pb.js";
 import {
-  confirm,
+  confirmDelete,
+  dialogActions,
   empty,
   field,
   formatBytes,
@@ -62,17 +63,7 @@ export function render(_route) {
           }),
           () => f.error,
         ),
-        t.div(
-          { className: "row" },
-          t.span({ className: "spacer" }),
-          t.button({ type: "button", className: "btn btn-ghost", textContent: "Cancel", onclick: close }),
-          t.button({
-            type: "submit",
-            className: "btn btn-primary",
-            disabled: () => f.busy,
-            textContent: () => f.busy ? "Creating..." : "Create backup",
-          }),
-        ),
+        dialogActions(close, f, "Create backup", "Creating..."),
       ), { title: "Create backup", size: "sm" });
   }
 
@@ -155,14 +146,7 @@ export function render(_route) {
   }
 
   async function remove(key) {
-    if (!(await confirm(`Delete backup "${key}"?`, { danger: true, yes: "Delete" }))) return;
-    try {
-      await app.pb.backups.delete(key);
-      toast("Backup deleted.", "success");
-      load();
-    } catch (err) {
-      toastError(err);
-    }
+    if (await confirmDelete(`Delete backup "${key}"?`, () => app.pb.backups.delete(key), "Backup deleted.")) load();
   }
 
   load();
@@ -285,17 +269,7 @@ export function render(_route) {
           ),
         ),
         () => f.error ? t.div({ className: "alert alert-danger", textContent: f.error }) : null,
-        t.div(
-          { className: "row" },
-          t.span({ className: "spacer" }),
-          t.button({ type: "button", className: "btn btn-ghost", textContent: "Cancel", onclick: close }),
-          t.button({
-            type: "submit",
-            className: "btn btn-primary",
-            disabled: () => f.busy,
-            textContent: () => f.busy ? "Saving..." : "Save",
-          }),
-        ),
+        dialogActions(close, f, "Save", "Saving..."),
       ), { title: "Automatic backups", size: "sm" });
   }
 
@@ -370,17 +344,7 @@ export function render(_route) {
           className: "muted",
           textContent: "Existing backups are not moved: the list shows the backups of the selected storage.",
         }),
-        t.div(
-          { className: "row" },
-          t.span({ className: "spacer" }),
-          t.button({ type: "button", className: "btn btn-ghost", textContent: "Cancel", onclick: close }),
-          t.button({
-            type: "submit",
-            className: "btn btn-primary",
-            disabled: () => f.busy || !dirty(),
-            textContent: () => f.busy ? "Saving..." : "Save",
-          }),
-        ),
+        dialogActions(close, f, "Save", "Saving...", { disabled: () => f.busy || !dirty() }),
       ), { title: "Backup storage", size: "md" });
   }
 

@@ -99,6 +99,35 @@ export function confirm(message, opts = {}) {
   });
 }
 
+/** Asks before deleting; on yes runs `del` and tells it is `done`. Resolves true when it was deleted. */
+export async function confirmDelete(question, del, done) {
+  if (!(await confirm(question, { danger: true, yes: "Delete" }))) return false;
+  try {
+    await del();
+    toast(done, "success");
+    return true;
+  } catch (err) {
+    toastError(err);
+    return false;
+  }
+}
+
+/** Last row of a dialog: the way out and the main button, that waits while `state.busy`. */
+export function dialogActions(close, state, label, busyLabel, { cancel = "Cancel", ...props } = {}) {
+  return t.div(
+    { className: "row" },
+    t.span({ className: "spacer" }),
+    t.button({ type: "button", className: "btn btn-ghost", textContent: cancel, onclick: close }),
+    t.button({
+      type: "submit",
+      className: "btn btn-primary",
+      disabled: () => state.busy,
+      textContent: () => state.busy ? busyLabel : label,
+      ...props,
+    }),
+  );
+}
+
 /** "2024-01-02 03:04:05.678Z" (PB date) -> "2024-01-02 00:04:05" in the app timezone (see time.js). Empty -> "". */
 export { formatDateTime as formatDate };
 

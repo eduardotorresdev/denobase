@@ -1,6 +1,6 @@
 import {
   badge,
-  confirm,
+  confirmDelete,
   empty,
   errorState,
   formattedDate,
@@ -145,14 +145,13 @@ export async function render(route) {
 
   async function remove(rec, ev) {
     ev.stopPropagation();
-    if (!(await confirm(`Delete record ${rec.id}?`, { danger: true, yes: "Delete" }))) return;
-    try {
-      await app.pb.collection(col.name).delete(rec.id);
-      toast("Record deleted", "success");
-      load();
-    } catch (err) {
-      toastError(err);
-    }
+    if (
+      await confirmDelete(
+        `Delete record ${rec.id}?`,
+        () => app.pb.collection(col.name).delete(rec.id),
+        "Record deleted",
+      )
+    ) load();
   }
 
   function header(f) {

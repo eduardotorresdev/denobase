@@ -1,5 +1,5 @@
 import { fieldErrors } from "../pb.js";
-import { confirm, copyButton, field, jsonView, modal, page, toast, toastError } from "../ui.js";
+import { confirmDelete, copyButton, field, jsonView, modal, page, toast, toastError } from "../ui.js";
 import { pad } from "../time.js";
 import { groupFields, resolveCollection, typeBadge } from "./records/shared.js";
 
@@ -78,13 +78,8 @@ export async function render(route) {
   }
 
   async function remove() {
-    if (!(await confirm(`Delete record ${original.id}?`, { danger: true, yes: "Delete" }))) return;
-    try {
-      await coll.delete(original.id);
-      toast("Record deleted", "success");
+    if (await confirmDelete(`Delete record ${original.id}?`, () => coll.delete(original.id), "Record deleted")) {
       globalThis.location.hash = back;
-    } catch (err) {
-      toastError(err);
     }
   }
 
