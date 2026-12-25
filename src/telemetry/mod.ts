@@ -6,7 +6,7 @@
 export { type Attrs, type AttrValue, NOOP_SPAN, Span, SpanKind, type SpanRecord, SpanStatus } from "./span.ts";
 export { Trace, type TraceSettings, type TraceSink } from "./buffer.ts";
 export { currentSpan, currentTrace, withSpan } from "./context.ts";
-export { formatTraceparent, injectHeaders, parseTraceparent, type SpanContext } from "./propagation.ts";
+export { formatTraceparent, parseTraceparent, type SpanContext } from "./propagation.ts";
 export { headSampled, keepTrace } from "./sampler.ts";
 export { normalizeSql } from "./sql.ts";
 export { FLUSH_BATCH, MAX_PENDING, runInSpan, runInSpanSync, type SpanStore, Tracer } from "./tracer.ts";

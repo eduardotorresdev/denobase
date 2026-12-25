@@ -2,7 +2,7 @@
 function hex(bytes: number): string {
   for (;;) {
     const b = crypto.getRandomValues(new Uint8Array(bytes));
-    if (b.some((x) => x !== 0)) return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+    if (b.some((x) => x !== 0)) return b.toHex();
   }
 }
 

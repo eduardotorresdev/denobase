@@ -28,7 +28,7 @@ import type {
 } from "./types.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { currentSpan, withSpan } from "../telemetry/context.ts";
-import { formatTraceparent, parseTraceparent } from "../telemetry/propagation.ts";
+import { parseTraceparent, traceparentOf } from "../telemetry/propagation.ts";
 import { SpanKind, SpanStatus } from "../telemetry/span.ts";
 import { callHash } from "./idem.ts";
 import { callOver, type CallRequest, serveCalls } from "./rpc.ts";
@@ -576,12 +576,9 @@ export class ServiceManager {
     const addr = this.elsewhere(name);
     if (!addr) throw svcError(503, "service_unavailable", `No serve is running the ${name} service.`);
     const span = currentSpan();
-    const traceparent = span?.isRecording
-      ? formatTraceparent({ traceId: span.traceId, spanId: span.id, sampled: span.sampled })
-      : null;
     return await callOver(addr, { service: name, method, args: toWire(args), idem }, {
       deadlineMs: co.deadlineMs ?? so.deadlineMs ?? DEFAULT_DEADLINE_MS,
-      traceparent,
+      traceparent: span ? traceparentOf(span) : null,
       signal: this.deps.job?.()?.signal,
     });
   }

@@ -1,5 +1,5 @@
 import { assertEquals } from "@std/assert";
-import { formatTraceparent, injectHeaders, parseTraceparent } from "./propagation.ts";
+import { formatTraceparent, parseTraceparent } from "./propagation.ts";
 
 const T = "4bf92f3577b34da6a3ce929d0e0e4736";
 const S = "00f067aa0ba902b7";
@@ -29,9 +29,7 @@ Deno.test("traceparent: a later version is read by its first four fields", () =>
   assertEquals(parseTraceparent(`01-${T}-${S}-01-future`)?.traceId, T);
 });
 
-Deno.test("traceparent: format round-trips and inject sets the header", () => {
+Deno.test("traceparent: format round-trips", () => {
   assertEquals(formatTraceparent({ traceId: T, spanId: S }), `00-${T}-${S}-01`);
   assertEquals(parseTraceparent(formatTraceparent({ traceId: T, spanId: S }))?.spanId, S);
-  assertEquals(injectHeaders(new Headers(), { traceId: T, spanId: S }).get("traceparent"), `00-${T}-${S}-01`);
-  assertEquals(injectHeaders(new Headers(), null).has("traceparent"), false);
 });
