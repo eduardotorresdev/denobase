@@ -87,34 +87,21 @@ export async function callOver(
   const what = `${req.service}.${req.method}`;
   const timeout = AbortSignal.timeout(opts.deadlineMs);
   const signal = opts.signal ? AbortSignal.any([timeout, opts.signal]) : timeout;
-  const client = clientFor(path);
-  try {
-    return await send(client, path, what, req, opts.traceparent, timeout, signal);
-  } finally {
-    client.close();
-  }
-}
-
-async function send(
-  client: Deno.HttpClient,
-  path: string,
-  what: string,
-  req: CallRequest,
-  traceparent: string | null,
-  timeout: AbortSignal,
-  signal: AbortSignal,
-): Promise<unknown> {
+  const deadline = () => svcError(504, "service_deadline", `${what}: no answer within the deadline.`);
+  const unknown = (why: string) =>
+    svcError(502, "service_outcome_unknown", `${what}: ${why}; it may or may not have run.`);
+  using client = clientFor(path);
   let res: Response;
   try {
     res = await rawFetch("http://denobase/call", {
       method: "POST",
       body: JSON.stringify(req),
-      headers: { "content-type": "application/json", ...(traceparent ? { traceparent } : {}) },
+      headers: { "content-type": "application/json", ...(opts.traceparent && { traceparent: opts.traceparent }) },
       client,
       signal,
     });
   } catch (e) {
-    if (timeout.aborted) throw svcError(504, "service_deadline", `${what}: no answer within the deadline.`);
+    if (timeout.aborted) throw deadline();
     if (signal.aborted) throw svcError(499, "service_canceled", `${what}: the caller gave up.`);
     // A serve is listed as running it: its socket is what this process cannot reach (another host or container, a
     // socket outside pb_data), or it died since its last beat. Either way the call was not sent.
@@ -125,14 +112,13 @@ async function send(
         `The serve running the ${req.service} service is not reachable on ${path} (it did not run).`,
       );
     }
-    throw svcError(502, "service_outcome_unknown", `${what}: the connection dropped; it may or may not have run.`);
+    throw unknown("the connection dropped");
   }
   let answer: CallAnswer;
   try {
     answer = await res.json();
   } catch {
-    if (timeout.aborted) throw svcError(504, "service_deadline", `${what}: no answer within the deadline.`);
-    throw svcError(502, "service_outcome_unknown", `${what}: the answer was cut; it may or may not have run.`);
+    throw timeout.aborted ? deadline() : unknown("the answer was cut");
   }
   if (answer.ok) return fromWire(answer.result);
   const w = answer.error;
