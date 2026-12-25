@@ -77,11 +77,8 @@ export function enqueueDue(
   return out;
 }
 
-/** Whether a schedule of WAL maintenance is due now (the supervisor runs those itself). */
-export function walDue(now: number, tz: string): { checkpoint: boolean; truncate: boolean } {
-  const slot = new Date(now - (now % MINUTE));
-  return { checkpoint: true, truncate: schedule("50 5 * * *").isDue(slot, tz) };
-}
+/** Whether the daily WAL truncate is due now (the supervisor runs it itself). */
+export const truncateDue = (now: number) => schedule("50 5 * * *").isDue(new Date(now - (now % MINUTE)), "UTC");
 
 /** The long service that turns the scheduler on in a serve (src/queue/runtime.ts); its state is the health's alarm. */
 export const SCHEDULER_SERVICE = "scheduler";

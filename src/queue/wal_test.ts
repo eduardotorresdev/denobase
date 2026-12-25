@@ -1,8 +1,6 @@
 import { assert, assertEquals } from "@std/assert";
-import { offRequestCheckpoints, openDb } from "../../core/db.ts";
-import { maintain, WAL_TRUNCATE_BYTES } from "./maintenance.ts";
-
-const walBytes = (path: string) => Deno.statSync(`${path}-wal`).size;
+import { offRequestCheckpoints, openDb } from "../core/db.ts";
+import { checkpoint, WAL_TRUNCATE_BYTES, walBytes } from "./wal.ts";
 
 /** A file db as `serve` opens it, with ~1 page of payload per commit. */
 async function servedDb() {
@@ -32,15 +30,14 @@ Deno.test("a commit on the serving connection never checkpoints: the WAL grows p
   }
 });
 
-Deno.test("the worker's checkpoint job keeps the WAL bounded and the off-hours one resets a large WAL", async () => {
+Deno.test("the scheduler's checkpoint keeps the WAL bounded and the off-hours one resets a large WAL", async () => {
   const { dir, path, db, commits } = await servedDb();
   const worker = openDb(path);
-  const input = { dbPath: path, auxPath: "" };
   try {
     let max = 0;
     for (let minuto = 0; minuto < 10; minuto++) {
       commits(300);
-      await maintain({ ...input, job: "walCheckpoint" }, () => worker, () => worker);
+      checkpoint([[worker, path]], false);
       max = Math.max(max, walBytes(path));
     }
     // 10 x 300 commits; checkpointed each "minute", the WAL is reused from the top instead of holding all of them.
@@ -48,7 +45,7 @@ Deno.test("the worker's checkpoint job keeps the WAL bounded and the off-hours o
 
     commits(Math.ceil(WAL_TRUNCATE_BYTES / 4096) + 500);
     assert(walBytes(path) > WAL_TRUNCATE_BYTES);
-    await maintain({ ...input, job: "walTruncate" }, () => worker, () => worker);
+    checkpoint([[worker, path]], true);
     assertEquals(walBytes(path), 0);
   } finally {
     worker.close();

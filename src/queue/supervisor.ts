@@ -7,12 +7,11 @@
 import type { DatabaseSync } from "node:sqlite";
 import { hostname } from "node:os";
 import { openDb } from "../core/db.ts";
-import { WAL_TRUNCATE_BYTES } from "../cron/tasks/maintenance.ts";
 import { argvFor, type Launch } from "./launch.ts";
 import { beatNode, ensureNodeTables, eventsAfter, lastEventSeq, type OutboxEvent, removeNode } from "./nodes.ts";
 import { type CatalogEntry, encode, type FromExecutor, lines, MARK, type ToExecutor } from "./protocol.ts";
 import { fileId, isOrphan, readMarker, removeMarker, sameFileId } from "./restore_marker.ts";
-import { enqueueDue, walDue } from "./scheduler.ts";
+import { enqueueDue, truncateDue } from "./scheduler.ts";
 import {
   ack,
   canceledRunning,
@@ -25,6 +24,7 @@ import {
   release,
   requeue,
 } from "./table.ts";
+import { checkpoint, walBytes } from "./wal.ts";
 import type { JobErrorCode, JobRow, QueueName, ScheduleDef } from "./types.ts";
 
 export interface SupervisorOptions {
@@ -595,15 +595,10 @@ export class Supervisor {
   }
 
   #checkpoint(now: number): void {
-    const due = walDue(now, "UTC");
-    const paths: [DatabaseSync, string][] = [[this.db, this.#o.dbPath], [this.aux, this.#o.auxPath]];
+    const { dbPath, auxPath } = this.#o;
     try {
-      // PASSIVE never waits on a reader or writer; the next write restarts the WAL once every frame is in the db.
-      for (const [c] of paths) c.exec("PRAGMA wal_checkpoint(PASSIVE);");
-      if (due.truncate) {
-        for (const [c, p] of paths) if (walSize(p) > WAL_TRUNCATE_BYTES) c.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-      }
-      this.#wal = { at: now, dataBytes: walSize(this.#o.dbPath), auxBytes: walSize(this.#o.auxPath) };
+      checkpoint([[this.db, dbPath], [this.aux, auxPath]], truncateDue(now));
+      this.#wal = { at: now, dataBytes: walBytes(dbPath), auxBytes: walBytes(auxPath) };
     } catch (e) {
       this.#wal = { at: now, error: (e as Error).message };
     }
@@ -758,13 +753,5 @@ export class Supervisor {
     this.#safe(() => removeNode(this.aux, this.#o.nodeId));
     this.db.close();
     this.aux.close();
-  }
-}
-
-function walSize(path: string): number {
-  try {
-    return Deno.statSync(`${path}-wal`).size;
-  } catch {
-    return 0;
   }
 }

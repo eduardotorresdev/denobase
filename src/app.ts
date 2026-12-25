@@ -202,7 +202,7 @@ export function createApp(opts: AppOptions): App {
       ),
   });
   filesMigrationJob(queue);
-  systemJobs(queue, settings);
+  systemJobs(queue);
   // settings.backups.s3 picks where zips go, swapped on every settings change like the files storage.
   backups?.use(settings.backups.s3, settings.s3, settings.backups.includeAuxiliary);
   if (backups) {
