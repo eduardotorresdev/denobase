@@ -20,26 +20,19 @@ function modSeconds(d: Date): number | null {
   return t <= 0 || Number.isNaN(t) ? null : Math.floor(t / 1000);
 }
 
-function parseHttpDate(v: string): number | null {
-  const t = Date.parse(v);
+function parseHttpDate(v: string | null): number | null {
+  const t = Date.parse(v ?? "");
   return Number.isNaN(t) ? null : Math.floor(t / 1000);
 }
 
-type Cond = "none" | "true" | "false";
-
-/** No ETag is ever set, so only "*" can match (Go's etagStrongMatch/etagWeakMatch against ""). */
-function ifMatch(v: string | null): Cond {
-  if (v === null || v === "") return "none";
-  return v.split(",").some((t) => t.trim() === "*") ? "true" : "false";
-}
-
-function ifNoneMatch(v: string | null): Cond {
-  if (v === null || v === "") return "none";
-  return v.split(",").some((t) => t.trim() === "*") ? "false" : "true";
-}
+/**
+ * Whether a list of ETags matches the file, null without the header. No ETag is ever set, so only "*" can match (Go's
+ * etagStrongMatch/etagWeakMatch against "").
+ */
+const etagMatches = (v: string | null) => v ? v.split(",").some((t) => t.trim() === "*") : null;
 
 /** Go's parseRange: null for "no ranges", "invalid"/"nooverlap" for the 416 cases. */
-export function parseRange(s: string | null, size: number): ByteRange[] | "invalid" | "nooverlap" | null {
+function parseRange(s: string | null, size: number): ByteRange[] | "invalid" | "nooverlap" | null {
   if (!s) return null;
   const b = "bytes=";
   if (!s.startsWith(b)) return "invalid";
@@ -49,33 +42,25 @@ export function parseRange(s: string | null, size: number): ByteRange[] | "inval
   for (const raw of s.slice(b.length).split(",")) {
     const ra = raw.trim();
     if (!ra) continue;
-    const dash = ra.indexOf("-");
-    if (dash < 0) return "invalid";
-    const start = ra.slice(0, dash).trim();
-    const end = ra.slice(dash + 1).trim();
-    if (start === "") {
-      if (end === "" || end.startsWith("-")) return "invalid";
-      let i = num(end);
-      if (Number.isNaN(i)) return "invalid";
-      if (i > size) i = size;
-      out.push({ start: size - i, length: i });
-    } else {
-      const i = num(start);
-      if (Number.isNaN(i)) return "invalid";
-      if (i >= size) {
-        // Valid syntax, just past the end: skipped, and a 416 only if nothing else overlaps.
-        noOverlap = true;
-        continue;
-      }
-      if (end === "") {
-        out.push({ start: i, length: size - i });
-      } else {
-        let j = num(end);
-        if (Number.isNaN(j) || i > j) return "invalid";
-        if (j >= size) j = size - 1;
-        out.push({ start: i, length: j - i + 1 });
-      }
+    const m = ra.match(/^(\d*)\s*-\s*(.*)$/s);
+    if (!m) return "invalid";
+    const [, first, last] = m;
+    if (first === "") {
+      // "-n": the last n bytes.
+      const length = Math.min(num(last), size);
+      if (Number.isNaN(length)) return "invalid";
+      out.push({ start: size - length, length });
+      continue;
     }
+    const start = Number(first);
+    if (start >= size) {
+      // Valid syntax, just past the end: skipped, and a 416 only if nothing else overlaps.
+      noOverlap = true;
+      continue;
+    }
+    const end = last === "" ? size - 1 : Math.min(num(last), size - 1);
+    if (Number.isNaN(end) || start > end) return "invalid";
+    out.push({ start, length: end - start + 1 });
   }
   if (noOverlap && out.length === 0) return "nooverlap";
   return out;
@@ -106,38 +91,25 @@ export async function serveContent(o: ServeContentOptions): Promise<Response> {
   if (mod !== null) headers.set("Last-Modified", httpDate(info.modified));
 
   // checkPreconditions, in Go's order.
-  let ch = ifMatch(req.headers.get("If-Match"));
-  if (ch === "none") {
-    const ius = req.headers.get("If-Unmodified-Since");
-    const t = ius ? parseHttpDate(ius) : null;
-    if (ius && t !== null && mod !== null) ch = mod <= t ? "true" : "false";
-  }
-  if (ch === "false") return new Response(null, { status: 412, headers });
-  let rangeHeader = req.headers.get("Range");
-  const inm = ifNoneMatch(req.headers.get("If-None-Match"));
+  const ifMatch = etagMatches(req.headers.get("If-Match"));
+  const unmodifiedSince = parseHttpDate(req.headers.get("If-Unmodified-Since"));
+  const changed = mod !== null && unmodifiedSince !== null && mod > unmodifiedSince;
+  if (ifMatch === false || (ifMatch === null && changed)) return new Response(null, { status: 412, headers });
+  const ifNoneMatch = etagMatches(req.headers.get("If-None-Match"));
   const notModified = () => {
     for (const h of ["Content-Type", "Content-Length", "Content-Encoding"]) headers.delete(h);
     return new Response(null, { status: 304, headers });
   };
-  if (inm === "false") {
-    if (isGetHead) return notModified();
-    return new Response(null, { status: 412, headers });
+  if (ifNoneMatch) return isGetHead ? notModified() : new Response(null, { status: 412, headers });
+  if (ifNoneMatch === null && isGetHead) {
+    const since = parseHttpDate(req.headers.get("If-Modified-Since"));
+    if (since !== null && mod !== null && mod <= since) return notModified();
   }
-  if (inm === "none" && isGetHead) {
-    const ims = req.headers.get("If-Modified-Since");
-    const t = ims ? parseHttpDate(ims) : null;
-    if (ims && t !== null && mod !== null && mod <= t) return notModified();
-  }
-  if (rangeHeader && isGetHead) {
-    const ir = req.headers.get("If-Range");
-    if (ir) {
-      // Only a date can match, since there is no ETag; anything else drops the range.
-      const t = ir.startsWith('"') || ir.startsWith("W/") ? null : parseHttpDate(ir);
-      if (t === null || mod === null || mod !== t) rangeHeader = null;
-    }
-  } else if (!isGetHead) rangeHeader = null;
+  const ifRange = req.headers.get("If-Range");
+  // Only a date can match, since there is no ETag; anything else drops the range.
+  const stale = ifRange && (/^("|W\/)/.test(ifRange) || mod === null || mod !== parseHttpDate(ifRange));
 
-  const parsed = parseRange(rangeHeader, size);
+  const parsed = parseRange(isGetHead && !stale ? req.headers.get("Range") : null, size);
   if (parsed === "invalid" || parsed === "nooverlap") {
     headers.set("Content-Range", `bytes */${size}`);
     return goError(416, parsed === "invalid" ? "invalid range" : "invalid range: failed to overlap", headers);
@@ -149,12 +121,14 @@ export async function serveContent(o: ServeContentOptions): Promise<Response> {
   headers.set("Accept-Ranges", "bytes");
   const ctype = headers.get("Content-Type") ?? "application/octet-stream";
   const head = method === "HEAD";
-  const body = async (r?: BlobRange) => {
+  const body = async (r?: ByteRange) => {
     if (head) return null;
-    const s = await o.open(r);
+    const s = await o.open(r && { start: r.start, end: r.start + r.length - 1 });
     if (!s) throw new Error("storage: blob vanished while serving");
     return s;
   };
+
+  const contentRange = (r: ByteRange) => `bytes ${r.start}-${r.start + r.length - 1}/${size}`;
 
   if (ranges.length === 0) {
     headers.set("Content-Length", String(size));
@@ -162,9 +136,9 @@ export async function serveContent(o: ServeContentOptions): Promise<Response> {
   }
   if (ranges.length === 1) {
     const r = ranges[0];
-    headers.set("Content-Range", `bytes ${r.start}-${r.start + r.length - 1}/${size}`);
+    headers.set("Content-Range", contentRange(r));
     headers.set("Content-Length", String(r.length));
-    return new Response(await body({ start: r.start, end: r.start + r.length - 1 }), { status: 206, headers });
+    return new Response(await body(r), { status: 206, headers });
   }
 
   // multipart/byteranges, byte for byte what Go's mime/multipart writer emits.
@@ -172,9 +146,7 @@ export async function serveContent(o: ServeContentOptions): Promise<Response> {
   const enc = new TextEncoder();
   const parts = ranges.map((r, i) =>
     enc.encode(
-      `${i ? "\r\n" : ""}--${boundary}\r\nContent-Range: bytes ${r.start}-${
-        r.start + r.length - 1
-      }/${size}\r\nContent-Type: ${ctype}\r\n\r\n`,
+      `${i ? "\r\n" : ""}--${boundary}\r\nContent-Range: ${contentRange(r)}\r\nContent-Type: ${ctype}\r\n\r\n`,
     )
   );
   const tail = enc.encode(`\r\n--${boundary}--\r\n`);
@@ -195,8 +167,7 @@ export async function serveContent(o: ServeContentOptions): Promise<Response> {
         i++;
       }
       if (i < ranges.length) {
-        const r = ranges[i];
-        reader = (await body({ start: r.start, end: r.start + r.length - 1 }))!.getReader();
+        reader = (await body(ranges[i]))!.getReader();
         return ctl.enqueue(parts[i]);
       }
       if (!done) {
