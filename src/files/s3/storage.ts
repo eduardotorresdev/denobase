@@ -9,29 +9,27 @@ export const MULTIPART_THRESHOLD = 8 * 1024 * 1024;
 /** DeleteObjects takes at most this many keys per call. */
 const DELETE_BATCH = 1000;
 
-/** Reads up to size bytes from r into one buffer; shorter only at the end of the stream. */
-async function readChunk(
-  r: ReadableStreamDefaultReader<Uint8Array>,
+/** The stream cut into parts of exactly size bytes; only the last one, marked so, may be shorter. */
+async function* partsOf(
+  body: ReadableStream<Uint8Array>,
   size: number,
-  carry: { rest?: Uint8Array },
-): Promise<Uint8Array> {
-  const buf = new Uint8Array(size);
-  let n = 0;
-  if (carry.rest) {
-    const take = Math.min(size, carry.rest.byteLength);
-    buf.set(carry.rest.subarray(0, take));
-    n = take;
-    carry.rest = take < carry.rest.byteLength ? carry.rest.subarray(take) : undefined;
+): AsyncGenerator<[part: Uint8Array, last: boolean]> {
+  let buf = new Uint8Array(size), n = 0;
+  for await (let chunk of body) {
+    while (chunk.byteLength) {
+      // A full part leaves only when more bytes follow: a stream that ends exactly on it is one PUT.
+      if (n === size) {
+        yield [buf, false];
+        buf = new Uint8Array(size);
+        n = 0;
+      }
+      const take = chunk.subarray(0, size - n);
+      buf.set(take, n);
+      n += take.byteLength;
+      chunk = chunk.subarray(take.byteLength);
+    }
   }
-  while (n < size) {
-    const { done, value } = await r.read();
-    if (done) break;
-    const take = Math.min(size - n, value.byteLength);
-    buf.set(value.subarray(0, take), n);
-    n += take;
-    if (take < value.byteLength) carry.rest = value.subarray(take);
-  }
-  return buf.subarray(0, n);
+  yield [buf.subarray(0, n), true];
 }
 
 function info(key: string, res: Response, size: number): BlobInfo {
@@ -55,23 +53,13 @@ export class S3Storage implements BlobStore {
       return;
     }
     const stream = body instanceof Uint8Array ? new Blob([body as Uint8Array<ArrayBuffer>]).stream() : body;
-    const reader = stream.getReader();
-    const carry: { rest?: Uint8Array } = {};
+    const parts = partsOf(stream, this.partSize);
     try {
-      const first = await readChunk(reader, this.partSize, carry);
-      // Peek one more read: a stream that ends exactly at the threshold still fits one PUT.
-      const peek = carry.rest ? { done: false, value: carry.rest } : await reader.read();
-      carry.rest = peek.done ? undefined : peek.value;
-      if (peek.done) {
-        (await this.client.send({ method: "PUT", key, headers, body: first })).body?.cancel();
-        return;
-      }
-      await this.#multipart(key, headers, first, reader, carry);
-    } catch (e) {
-      await reader.cancel(e).catch(() => {});
-      throw e;
+      const [first, whole] = (await parts.next()).value!;
+      if (whole) (await this.client.send({ method: "PUT", key, headers, body: first })).body?.cancel();
+      else await this.#multipart(key, headers, first, parts);
     } finally {
-      reader.releaseLock();
+      await parts.return(undefined).catch(() => {});
     }
   }
 
@@ -79,16 +67,14 @@ export class S3Storage implements BlobStore {
     key: string,
     headers: Record<string, string> | undefined,
     first: Uint8Array,
-    reader: ReadableStreamDefaultReader<Uint8Array>,
-    carry: { rest?: Uint8Array },
+    rest: AsyncIterator<[Uint8Array, boolean]>,
   ): Promise<void> {
     const init = await this.client.send({ method: "POST", key, query: [["uploads", ""]], headers });
     const uploadId = xmlOne(await init.text(), "UploadId");
     if (!uploadId) throw new S3Error(500, "InvalidResponse", "CreateMultipartUpload returned no UploadId");
     try {
       const etags: string[] = [];
-      let part: Uint8Array = first;
-      while (part.byteLength) {
+      const upload = async (part: Uint8Array) => {
         const res = await this.client.send({
           method: "PUT",
           key,
@@ -97,8 +83,10 @@ export class S3Storage implements BlobStore {
         });
         res.body?.cancel();
         etags.push(res.headers.get("etag") ?? "");
-        part = await readChunk(reader, this.partSize, carry);
-      }
+      };
+      await upload(first);
+      // Not for await: a failed part would cancel the source before the abort below, which a slow cancel then delays.
+      for (let p = await rest.next(); !p.done; p = await rest.next()) await upload(p.value[0]);
       const xml = `<CompleteMultipartUpload>${
         etags.map((e, i) => `<Part><PartNumber>${i + 1}</PartNumber><ETag>${xmlEscape(e)}</ETag></Part>`).join("")
       }</CompleteMultipartUpload>`;
