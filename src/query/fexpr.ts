@@ -24,23 +24,11 @@ export interface Token {
   args?: Token[];
 }
 
-export type SignOp =
-  | "="
-  | "!="
-  | "~"
-  | "!~"
-  | "<"
-  | "<="
-  | ">"
-  | ">="
-  | "?="
-  | "?!="
-  | "?~"
-  | "?!~"
-  | "?<"
-  | "?<="
-  | "?>"
-  | "?>=";
+const SIGNS = [
+  ...["=", "!=", "~", "!~", "<", "<=", ">", ">="] as const,
+  ...["?=", "?!=", "?~", "?!~", "?<", "?<=", "?>", "?>="] as const,
+];
+export type SignOp = typeof SIGNS[number];
 export type JoinOp = "&&" | "||";
 
 export interface Expr {
@@ -55,235 +43,126 @@ export interface ExprGroup {
 
 export class FexprError extends Error {}
 
-const SIGNS = new Set(["=", "!=", "~", "!~", "<", "<=", ">", ">=", "?=", "?!=", "?~", "?!~", "?<", "?<=", "?>", "?>="]);
-const EOF = "";
+const SPACE = /[ \t\n]+/y;
+const COMMENT = /\/(?:\/([^\n]*)\n?)?/y;
+const IDENTIFIER = /[a-zA-Z@_#][\w.:]*/y;
+const NUMBER = /(?=[-\d])-?\d*(?:\.\d*)?/y;
+/** Quoted text with backslash escapes; group 3 is missing when it is never closed. */
+const TEXT = /(['"])((?:\\.|(?!\1)[^\\])*)(\1)?/ysu;
+const SIGN = /[=?!><~]+/y;
+const JOIN = /[&|]+/y;
 
-const isWhitespace = (c: string) => c === " " || c === "\t" || c === "\n";
-const isLetter = (c: string) => (c >= "a" && c <= "z") || (c >= "A" && c <= "Z");
-const isDigit = (c: string) => c >= "0" && c <= "9";
-const isText = (c: string) => c === "'" || c === '"';
-const isNumberStart = (c: string) => c === "-" || isDigit(c);
-const isSignStart = (c: string) => "=?!><~".includes(c) && c !== "";
-const isJoinStart = (c: string) => c === "&" || c === "|";
-const isGroupStart = (c: string) => c === "(";
-const isCommentStart = (c: string) => c === "/";
-const isSpecialStart = (c: string) => c === "@" || c === "_" || c === "#";
-const isIdentStart = (c: string) => isLetter(c) || isSpecialStart(c);
-const isCombine = (c: string) => c === "." || c === ":";
+const ESCAPES: Record<string, string> = { n: "\n", t: "\t", r: "\r", "\\": "\\", "'": "'", '"': '"' };
+const unescape = (s: string) => s.replace(/\\(.)/gsu, (raw, c) => ESCAPES[c] ?? raw);
 
-function isValidIdentifier(s: string): boolean {
-  return s.length > 0 && !isCombine(s[s.length - 1]) && (s.length !== 1 || !isSpecialStart(s[0]));
-}
+const invalid = (what: string, s: string) => new FexprError(`invalid ${what} ${JSON.stringify(s)}`);
 
 export class Scanner {
   private pos = 0;
-  private last = -1;
-  private readonly data: string[];
 
-  constructor(text: string, private readonly maxFuncDepth = 3) {
-    this.data = [...text];
-  }
+  constructor(private readonly text: string, private readonly maxFuncDepth = 3) {}
 
   scan(): Token {
-    const ch = this.read();
-    if (ch === EOF) return { type: "eof", literal: "" };
-    this.unread();
-    if (isWhitespace(ch)) return this.scanWhitespace();
-    if (isGroupStart(ch)) return this.scanGroup();
-    if (isIdentStart(ch)) return this.scanIdentifier(this.maxFuncDepth);
-    if (isNumberStart(ch)) return this.scanNumber();
-    if (isText(ch)) return this.scanText(false);
-    if (isSignStart(ch)) return this.scanSign();
-    if (isJoinStart(ch)) return this.scanJoin();
-    if (isCommentStart(ch)) return this.scanComment();
-    this.read();
-    throw new FexprError(`unexpected character ${JSON.stringify(ch)}`);
-  }
-
-  private read(): string {
-    if (this.pos >= this.data.length) {
-      this.last = -1;
-      return EOF;
+    const char = this.char();
+    if (!char) return { type: "eof", literal: "" };
+    if (char === "(") return this.group();
+    const space = this.eat(SPACE)?.[0];
+    if (space) return { type: "whitespace", literal: space };
+    const token = this.operand(this.maxFuncDepth) ?? this.comment();
+    if (token) return token;
+    const sign = this.eat(SIGN)?.[0];
+    if (sign) {
+      if (!(SIGNS as string[]).includes(sign)) throw invalid("sign operator", sign);
+      return { type: "sign", literal: sign };
     }
-    this.last = 1;
-    return this.data[this.pos++];
+    const join = this.eat(JOIN)?.[0];
+    if (!join) throw new FexprError(`unexpected character ${JSON.stringify(char)}`);
+    if (join !== "&&" && join !== "||") throw invalid("join operator", join);
+    return { type: "join", literal: join };
   }
 
-  private unread(): void {
-    if (this.last < 0) return;
-    this.pos -= this.last;
-    this.last = -1;
+  /** The character here, without consuming it; "" at the end. */
+  private char(): string {
+    return this.pos < this.text.length ? String.fromCodePoint(this.text.codePointAt(this.pos)!) : "";
   }
 
-  private scanWhile(pred: (c: string) => boolean): string {
-    let buf = "";
-    for (;;) {
-      const ch = this.read();
-      if (ch === EOF) break;
-      if (!pred(ch)) {
-        this.unread();
-        break;
+  /** Consumes what re (sticky) matches here. */
+  private eat(re: RegExp): RegExpExecArray | null {
+    re.lastIndex = this.pos;
+    const m = re.exec(this.text);
+    if (m) this.pos = re.lastIndex;
+    return m;
+  }
+
+  private comment(): Token | undefined {
+    const m = this.eat(COMMENT);
+    if (!m) return undefined;
+    if (m[1] === undefined) throw new FexprError("invalid comment");
+    return { type: "comment", literal: m[1].trim() };
+  }
+
+  /** What stands on a side of an expression or as a function argument. */
+  private operand(funcDepth: number): Token | undefined {
+    const name = this.eat(IDENTIFIER)?.[0];
+    if (name) {
+      const call = this.char() === "(";
+      if (call && funcDepth <= 0) {
+        throw new FexprError(`max nested function arguments reached (max: ${this.maxFuncDepth})`);
       }
-      buf += ch;
+      if (/[.:]$|^[@_#]$/.test(name)) throw invalid(call ? "function name" : "identifier", name);
+      return call ? this.call(name, funcDepth) : { type: "identifier", literal: name };
     }
-    return buf;
-  }
-
-  private scanWhitespace(): Token {
-    return { type: "whitespace", literal: this.scanWhile(isWhitespace) };
-  }
-
-  scanNumber(): Token {
-    let buf = "";
-    let hadDot = false;
-    for (;;) {
-      const ch = this.read();
-      if (ch === EOF) break;
-      if (!isDigit(ch) && (ch !== "-" || buf.length !== 0) && (ch !== "." || hadDot)) {
-        this.unread();
-        break;
-      }
-      buf += ch;
-      if (ch === ".") hadDot = true;
+    const number = this.eat(NUMBER)?.[0];
+    if (number) {
+      if (number === "-" || number.endsWith(".")) throw invalid("number", number);
+      return { type: "number", literal: number };
     }
-    if ((buf === "-") || buf[0] === "." || buf[buf.length - 1] === ".") {
-      throw new FexprError(`invalid number ${JSON.stringify(buf)}`);
-    }
-    return { type: "number", literal: buf };
+    const text = this.eat(TEXT);
+    if (!text) return undefined;
+    if (!text[3]) throw invalid("quoted text", unescape(text[2]));
+    return { type: "text", literal: unescape(text[2]) };
   }
 
-  scanText(preserveQuotes: boolean): Token {
-    let buf = "";
-    const first = this.read();
-    if (preserveQuotes) buf += first;
-    let escapeNext = false;
-    let matched = false;
-    for (;;) {
-      const ch = this.read();
-      if (ch === EOF) break;
-      if (escapeNext) {
-        escapeNext = false;
-        if (preserveQuotes) buf += ch;
-        else if (ch === "n") buf += "\n";
-        else if (ch === "t") buf += "\t";
-        else if (ch === "r") buf += "\r";
-        else if (ch === "\\" || ch === "'" || ch === '"') buf += ch;
-        else buf += "\\" + ch;
-      } else if (ch === "\\") {
-        escapeNext = true;
-        if (preserveQuotes) buf += ch;
-      } else if (ch === first) {
-        matched = true;
-        if (preserveQuotes) buf += ch;
-        break;
-      } else buf += ch;
-    }
-    if (!matched) throw new FexprError(`invalid quoted text ${JSON.stringify(buf)}`);
-    return { type: "text", literal: buf };
-  }
-
-  private scanComment(): Token {
-    if (!isCommentStart(this.read()) || !isCommentStart(this.read())) throw new FexprError("invalid comment");
-    let buf = "";
-    for (;;) {
-      const ch = this.read();
-      if (ch === EOF || ch === "\n") break;
-      buf += ch;
-    }
-    return { type: "comment", literal: buf.trim() };
-  }
-
-  scanIdentifier(funcDepth: number): Token {
-    let buf = this.read();
-    for (;;) {
-      const ch = this.read();
-      if (ch === EOF) break;
-      if (ch === "(") {
-        if (funcDepth <= 0) throw new FexprError(`max nested function arguments reached (max: ${this.maxFuncDepth})`);
-        if (!isValidIdentifier(buf)) throw new FexprError(`invalid function name ${JSON.stringify(buf)}`);
-        this.unread();
-        return this.scanFunctionArgs(buf, funcDepth);
-      }
-      if (!isLetter(ch) && !isDigit(ch) && !isCombine(ch) && ch !== "_") {
-        this.unread();
-        break;
-      }
-      buf += ch;
-    }
-    if (!isValidIdentifier(buf)) throw new FexprError(`invalid identifier ${JSON.stringify(buf)}`);
-    return { type: "identifier", literal: buf };
-  }
-
-  private scanSign(): Token {
-    const lit = this.scanWhile(isSignStart);
-    if (!SIGNS.has(lit)) throw new FexprError(`invalid sign operator ${JSON.stringify(lit)}`);
-    return { type: "sign", literal: lit };
-  }
-
-  private scanJoin(): Token {
-    const lit = this.scanWhile(isJoinStart);
-    if (lit !== "&&" && lit !== "||") throw new FexprError(`invalid join operator ${JSON.stringify(lit)}`);
-    return { type: "join", literal: lit };
-  }
-
-  private scanGroup(): Token {
-    let buf = "";
-    this.read();
+  /** Kept as raw text: parse reads it again as an expression of its own. */
+  private group(): Token {
+    const start = ++this.pos;
     let open = 1;
-    for (;;) {
-      const ch = this.read();
-      if (ch === EOF) break;
-      if (isGroupStart(ch)) {
-        open++;
-        buf += ch;
-      } else if (isText(ch)) {
-        this.unread();
-        buf += this.scanText(true).literal;
-      } else if (ch === ")") {
-        open--;
-        if (open <= 0) break;
-        buf += ch;
-      } else buf += ch;
+    while (this.pos < this.text.length) {
+      const text = this.eat(TEXT);
+      if (text && !text[3]) throw invalid("quoted text", this.text.slice(text.index));
+      if (text) continue;
+      const char = this.text[this.pos++];
+      if (char === "(") open++;
+      else if (char === ")" && --open === 0) {
+        return { type: "group", literal: this.text.slice(start, this.pos - 1) };
+      }
     }
-    if (open > 0) throw new FexprError(`invalid formatted group - missing ${open} closing bracket(s)`);
-    return { type: "group", literal: buf };
+    throw new FexprError(`invalid formatted group - missing ${open} closing bracket(s)`);
   }
 
-  private scanFunctionArgs(name: string, funcDepth: number): Token {
+  private call(name: string, funcDepth: number): Token {
+    this.pos++;
     const args: Token[] = [];
     let expectComma = false;
-    let closed = false;
-    if (this.read() !== "(") throw new FexprError(`invalid or incomplete function call ${JSON.stringify(name)}`);
-    for (;;) {
-      const ch = this.read();
-      if (ch === EOF) break;
-      if (ch === ")") {
-        closed = true;
-        break;
+    for (let char = this.char(); char; char = this.char()) {
+      if (this.eat(SPACE) || this.comment()) continue;
+      if (char === ")") {
+        this.pos++;
+        return { type: "function", literal: name, args };
       }
-      if (isWhitespace(ch)) {
-        this.scanWhitespace();
+      const comma = char === ",";
+      if (expectComma && !comma) throw new FexprError(`expected comma after the last argument in ${name}`);
+      if (!expectComma && comma) throw new FexprError(`unexpected comma in function ${name}`);
+      expectComma = !comma;
+      if (comma) {
+        this.pos++;
         continue;
       }
-      if (isCommentStart(ch)) {
-        this.unread();
-        this.scanComment();
-        continue;
-      }
-      const isComma = ch === ",";
-      if (expectComma && !isComma) throw new FexprError(`expected comma after the last argument in ${name}`);
-      if (!expectComma && isComma) throw new FexprError(`unexpected comma in function ${name}`);
-      expectComma = false;
-      if (isComma) continue;
-      this.unread();
-      if (isIdentStart(ch)) args.push(this.scanIdentifier(funcDepth - 1));
-      else if (isNumberStart(ch)) args.push(this.scanNumber());
-      else if (isText(ch)) args.push(this.scanText(false));
-      else throw new FexprError(`unsupported argument character ${JSON.stringify(ch)} in function ${name}`);
-      expectComma = true;
+      const arg = this.operand(funcDepth - 1);
+      if (!arg) throw new FexprError(`unsupported argument character ${JSON.stringify(char)} in function ${name}`);
+      args.push(arg);
     }
-    if (!closed) throw new FexprError(`invalid or incomplete function ${JSON.stringify(name)} (expected ')')`);
-    return { type: "function", literal: name, args };
+    throw new FexprError(`invalid or incomplete function ${JSON.stringify(name)} (expected ')')`);
   }
 }
 
