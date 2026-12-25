@@ -356,6 +356,12 @@ export function onUnmount(el, fn) {
   return el;
 }
 
+/** Runs `fn` every `ms` while the tab is visible and `el` is mounted. */
+export function poll(el, fn, ms) {
+  const timer = setInterval(() => !document.hidden && fn(), ms);
+  return onUnmount(el, () => clearInterval(timer));
+}
+
 /** On/off switch; `on` is a function. */
 export function switchButton(on, onclick, props) {
   return t.button(

@@ -6,9 +6,9 @@ import {
   jsonView,
   loading,
   modal,
-  onUnmount,
   page,
   pager,
+  poll,
   table,
   toast,
   toastError,
@@ -55,6 +55,17 @@ const num = (value, label, tip, kind = "") =>
     t.span({ className: `stat-value ${kind}`, title: tip, textContent: String(value) }),
     t.span({ className: "muted", title: tip, textContent: label }),
   );
+
+/** Button that shows the `dead` nodes (nothing when there is none); `what` is what is kept of each. */
+export const deadToggle = (s, dead, what) =>
+  dead
+    ? t.button({
+      className: "btn btn-sm btn-ghost",
+      title: `Nodes that stopped beating: their last ${what}, kept a day`,
+      textContent: () => `${s.dead ? "Hide" : "Show"} ${dead} dead node${dead === 1 ? "" : "s"}`,
+      onclick: () => (s.dead = !s.dead),
+    })
+    : null;
 
 /** The health's alarms, in the Dashboard's style (shared with the Crons page). */
 export function healthAlarms(h) {
@@ -184,13 +195,10 @@ export async function openJob(id, onchange) {
   } catch (err) {
     return toastError(err);
   }
-  const act = async (what, method = "POST") => {
+  const act = async (method, path, done) => {
     try {
-      if (what === "remove") {
-        if (!(await confirm(`Remove job ${j.id}?`))) return;
-        await api(`/jobs/${j.id}`, { method: "DELETE" });
-      } else await api(`/jobs/${j.id}/${what}`, { method });
-      toast(`Job ${what === "remove" ? "removed" : what === "retry" ? "re-queued" : `${what}ed`}.`, "success");
+      await api(`/jobs/${j.id}${path}`, { method });
+      toast(`Job ${done}.`, "success");
       close();
       onchange?.();
     } catch (err) {
@@ -200,18 +208,7 @@ export async function openJob(id, onchange) {
   const tip = tzTip();
   const at = (iso) => (iso ? t.span({ title: tip, textContent: formatDateTime(iso) }) : "—");
   const kv = (k, v, title) => t.tr({}, t.th({ textContent: k, title: title || "" }), t.td({}, v));
-  const actions = [];
-  if (j.status === "failed" || j.status === "canceled") {
-    actions.push(t.button({ className: "btn btn-sm", textContent: "Retry", onclick: () => act("retry") }));
-  }
-  if (j.status === "pending" || j.status === "running") {
-    actions.push(t.button({ className: "btn btn-sm", textContent: "Cancel", onclick: () => act("cancel") }));
-  }
-  if (j.status !== "running") {
-    actions.push(
-      t.button({ className: "btn btn-sm btn-danger", textContent: "Remove", onclick: () => act("remove") }),
-    );
-  }
+  const action = (textContent, onclick, cls = "") => t.button({ className: `btn btn-sm${cls}`, textContent, onclick });
   const code = TELLING.has(j.errorCode) ? j.errorCode : "";
   const body = t.div(
     { className: "stack" },
@@ -222,7 +219,14 @@ export async function openJob(id, onchange) {
         badge(j.status, statusKind(j.status)),
         t.span({ className: "mono", textContent: j.name }),
       ),
-      t.div({ className: "job-head-actions" }, actions),
+      t.div(
+        { className: "job-head-actions" },
+        ["failed", "canceled"].includes(j.status) ? action("Retry", () => act("POST", "/retry", "re-queued")) : null,
+        ["pending", "running"].includes(j.status) ? action("Cancel", () => act("POST", "/cancel", "canceled")) : null,
+        j.status === "running" ? null : action("Remove", async () => {
+          if (await confirm(`Remove job ${j.id}?`)) act("DELETE", "", "removed");
+        }, " btn-danger"),
+      ),
     ),
     j.error
       ? t.div(
@@ -332,55 +336,49 @@ function columns(status, now) {
     tip: "The schedule that enqueued it",
     c: (j) => t.td({ className: "mono muted", textContent: j.schedule || "—" }),
   };
-  switch (status) {
-    case "pending":
-      return [
-        name,
-        queue,
-        {
-          h: "Runs",
-          tip: "Due: waiting this long for a slot. In: when it becomes due (a delay or a retry's backoff)",
-          c: (j) => {
-            const at = ms(j.runAt);
-            return t.td({
-              title: `${formatDateTime(j.runAt)}\n${tzTip()}`,
-              textContent: at == null ? "—" : at <= now ? `due ${age(now - at)}` : `in ${age(at - now)}`,
-            });
-          },
+  const tabs = {
+    pending: [
+      name,
+      queue,
+      {
+        h: "Runs",
+        tip: "Due: waiting this long for a slot. In: when it becomes due (a delay or a retry's backoff)",
+        c: (j) => {
+          const at = ms(j.runAt);
+          return t.td({
+            title: `${formatDateTime(j.runAt)}\n${tzTip()}`,
+            textContent: at == null ? "—" : at <= now ? `due ${age(now - at)}` : `in ${age(at - now)}`,
+          });
         },
-        tries,
-        sched,
-      ];
-    case "running":
-      return [
-        name,
-        queue,
-        { h: "Node", c: (j) => t.td({ className: "mono", title: j.node || "", textContent: shortNode(j.node) }) },
-        time("Started", "started"),
-        time("Lease until", "leaseUntil", "Renewed by the node's heartbeat; lapsed, another node takes the job"),
-        tries,
-      ];
-    case "done":
-      return [
-        name,
-        queue,
-        time("Finished", "finished"),
-        { h: "Took", c: (j) => t.td({ textContent: duration(j) }) },
-        tries,
-      ];
-    case "failed":
-      return [name, queue, err, tries, time("Finished", "finished")];
-    case "canceled":
-      return [name, queue, time("Canceled", "finished"), sched];
-    default:
-      return [
-        name,
-        { h: "Status", c: (j) => t.td({}, badge(j.status, statusKind(j.status))) },
-        time("Created", "created"),
-        { h: "Took", c: (j) => t.td({ textContent: duration(j) }) },
-        err,
-      ];
-  }
+      },
+      tries,
+      sched,
+    ],
+    running: [
+      name,
+      queue,
+      { h: "Node", c: (j) => t.td({ className: "mono", title: j.node || "", textContent: shortNode(j.node) }) },
+      time("Started", "started"),
+      time("Lease until", "leaseUntil", "Renewed by the node's heartbeat; lapsed, another node takes the job"),
+      tries,
+    ],
+    done: [
+      name,
+      queue,
+      time("Finished", "finished"),
+      { h: "Took", c: (j) => t.td({ textContent: duration(j) }) },
+      tries,
+    ],
+    failed: [name, queue, err, tries, time("Finished", "finished")],
+    canceled: [name, queue, time("Canceled", "finished"), sched],
+  };
+  return tabs[status] || [
+    name,
+    { h: "Status", c: (j) => t.td({}, badge(j.status, statusKind(j.status))) },
+    time("Created", "created"),
+    { h: "Took", c: (j) => t.td({ textContent: duration(j) }) },
+    err,
+  ];
 }
 
 /** A jobs table; `status` picks the columns of that tab (none: a mixed list with a status column). */
@@ -424,10 +422,10 @@ export function render(route) {
         api("/health", { requestKey: "queue-health" }),
         api(`/jobs?${q}`, { requestKey: "queue-jobs" }),
       ]);
-      s.health = h;
       Object.assign(s, {
+        health: h,
         items: list.items,
-        counts: list.counts || {},
+        counts: list.counts,
         totalItems: list.totalItems,
         totalPages: list.totalPages,
         error: null,
@@ -440,14 +438,15 @@ export function render(route) {
   }
   load();
   if (route?.params?.id) openJob(route.params.id, load);
-  const timer = setInterval(() => !document.hidden && load(), 5_000);
 
-  const clearFilter = () => {
-    s.name = "";
-    s.schedule = "";
-    s.page = 1;
-    location.hash = "#/queue";
+  /** Changes what is listed, from its first page unless another is asked. */
+  const show = (changes) => {
+    Object.assign(s, { page: 1, ...changes });
     load();
+  };
+  const clearFilter = () => {
+    location.hash = "#/queue";
+    show({ name: "", schedule: "" });
   };
 
   const el = page(
@@ -458,26 +457,12 @@ export function render(route) {
         {
           className: "input input-sm",
           title: "Queue",
-          onchange: (e) => {
-            s.queue = e.target.value;
-            s.page = 1;
-            load();
-          },
+          onchange: (e) => show({ queue: e.target.value }),
         },
         t.option({ value: "", textContent: "All queues" }),
         QUEUES.map((q) => t.option({ value: q, textContent: q })),
       ),
-      () => {
-        const dead = s.health?.nodes.filter((n) => !n.alive).length ?? 0;
-        return dead
-          ? t.button({
-            className: "btn btn-sm btn-ghost",
-            title: "Nodes that stopped beating: their last row, kept a day",
-            textContent: () => `${s.dead ? "Hide" : "Show"} ${dead} dead node${dead === 1 ? "" : "s"}`,
-            onclick: () => (s.dead = !s.dead),
-          })
-          : null;
-      },
+      () => deadToggle(s, s.health?.nodes.filter((n) => !n.alive).length, "row"),
       t.button({ className: "btn btn-sm btn-ghost", textContent: "Refresh", onclick: load }),
     ),
     () => (s.health ? alarms(healthAlarms(s.health)) : null),
@@ -497,11 +482,7 @@ export function render(route) {
         t.button(
           {
             className: () => `tab${s.status === st ? " active" : ""}`,
-            onclick: () => {
-              s.status = st;
-              s.page = 1;
-              load();
-            },
+            onclick: () => show({ status: st }),
           },
           st,
           t.span({ className: "tab-count", textContent: () => String(s.counts[st] ?? "") }),
@@ -514,13 +495,9 @@ export function render(route) {
       return t.div(
         { className: "stack" },
         jobsTable(s.items, (id) => openJob(id, load), s.status),
-        pager(s, (p) => {
-          s.page = p;
-          load();
-        }),
+        pager(s, (page) => show({ page })),
       );
     },
   );
-  onUnmount(el, () => clearInterval(timer));
-  return el;
+  return poll(el, load, 5_000);
 }

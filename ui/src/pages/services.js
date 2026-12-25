@@ -1,6 +1,6 @@
-import { badge, confirm, empty, loaded, onUnmount, page, table, toast, toastError } from "../ui.js";
+import { badge, confirm, empty, loaded, page, poll, table, toast, toastError } from "../ui.js";
 import { alarms, timeCell } from "../alerts.js";
-import { age, shortNode } from "./queue.js";
+import { age, deadToggle, shortNode } from "./queue.js";
 
 const api = (path, opts) => app.pb.send(`/api/services${path}`, opts);
 
@@ -81,7 +81,6 @@ export function render() {
   }
 
   load();
-  const timer = setInterval(() => !document.hidden && load(), 3_000);
 
   function row(v) {
     const reason = v.lastExitReason || "";
@@ -138,17 +137,7 @@ export function render() {
     "Services",
     t.div(
       { className: "home-actions" },
-      () => {
-        const dead = new Set(s.items.filter((v) => v.alive === false).map((v) => v.node)).size;
-        return dead
-          ? t.button({
-            className: "btn btn-sm btn-ghost",
-            title: "Nodes that stopped beating: their last state, kept a day",
-            textContent: () => `${s.dead ? "Hide" : "Show"} ${dead} dead node${dead === 1 ? "" : "s"}`,
-            onclick: () => (s.dead = !s.dead),
-          })
-          : null;
-      },
+      () => deadToggle(s, new Set(s.items.filter((v) => v.alive === false).map((v) => v.node)).size, "state"),
       t.button({ className: "btn btn-sm btn-ghost", textContent: "Refresh", onclick: load }),
     ),
     () =>
@@ -185,6 +174,5 @@ export function render() {
         );
       }),
   );
-  onUnmount(el, () => clearInterval(timer));
-  return el;
+  return poll(el, load, 3_000);
 }
