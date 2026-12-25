@@ -103,7 +103,8 @@ Deno.test("a very compressible entry restores with bounded memory; one inflating
     assert(out.success, new TextDecoder().decode(out.stderr));
     assertEquals((await Deno.stat(`${dir}/o1/data.db`)).size, size);
     const grew = Number(new TextDecoder().decode(out.stdout));
-    assert(grew < 96, `peak grew ${grew} MiB`);
+    // 43 MiB on a quiet machine, up to 105 on the CI runner; pushes of 64 KiB instead of 8 already grow it past 170.
+    assert(grew < 128, `peak grew ${grew} MiB`);
 
     // The same entry claiming 10 bytes in the central directory: refused before it writes more than a push's worth.
     const zip = await Deno.readFile(`${dir}/z.zip`);
