@@ -1,57 +1,39 @@
-import type { Hono } from "hono";
 import type { DatabaseSync } from "node:sqlite";
-import type { AppEnv, Ctx } from "./app.ts";
-import { requireSuperuser } from "./guards.ts";
-import { dashboardRoutes } from "./dashboard.ts";
+import type { Ctx } from "./app.ts";
 
 /** Size in bytes of the main db file, or null for :memory: and whatever cannot be stat'ed (the path stays private). */
 export function dbSizeBytes(db: DatabaseSync): number | null {
-  try {
+  return attempt(() => {
     const rows = db.prepare("PRAGMA database_list").all() as { name: string; file: string }[];
     const file = rows.find((r) => r.name === "main")?.file;
-    if (!file) return null;
-    return Deno.statSync(file).size;
+    return file ? Deno.statSync(file).size : null;
+  }, null);
+}
+
+/** What `fn` reads from the host, or `fallback` without the permission or on a platform that lacks it. */
+function attempt<T>(fn: () => T, fallback: T): T {
+  try {
+    return fn();
   } catch {
-    return null;
+    return fallback;
   }
 }
 
 /** Host and process figures for the admin dashboard (Denobase-only; PB has none). */
-export function statsPayload(ctx: Ctx): Record<string, unknown> {
-  let loadavg: number[] = [];
-  try {
-    loadavg = Deno.loadavg();
-  } catch { /* permission or platform without it */ }
-  let memory: { total: number; free: number; available: number } | null = null;
-  try {
-    const m = Deno.systemMemoryInfo();
-    memory = { total: m.total, free: m.free, available: m.available };
-  } catch { /* permission or platform without it */ }
-  let hostname = "";
-  try {
-    hostname = Deno.hostname();
-  } catch { /* permission */ }
+export function statsPayload(ctx: Ctx) {
+  const m = attempt(() => Deno.systemMemoryInfo(), null);
   const p = Deno.memoryUsage();
   return {
-    hostname,
+    hostname: attempt(() => Deno.hostname(), ""),
     os: Deno.build.os,
     arch: Deno.build.arch,
     deno: Deno.version.deno,
     uptimeSec: performance.now() / 1000,
     cpus: navigator.hardwareConcurrency,
-    loadavg,
-    memory,
+    loadavg: attempt(() => Deno.loadavg(), []),
+    memory: m && { total: m.total, free: m.free, available: m.available },
     process: { rss: p.rss, heapTotal: p.heapTotal, heapUsed: p.heapUsed },
     collections: ctx.collections.length,
     dbSizeBytes: dbSizeBytes(ctx.db),
   };
-}
-
-/** GET /api/_denobase/stats (superuser-only) and the home's card endpoints. */
-export function statsRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
-  app.get("/api/_denobase/stats", (c) => {
-    requireSuperuser(c);
-    return c.json(statsPayload(ctx));
-  });
-  dashboardRoutes(app, ctx);
 }
