@@ -225,6 +225,19 @@ export function codeTabs(snippets) {
   );
 }
 
+/** Runs a page's load, keeping `loading` and `error` in its store (an autocancelled request is not an error). */
+export async function loadInto(state, fn) {
+  state.loading = true;
+  state.error = null;
+  try {
+    await fn();
+  } catch (err) {
+    if (!err?.isAbort) state.error = err;
+  } finally {
+    state.loading = false;
+  }
+}
+
 /** Error state for a failed load, with a retry button. */
 export function errorState(err, retry) {
   return t.div(

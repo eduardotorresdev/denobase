@@ -7,6 +7,7 @@ import {
   formattedDate,
   jsonView,
   loading,
+  loadInto,
   modal,
   page,
   pager,
@@ -133,12 +134,10 @@ export function render(route) {
     return parts.join("&&");
   }
 
-  async function load() {
-    s.loading = true;
-    s.error = null;
-    const filter = fullFilter();
-    const errFilter = [filter, `(${ERRORS_FILTER})`].filter(Boolean).join("&&");
-    try {
+  const load = () =>
+    loadInto(s, async () => {
+      const filter = fullFilter();
+      const errFilter = [filter, `(${ERRORS_FILTER})`].filter(Boolean).join("&&");
       const [list, stats, errStats] = await Promise.all([
         app.pb.logs.getList(s.page, s.perPage, { filter, sort: "-created", requestKey: "logs-list" }),
         app.pb.logs.getStats({ filter, requestKey: "logs-stats" }),
@@ -148,13 +147,7 @@ export function render(route) {
       s.totalItems = list.totalItems;
       s.totalPages = list.totalPages;
       s.stats = withErrors(stats, errStats);
-    } catch (err) {
-      if (err?.isAbort) return;
-      s.error = err;
-    } finally {
-      s.loading = false;
-    }
-  }
+    });
 
   function reload() {
     s.page = 1;

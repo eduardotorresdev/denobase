@@ -5,6 +5,7 @@ import {
   errorState,
   formatDate,
   loading,
+  loadInto,
   onUnmount,
   page,
   pager,
@@ -49,17 +50,10 @@ export function render(_route) {
     data.log = await api(`?${q}`);
   }
 
-  async function load() {
-    data.loading = true;
-    data.error = null;
-    try {
+  const load = () =>
+    loadInto(data, async () => {
       await Promise.all([loadProviders(), loadLog()]);
-    } catch (err) {
-      if (!err?.isAbort) data.error = err;
-    } finally {
-      data.loading = false;
-    }
-  }
+    });
 
   async function act(fn, ok) {
     data.busy = true;

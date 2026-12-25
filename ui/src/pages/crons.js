@@ -1,5 +1,5 @@
 import { humanizeCron, lastRun, nextRun } from "../cron.js";
-import { badge, empty, errorState, formatDate, loading, page, table, toastError } from "../ui.js";
+import { badge, empty, errorState, formatDate, loading, loadInto, page, table, toastError } from "../ui.js";
 import { healthAlarms, jobsTable, openJob, statusKind } from "./queue.js";
 import { alarms, timeCell, tzTip } from "../alerts.js";
 
@@ -28,10 +28,8 @@ export function render(_route) {
     now: Date.now(),
   });
 
-  async function load() {
-    data.loading = true;
-    data.error = null;
-    try {
+  const load = () =>
+    loadInto(data, async () => {
       const [jobs, health] = await Promise.all([
         app.pb.send("/api/queue/schedules?limit=10", { method: "GET" }),
         app.pb.send("/api/queue/health", { method: "GET", requestKey: "crons-health" }).catch(() => null),
@@ -39,12 +37,7 @@ export function render(_route) {
       data.jobs = jobs;
       data.health = health;
       data.now = Date.now();
-    } catch (err) {
-      if (!err?.isAbort) data.error = err;
-    } finally {
-      data.loading = false;
-    }
-  }
+    });
 
   async function run(id) {
     data.running[id] = true;

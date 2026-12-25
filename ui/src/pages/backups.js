@@ -7,6 +7,7 @@ import {
   formatBytes,
   formattedDate,
   loading,
+  loadInto,
   modal,
   page,
   table,
@@ -21,18 +22,11 @@ import { storageEditor, storageIcon } from "../s3connect.js";
 export function render(_route) {
   const data = store({ items: [], loading: true, error: null, busy: "" });
 
-  async function load() {
-    data.loading = true;
-    data.error = null;
-    try {
+  const load = () =>
+    loadInto(data, async () => {
       const items = await app.pb.backups.getFullList();
       data.items = items.sort((a, b) => String(b.modified).localeCompare(String(a.modified)));
-    } catch (err) {
-      if (!err?.isAbort) data.error = err;
-    } finally {
-      data.loading = false;
-    }
-  }
+    });
 
   function openCreate() {
     const f = store({ name: "", error: "", busy: false });

@@ -11,6 +11,7 @@ import {
   formattedDate,
   jsonView,
   loading,
+  loadInto,
   page,
   pager,
   pbDate,
@@ -137,14 +138,12 @@ function listPage(route) {
     return parts.join("&&");
   }
 
-  async function load() {
-    s.loading = true;
-    s.error = null;
-    const filter = fullFilter();
-    // The period goes apart from the filter: the server applies it to the roots by index.
-    const p = PERIODS[s.period];
-    const since = p ? new Date(Date.now() - p.ms).toISOString().replace("T", " ") : "";
-    try {
+  const load = () =>
+    loadInto(s, async () => {
+      const filter = fullFilter();
+      // The period goes apart from the filter: the server applies it to the roots by index.
+      const p = PERIODS[s.period];
+      const since = p ? new Date(Date.now() - p.ms).toISOString().replace("T", " ") : "";
       const q = (o) => new URLSearchParams({ ...o, since }).toString();
       const [list, stats, sum] = await Promise.all([
         api(`/api/traces?${q({ filter, sort: "-start", page: s.page, perPage: s.perPage })}`, {
@@ -158,13 +157,7 @@ function listPage(route) {
       s.totalItems = list.totalItems;
       s.totalPages = list.totalPages;
       s.stats = stats;
-    } catch (err) {
-      if (err?.isAbort) return;
-      s.error = err;
-    } finally {
-      s.loading = false;
-    }
-  }
+    });
 
   function reload() {
     s.page = 1;

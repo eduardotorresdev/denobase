@@ -1,4 +1,16 @@
-import { badge, confirm, empty, errorState, formatDate, loading, page, table, toast, toastError } from "../ui.js";
+import {
+  badge,
+  confirm,
+  empty,
+  errorState,
+  formatDate,
+  loading,
+  loadInto,
+  page,
+  table,
+  toast,
+  toastError,
+} from "../ui.js";
 
 const api = (path, opts = {}) => app.pb.send(path, { method: "GET", ...opts });
 
@@ -25,19 +37,12 @@ export function render(route) {
     query: "",
   });
 
-  async function load() {
-    data.loading = true;
-    data.error = null;
-    try {
+  const load = () =>
+    loadInto(data, async () => {
       const [c, g] = await Promise.all([api("/api/oauth/clients"), api("/api/oauth/grants")]);
       data.clients = c.items;
       data.grants = g.items;
-    } catch (err) {
-      if (!err?.isAbort) data.error = err;
-    } finally {
-      data.loading = false;
-    }
-  }
+    });
 
   async function remove(kind, item) {
     const isClient = kind === "clients";

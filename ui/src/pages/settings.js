@@ -1,5 +1,17 @@
 import { errMessage } from "../pb.js";
-import { badge, errorState, field, loading, modal, onUnmount, page, table, toast, toastError } from "../ui.js";
+import {
+  badge,
+  errorState,
+  field,
+  loading,
+  loadInto,
+  modal,
+  onUnmount,
+  page,
+  table,
+  toast,
+  toastError,
+} from "../ui.js";
 import { collectionRow } from "./collections.js";
 import { spring } from "../spring.js";
 import { isTimeZone, offsetLabel } from "../time.js";
@@ -107,20 +119,13 @@ export function render(route) {
     errors: {},
   });
 
-  async function load() {
-    data.loading = true;
-    data.error = null;
-    try {
+  const load = () =>
+    loadInto(data, async () => {
       const s = await app.pb.settings.getAll();
       data.original = s;
       data.form = structuredClone(s);
       data.errors = {};
-    } catch (err) {
-      if (!err?.isAbort) data.error = err;
-    } finally {
-      data.loading = false;
-    }
-  }
+    });
 
   function diff() {
     const out = {};
