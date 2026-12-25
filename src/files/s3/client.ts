@@ -50,14 +50,19 @@ export function xmlEscape(s: string): string {
   return s.replace(/[<>&'"]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", "'": "&apos;", '"': "&quot;" })[c]!);
 }
 
+/** Where a config points; throws when that is no URL. Empty is AWS's regional endpoint. */
+export function endpointUrl(cfg: S3Config): URL {
+  const endpoint = cfg.endpoint.trim() || `https://s3.${cfg.region || "us-east-1"}.amazonaws.com`;
+  // PB accepts an endpoint without scheme ("s3.example.com"); https is what it means.
+  return new URL(/^https?:\/\//i.test(endpoint) ? endpoint : `https://${endpoint}`);
+}
+
 export class S3Client {
   readonly #base: URL;
   readonly #pathStyle: boolean;
 
   constructor(readonly cfg: S3Config, readonly fetcher: typeof fetch = fetch) {
-    const endpoint = cfg.endpoint.trim() || `https://s3.${cfg.region || "us-east-1"}.amazonaws.com`;
-    // PB accepts an endpoint without scheme ("s3.example.com"); https is what it means.
-    this.#base = new URL(/^https?:\/\//i.test(endpoint) ? endpoint : `https://${endpoint}`);
+    this.#base = endpointUrl(cfg);
     this.#pathStyle = cfg.forcePathStyle;
   }
 

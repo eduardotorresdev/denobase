@@ -9,6 +9,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { stableError } from "../core/errors.ts";
 import { nowStamp } from "../core/time.ts";
 import type { S3Config } from "../settings/model.ts";
+import { endpointUrl } from "./s3/client.ts";
 import { S3Storage } from "./s3/storage.ts";
 import type { BlobStore } from "./storage.ts";
 import { CurrentStorage } from "./current.ts";
@@ -76,10 +77,9 @@ export function storageLabel(s3: S3Config): string {
  * spelled two ways is one label. Not the whole guard: run() also probes for the same storage before deleting.
  */
 function s3Label(c: S3Config): string {
-  const raw = c.endpoint.trim() || `https://s3.${c.region || "us-east-1"}.amazonaws.com`;
-  let ep = raw;
+  let ep = c.endpoint.trim();
   try {
-    const u = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+    const u = endpointUrl(c);
     ep = `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, "")}`;
   } catch { /* an unparsable endpoint keeps its spelling */ }
   return `s3:${c.bucket}@${ep}`;
