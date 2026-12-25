@@ -143,13 +143,12 @@ export class S3Storage implements BlobStore {
   }
 
   async deletePrefix(prefix: string): Promise<void> {
-    let batch: string[] = [];
-    const flush = async () => {
-      if (!batch.length) return;
+    // Listed fully first: deleting while paginating would shift the continuation under S3's feet on some servers.
+    const keys = await Array.fromAsync(this.list(prefix), (o) => o.key);
+    for (let i = 0; i < keys.length; i += DELETE_BATCH) {
       const xml = `<Delete><Quiet>true</Quiet>${
-        batch.map((k) => `<Object><Key>${xmlEscape(k)}</Key></Object>`).join("")
+        keys.slice(i, i + DELETE_BATCH).map((k) => `<Object><Key>${xmlEscape(k)}</Key></Object>`).join("")
       }</Delete>`;
-      batch = [];
       const body = new TextEncoder().encode(xml);
       const res = await this.client.send({
         method: "POST",
@@ -158,20 +157,11 @@ export class S3Storage implements BlobStore {
         body,
         signBody: true,
       });
-      const text = await res.text();
-      const errs = xmlAll(text, "Error");
+      const errs = xmlAll(await res.text(), "Error");
       if (errs.length) {
         throw new S3Error(500, xmlOne(errs[0], "Code") ?? "DeleteFailed", `${errs.length} key(s) not deleted`);
       }
-    };
-    // Listed fully first: deleting while paginating would shift the continuation under S3's feet on some servers.
-    const keys: string[] = [];
-    for await (const o of this.list(prefix)) keys.push(o.key);
-    for (const k of keys) {
-      batch.push(k);
-      if (batch.length >= DELETE_BATCH) await flush();
     }
-    await flush();
   }
 
   async *list(prefix: string): AsyncIterable<BlobInfo> {
