@@ -5,7 +5,6 @@ import { realIp } from "../http/logs.ts";
 import { randomToken, sha256 } from "./pkce.ts";
 import type { CollectionConfig } from "../core/types.ts";
 import { startSession } from "./session.ts";
-import { renderPage } from "./pages.ts";
 import { NO_STORE } from "./metadata.ts";
 import { jsonEndpoint } from "./token.ts";
 import { OAuthError } from "./types.ts";
@@ -95,18 +94,8 @@ export function loginRoutes(app: Hono<AppEnv>, f: Flow): void {
         (e) => otpMailFailed(o.http, e),
       )
       : { otpId: newId() };
-    return f.page(
-      c,
-      renderPage(o.opts, "otp", {
-        appName: f.appName(),
-        clientName: clientLabel(client, m.someApp),
-        txn: t.id,
-        csrf: t.csrf,
-        otpId,
-        email,
-        error: "",
-      }),
-    );
+    const clientName = clientLabel(client, m.someApp);
+    return f.page(c, "otp", { clientName, txn: t.id, csrf: t.csrf, otpId, email, error: "" });
   });
 
   /** The account a code was sent to, for the failure counters; the code id itself when it is unknown. */

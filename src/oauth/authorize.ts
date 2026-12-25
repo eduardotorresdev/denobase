@@ -4,7 +4,6 @@ import { isLoopback, redirectMatches, resolveClient } from "./clients.ts";
 import { randomToken, safeEqual, sha256 } from "./pkce.ts";
 import { resolveRequestedScopes, splitScope } from "./scopes.ts";
 import { bindBrowser, loadSession, sameBrowser, startSession } from "./session.ts";
-import { type ConsentData, renderPage } from "./pages.ts";
 import { type C, canonicalResource, clientLabel, type Flow } from "./flow.ts";
 import { grantOf, insert } from "./tables.ts";
 import { decide, issueCode } from "./consent.ts";
@@ -72,27 +71,31 @@ export function authorizeRoutes(app: Hono<AppEnv>, f: Flow): void {
         : f.expired(c);
     }
     const redirect = new URL(t.redirectUri);
-    const data: ConsentData = {
-      appName: f.appName(),
-      txn: t.id,
-      csrf: s.csrf,
-      client: {
-        name: clientLabel(client, m.someApp),
-        logoUri: client.logoUri,
-        kind: client.kind,
-        id: client.kind === "cimd" ? new URL(client.id).host : client.id,
-        unverified: client.kind !== "static",
+    return f.page(
+      c,
+      "consent",
+      {
+        txn: t.id,
+        csrf: s.csrf,
+        client: {
+          name: clientLabel(client, m.someApp),
+          logoUri: client.logoUri,
+          kind: client.kind,
+          id: client.kind === "cimd" ? new URL(client.id).host : client.id,
+          unverified: client.kind !== "static",
+        },
+        redirectHost: redirect.host,
+        loopback: isLoopback(redirect),
+        resource: t.resource,
+        scopes: splitScope(t.scope).map((n) => ({
+          name: n,
+          description: m.scopeText[n] ?? o.scopes.get(n)?.description ?? "",
+        })),
+        user: { email: String(user.record.email ?? user.id) },
       },
-      redirectHost: redirect.host,
-      loopback: isLoopback(redirect),
-      resource: t.resource,
-      scopes: splitScope(t.scope).map((n) => ({
-        name: n,
-        description: m.scopeText[n] ?? o.scopes.get(n)?.description ?? "",
-      })),
-      user: { email: String(user.record.email ?? user.id) },
-    };
-    return f.page(c, renderPage(o.opts, "consent", data), 200, redirect.origin);
+      200,
+      redirect.origin,
+    );
   };
 
   /** Validates the client's request; a Response when it ends here (page or redirect), else the stored txn. */

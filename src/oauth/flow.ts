@@ -9,9 +9,9 @@ import { randomToken, safeEqual } from "./pkce.ts";
 import { otpEnabled } from "../http/routes.ts";
 import { isLoopback, resolveClient } from "./clients.ts";
 import { sameBrowser, sameOrigin } from "./session.ts";
-import { type LoginData, pageHeaders, renderPage } from "./pages.ts";
+import { type LoginData, type PageData, pageHeaders, renderPage } from "./pages.ts";
 import { type Messages, messages } from "./messages.ts";
-import type { OAuthClient, OAuthRequest, OAuthSession } from "./types.ts";
+import type { OAuthClient, OAuthRequest, OAuthSession, PageKind } from "./types.ts";
 
 export type C = Context<AppEnv>;
 
@@ -42,16 +42,21 @@ export class Flow {
     this.m = messages(o.opts.locale);
   }
 
-  appName(): string {
-    return this.o.opts.branding?.name || this.o.http.settings.meta.appName || "Denobase";
-  }
-
-  page(c: C, html: string, status = 200, frameSrc?: string): Response {
+  page<K extends PageKind>(
+    c: C,
+    kind: K,
+    data: Omit<PageData[K], "appName">,
+    status = 200,
+    frameSrc?: string,
+  ): Response {
+    const { opts, http } = this.o;
+    const appName = opts.branding?.name || http.settings.meta.appName || "Denobase";
+    const html = renderPage(opts, kind, { appName, ...data } as PageData[K]);
     return c.body(html, status as 200, pageHeaders(frameSrc));
   }
 
   errorPage(c: C, title: string, message: string, status = 400): Response {
-    return this.page(c, renderPage(this.o.opts, "error", { appName: this.appName(), title, message }), status);
+    return this.page(c, "error", { title, message }, status);
   }
 
   expired(c: C): Response {
@@ -85,19 +90,8 @@ export class Flow {
   ): Response {
     const u = this.returnUrl(c, t, params);
     const loopback = isLoopback(u);
-    return this.page(
-      c,
-      renderPage(this.o.opts, "done", {
-        appName: this.appName(),
-        allowed: "code" in params,
-        clientName: who.clientName,
-        email: who.email,
-        returnUrl: u.href,
-        loopback,
-      }),
-      200,
-      loopback ? u.origin : undefined,
-    );
+    const data = { allowed: "code" in params, ...who, returnUrl: u.href, loopback };
+    return this.page(c, "done", data, 200, loopback ? u.origin : undefined);
   }
 
   backError(c: C, t: Pick<OAuthRequest, "redirectUri" | "state">, error: string, description: string): Response {
@@ -172,19 +166,14 @@ export class Flow {
 
   /** The same page whatever collection the request signs in against: no selector, no name, no other fields. */
   loginPage(c: C, t: OAuthRequest, client: OAuthClient, extra: Partial<LoginData> = {}, status = 200): Response {
-    return this.page(
-      c,
-      renderPage(this.o.opts, "login", {
-        appName: this.appName(),
-        clientName: clientLabel(client, this.m.someApp),
-        txn: t.id,
-        csrf: t.csrf,
-        otp: otpEnabled(this.o.authCollection()),
-        email: extra.email ?? "",
-        error: extra.error ?? "",
-      }),
-      status,
-    );
+    return this.page(c, "login", {
+      clientName: clientLabel(client, this.m.someApp),
+      txn: t.id,
+      csrf: t.csrf,
+      otp: otpEnabled(this.o.authCollection()),
+      email: extra.email ?? "",
+      error: extra.error ?? "",
+    }, status);
   }
 
   userOf(s: Pick<OAuthSession, "collection" | "recordId">): AuthUser | null {

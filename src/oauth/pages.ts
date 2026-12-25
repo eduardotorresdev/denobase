@@ -107,6 +107,8 @@ ${body}
 const alert = (error: string) => error ? `<p class="oa-error" role="alert">${esc(error)}</p>` : "";
 
 const hidden = (name: string, value: string) => `<input type="hidden" name="${name}" value="${esc(value)}">`;
+/** What ties every form to its request and its browser. */
+const tokens = (d: { txn: string; csrf: string }) => hidden("txn", d.txn) + hidden("csrf", d.csrf);
 
 function login(b: OAuthBranding | undefined, m: Messages, d: LoginData): string {
   const emailField = `<label class="oa-field"><span>${m.email}</span><input name="email" type="email" required ` +
@@ -114,7 +116,7 @@ function login(b: OAuthBranding | undefined, m: Messages, d: LoginData): string 
   const otpForm = d.otp
     ? `<form class="oa-alt" method="post" action="/oauth/otp/request">
 <p class="oa-muted">${m.orCode}</p>
-${hidden("txn", d.txn)}${hidden("csrf", d.csrf)}
+${tokens(d)}
 ${emailField}
 <button class="oa-btn" type="submit">${m.emailMeCode}</button>
 </form>`
@@ -128,7 +130,7 @@ ${emailField}
 <p class="oa-muted">${m.signInLead(esc(d.clientName))}</p>
 ${alert(d.error)}
 <form method="post" action="/oauth/login">
-${hidden("txn", d.txn)}${hidden("csrf", d.csrf)}
+${tokens(d)}
 ${emailField}
 <label class="oa-field"><span>${m.password}</span><input name="password" type="password" required autocomplete="current-password"></label>
 <button class="oa-btn oa-primary" type="submit">${m.signIn}</button>
@@ -147,7 +149,7 @@ function otp(b: OAuthBranding | undefined, m: Messages, d: OtpData): string {
 <p class="oa-muted">${m.codeSent(esc(d.email))}</p>
 ${alert(d.error)}
 <form method="post" action="/oauth/otp/verify">
-${hidden("txn", d.txn)}${hidden("csrf", d.csrf)}${hidden("otpId", d.otpId)}
+${tokens(d)}${hidden("otpId", d.otpId)}
 <label class="oa-field"><span>${m.code}</span><input name="code" inputmode="numeric" autocomplete="one-time-code" required></label>
 <button class="oa-btn oa-primary" type="submit">${m.continue}</button>
 </form>`,
@@ -185,7 +187,7 @@ ${
       item(
         m.whichAccount,
         `<form method="post" action="/oauth/logout" class="oa-switch">
-${hidden("txn", d.txn)}${hidden("csrf", d.csrf)}
+${tokens(d)}
 <strong>${
           esc(d.user.email)
         }</strong> <span class="oa-muted">${m.notYou()}</span> <button class="oa-link" type="submit">${m.otherAccount}</button>
@@ -214,7 +216,7 @@ ${
 </dl>
 </details>
 <form method="post" action="/oauth/consent" class="oa-actions">
-${hidden("txn", d.txn)}${hidden("csrf", d.csrf)}
+${tokens(d)}
 <button class="oa-btn" type="submit" name="action" value="deny">${m.deny}</button>
 <button class="oa-btn oa-primary" type="submit" name="action" value="allow">${m.allow}</button>
 </form>`,
@@ -265,27 +267,20 @@ function error(b: OAuthBranding | undefined, m: Messages, d: ErrorData): string 
   return shell(b, m, d.appName, d.title, `<h1>${esc(d.title)}</h1><p class="oa-error">${esc(d.message)}</p>`);
 }
 
+/** What each page shows. */
+export interface PageData {
+  login: LoginData;
+  otp: OtpData;
+  consent: ConsentData;
+  done: DoneData;
+  error: ErrorData;
+}
+
+type Page<K extends PageKind> = (b: OAuthBranding | undefined, m: Messages, d: PageData[K]) => string;
+const PAGES: { [K in PageKind]: Page<K> } = { login, otp, consent, done, error };
+
 /** A page's HTML: the consumer's renderPage when it returns one, else the built-in. */
-export function renderPage(opts: ResolvedOAuthOptions, kind: "login", data: LoginData): string;
-export function renderPage(opts: ResolvedOAuthOptions, kind: "otp", data: OtpData): string;
-export function renderPage(opts: ResolvedOAuthOptions, kind: "consent", data: ConsentData): string;
-export function renderPage(opts: ResolvedOAuthOptions, kind: "done", data: DoneData): string;
-export function renderPage(opts: ResolvedOAuthOptions, kind: "error", data: ErrorData): string;
-export function renderPage(opts: ResolvedOAuthOptions, kind: PageKind, data: unknown): string {
-  const custom = opts.renderPage?.(kind, data as Record<string, unknown>);
-  if (custom !== undefined) return custom;
-  const b = opts.branding;
-  const m = messages(opts.locale);
-  switch (kind) {
-    case "login":
-      return login(b, m, data as LoginData);
-    case "otp":
-      return otp(b, m, data as OtpData);
-    case "consent":
-      return consent(b, m, data as ConsentData);
-    case "done":
-      return done(b, m, data as DoneData);
-    default:
-      return error(b, m, data as ErrorData);
-  }
+export function renderPage<K extends PageKind>(opts: ResolvedOAuthOptions, kind: K, data: PageData[K]): string {
+  const custom = opts.renderPage?.(kind, data as unknown as Record<string, unknown>);
+  return custom !== undefined ? custom : PAGES[kind](opts.branding, messages(opts.locale), data);
 }
