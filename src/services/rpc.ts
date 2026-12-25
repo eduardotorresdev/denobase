@@ -19,8 +19,7 @@ export interface CallRequest {
 
 export type CallAnswer = { ok: true; result: unknown } | { ok: false; error: WireError };
 
-export const svcError = (status: number, code: string, message: string, data: ErrorData = {}) =>
-  new ApiError(status, message, data, code);
+export const svcError = (status: number, code: string, message: string) => new ApiError(status, message, {}, code);
 
 /** Serves the calls on `path`; `run` is the provider's own function call. */
 export function serveCalls(

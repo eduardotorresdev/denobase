@@ -1,6 +1,5 @@
 import { assertNotCanceled, liveJob } from "../queue/context.ts";
 import type { DatabaseSync } from "node:sqlite";
-import { ApiError } from "../core/errors.ts";
 import { inAnyTransaction } from "../core/db.ts";
 import type { App } from "../app.ts";
 import {
@@ -31,7 +30,7 @@ import { currentSpan, withSpan } from "../telemetry/context.ts";
 import { parseTraceparent, traceparentOf } from "../telemetry/propagation.ts";
 import { SpanKind, SpanStatus } from "../telemetry/span.ts";
 import { callHash } from "./idem.ts";
-import { callOver, type CallRequest, serveCalls } from "./rpc.ts";
+import { callOver, type CallRequest, serveCalls, svcError } from "./rpc.ts";
 import { fromWire, toWire } from "./wire.ts";
 
 import { socketPath, sweepSockets } from "./socket.ts";
@@ -55,8 +54,6 @@ export function currentCall(): CurrentCall | undefined {
 const STOP_TIMEOUT_MS = 10_000;
 const STANDBY_RECHECK_MS = 5_000;
 const RESERVED = new Set(["start", "stop", "status"]);
-
-export const svcError = (status: number, code: string, message: string) => new ApiError(status, message, {}, code);
 
 interface Entry {
   name: string;
@@ -181,16 +178,11 @@ export class ServiceManager {
   async stop(name: string): Promise<ServiceState> {
     const e = this.#get(name);
     e.wanted = false;
-    if (this.#clustered(e)) {
-      // Kept as the cluster's intention: the holder keeps the lease while stopped, so no standby takes it over. Run
-      // elsewhere, the holder sees it at its next beat and stops.
-      this.#aux((aux) => setWant(aux, name, "stopped"));
-      if (e.leased) {
-        await this.#halt(e, "stopped", true);
-        return this.#view(e);
-      }
-    }
-    await this.#halt(e, "stopped");
+    // Kept as the cluster's intention: the holder keeps the lease while stopped, so no standby takes it over. Run
+    // elsewhere, the holder sees it at its next beat and stops.
+    const clustered = this.#clustered(e);
+    if (clustered) this.#aux((aux) => setWant(aux, name, "stopped"));
+    await this.#halt(e, "stopped", clustered);
     return this.#view(e);
   }
 
@@ -222,6 +214,11 @@ export class ServiceManager {
     }
   }
 
+  /** Tries to run it later; by default after the standby recheck. */
+  #runIn(e: Entry, ms = this.deps.timing?.recheckMs ?? STANDBY_RECHECK_MS): void {
+    e.timer = setTimeout(() => void this.#run(e), ms);
+  }
+
   async #run(e: Entry): Promise<void> {
     if (this.#closed || !e.wanted) return;
     clearTimeout(e.timer);
@@ -234,8 +231,7 @@ export class ServiceManager {
     // Shared files, and this node has no id yet (the serve sets it once its queue is up): a lease or a row taken now
     // under a provisional id would be refused at the next beat under the real one (B3). Wait for it.
     if (this.deps.shared() && !this.deps.node()) {
-      e.timer = setTimeout(() => void this.#run(e), 50);
-      return;
+      return this.#runIn(e, 50);
     }
     const gen = ++e.gen;
     if (this.#clustered(e)) {
@@ -246,8 +242,7 @@ export class ServiceManager {
       e.leased = !!this.#aux((aux) => acquireLease(aux, e.name, this.#node, now));
       if (!e.leased) {
         this.#set(e, l?.want === "stopped" ? "stopped" : "standby");
-        e.timer = setTimeout(() => void this.#run(e), this.deps.timing?.recheckMs ?? STANDBY_RECHECK_MS);
-        return;
+        return this.#runIn(e);
       }
     }
     const ac = new AbortController();
@@ -307,7 +302,7 @@ export class ServiceManager {
     }
     const wait = Math.min(e.opts.maxBackoffMs, e.opts.backoffMs * 2 ** Math.max(0, e.retries - 1));
     this.#set(e, "backoff");
-    e.timer = setTimeout(() => void this.#run(e), wait);
+    this.#runIn(e, wait);
   }
 
   /** Stops the current run, cooperatively (never a terminate): past STOP_TIMEOUT_MS the stop goes on, awaited by the
@@ -414,9 +409,7 @@ export class ServiceManager {
   /** The lease is gone (in any state): stopping, then standby; the recheck takes it back if it frees up. */
   async #lost(e: Entry): Promise<void> {
     await this.#halt(e, "standby");
-    if (!this.#closed && e.wanted) {
-      e.timer = setTimeout(() => void this.#run(e), this.deps.timing?.recheckMs ?? STANDBY_RECHECK_MS);
-    }
+    if (!this.#closed && e.wanted) this.#runIn(e);
   }
 
   #tick(): void {
