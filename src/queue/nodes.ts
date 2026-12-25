@@ -79,8 +79,6 @@ export function listNodes(aux: DatabaseSync, now: number): (NodeInfo & { alive: 
   }
 }
 
-/** Whether a live node other than `self` runs `service` (the singleton check, and service_unavailable). */
-
 /** Whether a live node consumes `queue` and knows `name` (for `run` failing fast with queue_unavailable). */
 export function liveConsumer(aux: DatabaseSync, queue: QueueName, name: string, now: number): boolean {
   return listNodes(aux, now).some((n) => n.alive && n.queues.includes(queue) && n.handlers.includes(name));

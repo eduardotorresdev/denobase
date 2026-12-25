@@ -77,7 +77,7 @@ export function queueRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
       perPage: Number(q.perPage) || 30,
     });
     const counts = statusCounts(ctx.queue.deps.db, {
-      queue: QUEUES.has(q.queue) ? q.queue : undefined,
+      queue: QUEUES.has(q.queue) ? q.queue as QueueName : undefined,
       name: q.name || undefined,
       schedule: q.schedule || undefined,
     });

@@ -100,7 +100,7 @@ Deno.test("a well-run schedule does not fire again in the same minute once its r
   const d = db();
   const defs = [{ id: "every", expression: "* * * * *", job: "j" }];
   const now = Date.UTC(2026, 0, 1, 12, 0);
-  const tick = () => enqueueDue(d, defs, now, "UTC", () => job(), (fn) => fn()).length;
+  const tick = () => enqueueDue(d, defs, now, "UTC", () => job()).length;
   assertEquals(tick(), 1);
   d.exec("DELETE FROM _jobs");
   // The slot alone says nothing about how it went.
@@ -108,7 +108,7 @@ Deno.test("a well-run schedule does not fire again in the same minute once its r
 });
 
 const MINUTELY = [{ id: "c", expression: "* * * * *", job: "j" }];
-const due = (d: DatabaseSync, at: number) => enqueueDue(d, MINUTELY, at, "UTC", () => job(), (fn) => fn());
+const due = (d: DatabaseSync, at: number) => enqueueDue(d, MINUTELY, at, "UTC", () => job());
 const claim = (d: DatabaseSync, at: number) => claimJob(d, { queue: "normal", names: ["j"] }, "n1", at)!;
 /** Claims the next job and ends it, keeping no done row but those the grace holds. */
 function end(d: DatabaseSync, at: number, ok = true) {
@@ -152,7 +152,7 @@ Deno.test("crons: run by hand before the first slot, the row born then does not 
   sweep(d, at + 5 * MIN);
   assertEquals(goodSlot(d, "c"), at);
   const daily = [{ id: "c", expression: "0 6 * * *", job: "j" }];
-  const tick = (t: number) => enqueueDue(d, daily, t, "UTC", () => job(), (fn) => fn()).length;
+  const tick = (t: number) => enqueueDue(d, daily, t, "UTC", () => job()).length;
   const six = Date.UTC(2026, 0, 2, 6, 0);
   assertEquals([tick(six - MIN), tick(six), tick(six + MIN)], [0, 1, 0]);
 });

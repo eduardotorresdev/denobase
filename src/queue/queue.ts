@@ -23,6 +23,7 @@ import {
   goodSlot,
   heartbeat,
   insertJob,
+  jobDefaults,
   listJobs,
   type ListQuery,
   nack,
@@ -86,14 +87,6 @@ export interface QueueOptions {
   retention?: Partial<Retention>;
 }
 
-const DEFAULTS = {
-  maxAttempts: 3,
-  backoffMs: 10_000,
-  leaseMs: 60_000,
-  normalTimeoutMs: 15 * 60_000,
-  heavyTimeoutMs: 6 * 3_600_000,
-};
-
 const queues = new WeakMap<DatabaseSync, Queue>();
 
 /** The queue of the app that owns store.db: `enqueue(req.store, ...)` from a hook or a route. */
@@ -146,17 +139,11 @@ export class Queue {
 
   define<P = unknown>(name: string, fn: JobHandler<P>, opts: DefineOptions<P> = {}): void {
     if (!name) throw new Error("queue.define: empty name");
-    const queue = opts.queue ?? "normal";
     this.#defs.set(name, {
       name,
       fn: fn as JobHandler<never>,
       opts: {
-        queue,
-        maxAttempts: Math.max(1, opts.maxAttempts ?? DEFAULTS.maxAttempts),
-        backoffMs: opts.backoffMs ?? DEFAULTS.backoffMs,
-        leaseMs: opts.leaseMs ?? DEFAULTS.leaseMs,
-        timeoutMs: opts.timeoutMs ?? (queue === "heavy" ? DEFAULTS.heavyTimeoutMs : DEFAULTS.normalTimeoutMs),
-        sensitive: !!opts.sensitive,
+        ...jobDefaults(opts),
         key: opts.key as ((payload: unknown) => string) | undefined,
         onConflict: opts.onConflict,
         onDeath: opts.onDeath,
@@ -177,9 +164,7 @@ export class Queue {
   /** What to enqueue when a job of this name dies, with the onDeath job's own defaults. */
   onDeathOf(name: string): OnDeath | undefined {
     const next = this.#defs.get(this.#defs.get(name)?.opts.onDeath ?? "");
-    if (!next) return undefined;
-    const { queue, maxAttempts, backoffMs, leaseMs, timeoutMs, sensitive } = next.opts;
-    return { name: next.name, queue, maxAttempts, backoffMs, leaseMs, timeoutMs, sensitive };
+    return next && { ...jobDefaults(next.opts), name: next.name };
   }
 
   definition(name: string): JobDefinition | undefined {
@@ -238,11 +223,7 @@ export class Queue {
     const db = this.deps.db;
     const out: JobRow[] = [];
     for (const d of this.schedules()) {
-      const rows = await tx(
-        db,
-        () => enqueueDue(db, [d], now.getTime(), tz, (s) => this.#jobFields(s.job, s.payload), (fn) => fn()),
-      );
-      out.push(...rows);
+      out.push(...await tx(db, () => enqueueDue(db, [d], now.getTime(), tz, (s) => this.#jobFields(s.job, s.payload))));
     }
     if (out.length) this.#notify();
     return out;
@@ -290,18 +271,11 @@ export class Queue {
   }
 
   #jobFields(name: string, payload: unknown): Omit<NewJob, "runAt"> {
-    const d = this.#defs.get(name);
-    const queue: QueueName = d?.opts.queue ?? "normal";
     const span = currentSpan();
     return {
-      queue,
+      ...jobDefaults(this.#defs.get(name)?.opts),
       name,
       payload: toWire(payload),
-      maxAttempts: d?.opts.maxAttempts ?? DEFAULTS.maxAttempts,
-      backoffMs: d?.opts.backoffMs ?? DEFAULTS.backoffMs,
-      leaseMs: d?.opts.leaseMs ?? DEFAULTS.leaseMs,
-      timeoutMs: d?.opts.timeoutMs ?? (queue === "heavy" ? DEFAULTS.heavyTimeoutMs : DEFAULTS.normalTimeoutMs),
-      sensitive: d?.opts.sensitive ?? false,
       traceparent: span?.isRecording
         ? formatTraceparent({ traceId: span.traceId, spanId: span.id, sampled: span.sampled })
         : null,
@@ -392,19 +366,15 @@ export class Queue {
   async #runDue(now: number, pinned = false): Promise<void> {
     const db = this.deps.db;
     const names = this.definitions().map((d) => d.name);
-    for (let guard = 0; guard < 10_000; guard++) {
-      const at = pinned ? now : Date.now();
-      let row: JobRow | null = null;
-      for (const q of ["normal", "heavy"] as QueueName[]) {
-        const n = names;
-        row = await tx(
-          db,
-          () =>
-            claimLocked(db, { queue: q, names: n, ...(q === "normal" ? { isolate: false } : {}) }, "inline", at) ??
-              (q === "normal" ? claimLocked(db, { queue: q, names: n, isolate: true }, "inline", at) : null),
-        );
-        if (row) break;
+    const take = (at: number): JobRow | null => {
+      for (const [queue, isolate] of [["normal", false], ["normal", true], ["heavy", false]] as const) {
+        const row = claimLocked(db, { queue, names, isolate }, "inline", at);
+        if (row) return row;
       }
+      return null;
+    };
+    for (let guard = 0; guard < 10_000; guard++) {
+      const row = await tx(db, () => take(pinned ? now : Date.now()));
       if (!row) return;
       await this.#runRow(row, now, pinned);
     }
@@ -418,49 +388,40 @@ export class Queue {
   async #runRow(row: JobRow, now: number, pinned: boolean): Promise<void> {
     const app = this.deps.app();
     const db = this.deps.db;
-    {
-      const start = Date.now();
-      const o = { id: row.id, leaseId: row.leaseId! };
-      const ac = new AbortController();
-      // On a file (a bare app's own run, or drain) the lease is renewed here as a supervisor would, so a worker that
-      // comes up meanwhile never takes the job over while it runs (B1). In memory nobody else can claim it.
-      let beating = false;
-      const beat = this.distributed
-        ? setInterval(() => {
-          if (beating) return;
-          beating = true;
-          tx(db, () => heartbeat(db, o, Date.now()))
-            .then((h) => {
-              if (!h) ac.abort(new Error("lease lost"));
-              else if (h.cancel) ac.abort(new Error("canceled"));
-            }, () => {/* busy: the next beat */})
-            .finally(() => (beating = false));
-        }, Math.max(100, Math.min(5_000, Math.floor(row.leaseMs / 3))))
-        : undefined;
-      let r;
-      try {
-        r = await runJob({ app, db, ac, thread: "inline" }, row);
-      } finally {
-        clearInterval(beat);
-      }
-      const end = pinned ? now : Date.now();
-      if (r.lost) return;
-      await tx(
-        db,
-        () =>
-          r.ok ? ack(db, o, { node: "inline", start, traceId: r.traceId }, end, this.retention.keepDone) : nack(
-            db,
-            o,
-            r.error ?? "failed",
-            r.code ?? "handler",
-            { node: "inline", start, traceId: r.traceId },
-            end,
-            {
-              final: r.code === "unknown_job",
-            },
-          ),
-      );
+    const start = Date.now();
+    const o = { id: row.id, leaseId: row.leaseId! };
+    const ac = new AbortController();
+    // On a file (a bare app's own run, or drain) the lease is renewed here as a supervisor would, so a worker that
+    // comes up meanwhile never takes the job over while it runs (B1). In memory nobody else can claim it.
+    let beating = false;
+    const beat = this.distributed
+      ? setInterval(() => {
+        if (beating) return;
+        beating = true;
+        tx(db, () => heartbeat(db, o, Date.now()))
+          .then((h) => {
+            if (!h) ac.abort(new Error("lease lost"));
+            else if (h.cancel) ac.abort(new Error("canceled"));
+          }, () => {/* busy: the next beat */})
+          .finally(() => (beating = false));
+      }, Math.max(100, Math.min(5_000, Math.floor(row.leaseMs / 3))))
+      : undefined;
+    let r;
+    try {
+      r = await runJob({ app, db, ac, thread: "inline" }, row);
+    } finally {
+      clearInterval(beat);
     }
+    const end = pinned ? now : Date.now();
+    if (r.lost) return;
+    const out = { node: "inline", start, traceId: r.traceId };
+    await tx(
+      db,
+      () =>
+        r.ok
+          ? ack(db, o, out, end, this.retention.keepDone)
+          : nack(db, o, r.error ?? "failed", r.code ?? "handler", out, end, { final: r.code === "unknown_job" }),
+    );
   }
 
   close(): void {

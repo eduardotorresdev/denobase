@@ -168,14 +168,22 @@ export function writeTx<T>(db: DatabaseSync, fn: (db: DatabaseSync) => T | Promi
   return tx(db, fn, { savepoint: !(parent?.db === db && parent.inline) });
 }
 
-const totalChanges = new WeakMap<DatabaseSync, StatementSync>();
+/** fn in one write with no await in it: BEGIN IMMEDIATE, or a savepoint when db is in a transaction already. */
+export function txSync<T>(db: DatabaseSync, fn: () => T): T {
+  const nested = db.isTransaction;
+  db.exec(nested ? "SAVEPOINT sync" : "BEGIN IMMEDIATE");
+  try {
+    const r = fn();
+    db.exec(nested ? "RELEASE sync" : "COMMIT");
+    return r;
+  } catch (e) {
+    db.exec(nested ? "ROLLBACK TO sync; RELEASE sync" : "ROLLBACK");
+    throw e;
+  }
+}
 
 /** Rows written on db since it opened (SQLite total_changes()): whether a failed inline level left a write behind. */
-function changes(db: DatabaseSync): number {
-  let stmt = totalChanges.get(db);
-  if (!stmt) totalChanges.set(db, stmt = db.prepare("SELECT total_changes() AS n"));
-  return Number((stmt.get() as { n: number }).n);
-}
+const changes = (db: DatabaseSync) => Number(prepared(db, "SELECT total_changes() AS n").get()!.n);
 
 async function inline<T>(db: DatabaseSync, fn: (db: DatabaseSync) => T | Promise<T>, parent: Frame): Promise<T> {
   const owner = parent.inline ? parent.owner! : parent;
@@ -183,15 +191,7 @@ async function inline<T>(db: DatabaseSync, fn: (db: DatabaseSync) => T | Promise
   try {
     if (parent.inline) return await fn(db);
     // Shares the owner's callbacks: they run, or are dropped, with the owner. Only the marker is new.
-    const frame: Frame = {
-      db,
-      afterCommit: owner.afterCommit,
-      afterRollback: owner.afterRollback,
-      root: owner.root ?? owner,
-      beforeCommit: owner.beforeCommit,
-      inline: true,
-      owner,
-    };
+    const frame: Frame = { ...owner, root: owner.root ?? owner, inline: true, owner };
     return await inTx.run(frame, () => fn(db));
   } catch (e) {
     // A failed statement writes nothing (SQLite undoes it): only a level that wrote before failing is unsafe.
