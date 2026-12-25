@@ -378,109 +378,52 @@ export class Spans {
   }
 
   /**
-   * Traces per hour with errors and nearest-rank duration percentiles of their roots, computed in SQL by a window
-   * ordered by duration inside each hour.
+   * Count, errors and nearest-rank duration percentiles of the roots for each value of the SQL expression `by`
+   * (all of them together when null), computed in SQL by a window ordered by duration inside each group.
    */
-  stats(filter?: TraceQuery): TraceStats[] {
+  #figures(by: string | null, filter: TraceQuery | undefined, order: string, limit = -1) {
     const where = this.#roots(filter);
-    const hour = `strftime('%Y-%m-%d %H:00:00', "_spans"."created")`;
+    const partition = by ? `PARTITION BY ${by}` : "";
     const rows = this.db.prepare(
-      `WITH r AS (SELECT ${hour} AS date, "_spans".duration AS d, "_spans".status AS st,
-         ROW_NUMBER() OVER (PARTITION BY ${hour} ORDER BY "_spans".duration) AS rn,
-         COUNT(*) OVER (PARTITION BY ${hour}) AS n
+      `WITH r AS (SELECT ${by ?? "NULL"} AS value, "_spans".duration AS d, "_spans".status AS st,
+         ROW_NUMBER() OVER (${partition} ORDER BY "_spans".duration) AS rn,
+         COUNT(*) OVER (${partition}) AS n
        FROM "_spans" WHERE ${where.sql})
-       SELECT date, MAX(n) AS total, SUM(st = 2) AS errors,
-         MIN(CASE WHEN rn >= 0.50 * n THEN d END) AS p50,
-         MIN(CASE WHEN rn >= 0.95 * n THEN d END) AS p95,
-         MIN(CASE WHEN rn >= 0.99 * n THEN d END) AS p99
-       FROM r GROUP BY date ORDER BY date`,
-    ).all(...where.params) as Record<string, unknown>[];
-    return rows.map((r) => ({
-      date: `${r.date}.000Z`,
-      total: Number(r.total),
-      errors: Number(r.errors ?? 0),
-      p50: Number(r.p50 ?? 0),
-      p95: Number(r.p95 ?? 0),
-      p99: Number(r.p99 ?? 0),
-    }));
+       SELECT value, IFNULL(MAX(n), 0) AS total, IFNULL(SUM(st = 2), 0) AS errors,
+         IFNULL(MIN(CASE WHEN rn >= 0.50 * n THEN d END), 0) AS p50,
+         IFNULL(MIN(CASE WHEN rn >= 0.95 * n THEN d END), 0) AS p95,
+         IFNULL(MIN(CASE WHEN rn >= 0.99 * n THEN d END), 0) AS p99
+       FROM r ${by ? "GROUP BY value" : ""} ORDER BY ${order} LIMIT ?`,
+    ).all(...where.params, limit) as unknown as ({ value: AttrValue } & TraceFigures & { p99: number })[];
+    return rows.map(({ value, p99, ...figures }) => ({ value, p99, figures }));
+  }
+
+  /** Traces per hour. */
+  stats(filter?: TraceQuery): TraceStats[] {
+    return this.#figures(`strftime('%Y-%m-%d %H:00:00', "_spans"."created")`, filter, "value")
+      .map(({ value, figures, p99 }) => ({ date: `${value}.000Z`, ...figures, p99 }));
   }
 
   /** Whole-period figures of the roots (stats?groupBy=total): real percentiles, not the worst hourly ones. */
-  overall(filter?: TraceQuery): { total: number; errors: number; p50: number; p95: number; p99: number } {
-    const where = this.#roots(filter);
-    const r = this.db.prepare(
-      `WITH r AS (SELECT "_spans".duration AS d, "_spans".status AS st,
-         ROW_NUMBER() OVER (ORDER BY "_spans".duration) AS rn, COUNT(*) OVER () AS n
-       FROM "_spans" WHERE ${where.sql})
-       SELECT MAX(n) AS total, SUM(st = 2) AS errors,
-         MIN(CASE WHEN rn >= 0.50 * n THEN d END) AS p50,
-         MIN(CASE WHEN rn >= 0.95 * n THEN d END) AS p95,
-         MIN(CASE WHEN rn >= 0.99 * n THEN d END) AS p99
-       FROM r`,
-    ).get(...where.params) as Record<string, unknown>;
-    return {
-      total: Number(r.total ?? 0),
-      errors: Number(r.errors ?? 0),
-      p50: Number(r.p50 ?? 0),
-      p95: Number(r.p95 ?? 0),
-      p99: Number(r.p99 ?? 0),
-    };
+  overall(filter?: TraceQuery): TraceFigures & { p99: number } {
+    const [{ figures, p99 }] = this.#figures(null, filter, "value");
+    return { ...figures, p99 };
   }
 
   /** The slowest root names by p95 (stats?groupBy=name). */
-  slowest(
-    filter?: TraceQuery,
-    limit = 10,
-  ): { name: string; total: number; errors: number; p50: number; p95: number }[] {
-    const where = this.#roots(filter);
-    const rows = this.db.prepare(
-      `WITH r AS (SELECT "_spans".name AS name, "_spans".duration AS d, "_spans".status AS st,
-         ROW_NUMBER() OVER (PARTITION BY "_spans".name ORDER BY "_spans".duration) AS rn,
-         COUNT(*) OVER (PARTITION BY "_spans".name) AS n
-       FROM "_spans" WHERE ${where.sql})
-       SELECT name, MAX(n) AS total, SUM(st = 2) AS errors,
-         MIN(CASE WHEN rn >= 0.50 * n THEN d END) AS p50,
-         MIN(CASE WHEN rn >= 0.95 * n THEN d END) AS p95
-       FROM r GROUP BY name ORDER BY p95 DESC LIMIT ?`,
-    ).all(...where.params, limit) as Record<string, unknown>[];
-    return rows.map((r) => ({
-      name: String(r.name),
-      total: Number(r.total),
-      errors: Number(r.errors ?? 0),
-      p50: Number(r.p50 ?? 0),
-      p95: Number(r.p95 ?? 0),
-    }));
+  slowest(filter?: TraceQuery, limit = 10): ({ name: string } & TraceFigures)[] {
+    return this.#figures(`"_spans".name`, filter, "p95 DESC", limit)
+      .map(({ value, figures }) => ({ name: String(value), ...figures }));
   }
 
   /**
    * Roots grouped by the value of one of their attributes (stats?groupBy=attribute&key=assistente.origem), slowest
    * p95 first; roots without it group under null. key is a flat attribute name, checked before it reaches the SQL.
    */
-  byAttribute(
-    key: string,
-    filter?: TraceQuery,
-    limit = 50,
-  ): { value: AttrValue; total: number; errors: number; p50: number; p95: number }[] {
+  byAttribute(key: string, filter?: TraceQuery, limit = 50): ({ value: AttrValue } & TraceFigures)[] {
     if (!ATTR_KEY.test(key)) throw badRequest("Invalid attribute key.");
-    const where = this.#roots(filter);
-    const v = `json_extract("_spans".attributes, '$."${key}"')`;
-    const rows = this.db.prepare(
-      `WITH r AS (SELECT ${v} AS value, "_spans".duration AS d, "_spans".status AS st,
-         ROW_NUMBER() OVER (PARTITION BY ${v} ORDER BY "_spans".duration) AS rn,
-         COUNT(*) OVER (PARTITION BY ${v}) AS n
-       FROM "_spans" WHERE ${where.sql})
-       SELECT value, MAX(n) AS total, SUM(st = 2) AS errors,
-         MIN(CASE WHEN rn >= 0.50 * n THEN d END) AS p50,
-         MIN(CASE WHEN rn >= 0.95 * n THEN d END) AS p95
-       FROM r GROUP BY value ORDER BY p95 DESC LIMIT ?`,
-    ).all(...where.params, limit) as Record<string, unknown>[];
-    return rows.map((r) => ({
-      value: (r.value ?? null) as AttrValue,
-      total: Number(r.total),
-      errors: Number(r.errors ?? 0),
-      p50: Number(r.p50 ?? 0),
-      p95: Number(r.p95 ?? 0),
-    }));
+    return this.#figures(`json_extract("_spans".attributes, '$."${key}"')`, filter, "p95 DESC", limit)
+      .map(({ value, figures }) => ({ value, ...figures }));
   }
 
   /**
