@@ -159,8 +159,7 @@ export function render(route) {
     }
   }
 
-  function levelSlider(sec, key) {
-    const val = () => Number(data.form?.[sec]?.[key] ?? 0);
+  function levelSlider({ val, set }) {
     const idxOf = (v) => Math.max(0, LEVELS.findIndex(([l]) => l === v));
     const frac = (v) => idxOf(v) / (LEVELS.length - 1);
     const counts = store({ byLevel: null });
@@ -185,24 +184,21 @@ export function render(route) {
         : r < 10
         ? `${Math.round(r)}\u00d7`
         : `~${Number(r.toPrecision(2))}\u00d7`;
-    const rate = () => {
+    /** How many more logs this level writes than Error-only: [short text, tooltip]. */
+    const volume = () => {
       const c = counts.byLevel;
-      const n = c?.[val()] ?? 0, base = c?.[8] ?? 0;
-      if (!n || !base) return "";
-      if (val() === 8 || n / base < 1.05) return "1\u00d7";
-      return `${nice(n / base)} more logs`;
+      if (!c) return ["", ""];
+      const n = c[val()] ?? 0, base = c[8], logs = n.toLocaleString();
+      if (!n) return ["", "No logs at this level in the last 7 days."];
+      if (!base || val() === 8) return [base ? "1\u00d7" : "", `${logs} logs at this level in the last 7 days`];
+      const x = n / base;
+      if (x < 1.05) return ["1\u00d7", `About the same as Error-only (${logs} logs, last 7 days)`];
+      return [
+        `${nice(x)} more logs`,
+        `${x.toFixed(2)}\u00d7 more logs than Error-only (${logs} vs ${base.toLocaleString()}, last 7 days)`,
+      ];
     };
-    const hint = () => {
-      const c = counts.byLevel;
-      if (!c) return "";
-      const n = c[val()] ?? 0, base = c[8] ?? 0;
-      if (!n) return "No logs at this level in the last 7 days.";
-      if (!base || val() === 8) return `${n.toLocaleString()} logs at this level in the last 7 days`;
-      if (n / base < 1.05) return `About the same as Error-only (${n.toLocaleString()} logs, last 7 days)`;
-      return `${
-        (n / base).toFixed(2)
-      }\u00d7 more logs than Error-only (${n.toLocaleString()} vs ${base.toLocaleString()}, last 7 days)`;
-    };
+    const hint = () => volume()[1];
 
     const root = t.div({ className: "level-slider" });
     const bars = Array.from({ length: BARS }, (_, i) => {
@@ -228,7 +224,6 @@ export function render(route) {
       globalThis.removeEventListener("pointercancel", up);
       glide(frac(val()));
     };
-    const setLevel = (l) => data.form[sec][key] = l;
 
     root.append(
       t.div({ className: "level-track" }, bars),
@@ -245,7 +240,7 @@ export function render(route) {
           if (!dragging) glide(frac(v)); // keyboard, click, reset and load glide via the spring
           return LEVELS[idxOf(v)][1];
         },
-        oninput: (e) => setLevel(LEVELS[Number(e.target.value)][0]),
+        oninput: (e) => set(LEVELS[Number(e.target.value)][0]),
         onpointerdown: (e) => {
           dragging = true;
           move(e);
@@ -261,7 +256,7 @@ export function render(route) {
           onclick: (e) => {
             if (e.target !== e.currentTarget) return;
             e.preventDefault();
-            setLevel(LEVELS[Math.round(rawAt(e) * (LEVELS.length - 1))][0]);
+            set(LEVELS[Math.round(rawAt(e) * (LEVELS.length - 1))][0]);
           },
         },
         LEVELS.map(([v, name]) =>
@@ -272,7 +267,7 @@ export function render(route) {
             textContent: name,
             onclick: (e) => {
               e.preventDefault(); // inside the field <label>: don't forward the click to the range
-              setLevel(v);
+              set(v);
             },
           })
         ),
@@ -281,86 +276,74 @@ export function render(route) {
     return t.div(
       { className: "level-row" },
       root,
-      t.span({ className: "level-rate", textContent: rate, title: hint, ariaLabel: hint }),
+      t.span({ className: "level-rate", textContent: () => volume()[0], title: hint, ariaLabel: hint }),
     );
   }
 
   // Logging switch: off saves maxDays=0, on restores the last non-zero days (default 7).
   let lastDays = 7;
-  const loggingOn = (sec, key) => Number(data.form?.[sec]?.[key] ?? 0) > 0;
 
-  function loggingSwitch(sec, key) {
-    return switchButton(() => loggingOn(sec, key), () => {
-      if (loggingOn(sec, key)) {
-        lastDays = Number(data.form[sec][key]);
-        data.form[sec][key] = 0;
-      } else data.form[sec][key] = lastDays || 7;
+  function loggingSwitch({ val, set }) {
+    return switchButton(() => val() > 0, () => {
+      if (val() > 0) {
+        lastDays = val();
+        set(0);
+      } else set(lastDays);
     });
   }
 
-  function retention(sec, key, err) {
-    const set = (v) => data.form[sec][key] = v;
-    return stepper({
-      value: () => Number(data.form?.[sec]?.[key] ?? 0),
-      set,
-      step: 5,
-      min: 1,
-      off: () => !loggingOn(sec, key),
-      onempty: () => set(1),
-      className: () => err() ? "input stepper-input invalid" : "input stepper-input",
-      id: `settings-${sec}-${key}`,
-    });
-  }
-
-  function input(sec, key, type) {
-    const err = () => data.errors[`${sec}.${key}`] || "";
-    if (type === "level") return levelSlider(sec, key);
-    if (type === "retention") return retention(sec, key, err);
-    if (type === "switch") return loggingSwitch(sec, key);
-    if (type === "timezone") return timezoneInput(sec, key, err);
+  /** The control of one field: `f` reads and writes it in the form. */
+  function input(f, type) {
+    const { val, set, err, id } = f;
+    if (type === "level") return levelSlider(f);
+    if (type === "switch") return loggingSwitch(f);
+    if (type === "timezone") return timezoneInput(f);
     if (type === "bool") {
-      return t.input({
-        type: "checkbox",
-        className: "checkbox",
-        checked: () => !!data.form?.[sec]?.[key],
-        onchange: (e) => data.form[sec][key] = e.target.checked,
+      return t.input({ type: "checkbox", className: "checkbox", checked: val, onchange: (e) => set(e.target.checked) });
+    }
+    if (type === "retention") {
+      return stepper({
+        value: val,
+        set,
+        step: 5,
+        min: 1,
+        off: () => val() <= 0,
+        onempty: () => set(1),
+        className: () => err() ? "input stepper-input invalid" : "input stepper-input",
+        id,
       });
     }
+    const className = () => err() ? "input invalid" : "input";
     if (type === "list") {
       return t.input({
-        className: () => err() ? "input invalid" : "input",
+        className,
         type: "text",
-        value: () => (data.form?.[sec]?.[key] || []).join(", "),
-        oninput: (e) => data.form[sec][key] = e.target.value.split(",").map((x) => x.trim()).filter(Boolean),
+        value: () => val().join(", "),
+        oninput: (e) => set(e.target.value.split(",").map((x) => x.trim()).filter(Boolean)),
       });
     }
-    return t.input({
-      className: () => err() ? "input invalid" : "input",
-      type: type === "number" ? "number" : "text",
-      step: type === "number" ? "any" : undefined,
-      value: () => data.form?.[sec]?.[key] ?? "",
-      oninput: (e) => {
-        const v = e.target.value;
-        data.form[sec][key] = type === "number" ? (v === "" ? 0 : Number(v)) : v;
-      },
-    });
+    if (type === "number") {
+      const oninput = (e) => set(Number(e.target.value));
+      return t.input({ className, type: "number", step: "any", value: val, oninput });
+    }
+    return t.input({ className, type: "text", value: val, oninput: (e) => set(e.target.value) });
   }
 
   /** Searchable timezone: free text over a datalist of every IANA zone with its current offset. */
-  function timezoneInput(sec, key, err) {
-    const list = `settings-${sec}-${key}-zones`;
+  function timezoneInput({ val, set, err, id }) {
+    const list = `${id}-zones`;
     const browser = Intl.DateTimeFormat().resolvedOptions().timeZone;
     return t.div(
       { className: "tz-field" },
       t.input({
-        id: `settings-${sec}-${key}`,
+        id,
         className: () => err() ? "input invalid" : "input",
         type: "text",
         autocomplete: "off",
         spellcheck: false,
         placeholder: "UTC",
-        value: () => data.form?.[sec]?.[key] ?? "",
-        oninput: (e) => data.form[sec][key] = e.target.value.trim(),
+        value: val,
+        oninput: (e) => set(e.target.value.trim()),
         list,
       }),
       t.datalist(
@@ -370,7 +353,7 @@ export function render(route) {
       t.span({
         className: "muted tz-now",
         textContent: () => {
-          const z = data.form?.[sec]?.[key];
+          const z = val();
           return z && isTimeZone(z)
             ? `Now ${new Date().toLocaleTimeString("en-GB", { timeZone: z })} (${offsetLabel(z)})`
             : "";
@@ -380,34 +363,37 @@ export function render(route) {
         type: "button",
         className: "btn btn-xs btn-ghost",
         textContent: `Use browser timezone (${browser})`,
-        disabled: () => data.form?.[sec]?.[key] === browser,
-        onclick: () => data.form[sec][key] = browser,
+        disabled: () => val() === browser,
+        onclick: () => set(browser),
       }),
     );
-  }
-
-  /** The retention field holds buttons; point its label at the number input, not the first button. */
-  function withFor(el, sec, key, type) {
-    if (type === "retention" || type === "timezone") el.htmlFor = `settings-${sec}-${key}`;
-    return el;
   }
 
   function formTab(id) {
     return t.form(
       {
-        className: () =>
-          id === "logs" && Number(data.form?.logs?.maxDays) === 0 ? "form card logging-off" : "form card",
+        className: () => id === "logs" && data.form.logs.maxDays === 0 ? "form card logging-off" : "form card",
         onsubmit: save,
       },
-      ...FIELDS[id].map(([sec, key, label, type]) =>
-        type === "bool" || type === "switch"
-          ? t.label(
+      FIELDS[id].map(([sec, key, label, type]) => {
+        const f = {
+          id: `settings-${sec}-${key}`,
+          val: () => data.form[sec][key],
+          set: (v) => data.form[sec][key] = v,
+          err: () => data.errors[`${sec}.${key}`] || "",
+        };
+        if (type === "bool" || type === "switch") {
+          return t.label(
             { className: "field field-check" },
-            input(sec, key, type),
+            input(f, type),
             t.span({ className: "field-label", textContent: label }),
-          )
-          : withFor(field(label, input(sec, key, type), () => data.errors[`${sec}.${key}`] || ""), sec, key, type)
-      ),
+          );
+        }
+        const el = field(label, input(f, type), f.err);
+        // These hold buttons: the label points at the input, not at the first button.
+        if (type === "retention" || type === "timezone") el.htmlFor = f.id;
+        return el;
+      }),
       t.input({ type: "submit", hidden: true }),
     );
   }
@@ -420,7 +406,7 @@ export function render(route) {
   }
 
   function rateLimitsTab() {
-    const rl = data.original?.rateLimits || {};
+    const rl = data.original.rateLimits || {};
     const rules = rl.rules || [];
     return t.div(
       { className: "stack" },
@@ -617,7 +603,7 @@ export function render(route) {
         return storageEditor({
           filesystem: "storage",
           cfg,
-          saved: () => data.original?.s3,
+          saved: () => data.original.s3,
           error: (k) => data.errors[`s3.${k}`] || "",
           local: { title: "This server", path: "pb_data/storage" },
           sampleKey: "<collectionId>/<recordId>/photo_a1b2c3.png",
@@ -627,10 +613,13 @@ export function render(route) {
     );
   }
 
-  function unsupportedTab(name) {
+  function smtpTab() {
     return t.fieldset(
       { className: "card", disabled: true },
-      t.div({ className: "alert alert-warning", textContent: `${name} is not supported in Denobase yet.` }),
+      t.div({
+        className: "alert alert-warning",
+        textContent: "Sending mail through SMTP is not supported in Denobase yet.",
+      }),
       field("Enabled", t.input({ type: "checkbox", className: "checkbox", disabled: true })),
       field("Host / endpoint", t.input({ className: "input", disabled: true })),
     );
@@ -680,7 +669,7 @@ export function render(route) {
         if (id === "s3") return t.div({ rid: id }, s3Tab());
         if (FIELDS[id]) return t.div({ rid: id }, formTab(id));
         if (id === "rateLimits") return t.div({ rid: id }, rateLimitsTab());
-        return t.div({ rid: id }, unsupportedTab("Sending mail through SMTP"));
+        return t.div({ rid: id }, smtpTab());
       }),
     ),
   );
