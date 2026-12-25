@@ -30,8 +30,8 @@ export function render(_route) {
   const load = () =>
     loadInto(data, async () => {
       const [jobs, health] = await Promise.all([
-        app.pb.send("/api/queue/schedules?limit=10", { method: "GET" }),
-        app.pb.send("/api/queue/health", { method: "GET", requestKey: "crons-health" }).catch(() => null),
+        app.pb.send("/api/queue/schedules?limit=10"),
+        app.pb.send("/api/queue/health", { requestKey: "crons-health" }).catch(() => null),
       ]);
       data.jobs = jobs;
       data.health = health;

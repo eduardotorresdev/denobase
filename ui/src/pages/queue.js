@@ -16,7 +16,7 @@ import {
 import { formatDateTime } from "../time.js";
 import { alarms, timeCell, tzTip } from "../alerts.js";
 
-const api = (path, opts = {}) => app.pb.send(`/api/queue${path}`, { method: "GET", ...opts });
+const api = (path, opts) => app.pb.send(`/api/queue${path}`, opts);
 
 const STATES = ["pending", "running", "done", "failed", "canceled"];
 const QUEUES = ["normal", "heavy"];

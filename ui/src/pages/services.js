@@ -2,7 +2,7 @@ import { badge, confirm, empty, loaded, onUnmount, page, table, toast, toastErro
 import { alarms, timeCell } from "../alerts.js";
 import { age, shortNode } from "./queue.js";
 
-const api = (path, opts = {}) => app.pb.send(`/api/services${path}`, { method: "GET", ...opts });
+const api = (path, opts) => app.pb.send(`/api/services${path}`, opts);
 
 const serviceKind = (s) =>
   ({

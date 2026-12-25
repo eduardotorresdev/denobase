@@ -127,8 +127,7 @@ export function storageEditor(opts) {
     try {
       const result = await app.pb.send(CHECK, {
         method: "POST",
-        body: JSON.stringify({ filesystem, s3: { ...cfg } }),
-        headers: { "content-type": "application/json" },
+        body: { filesystem, s3: { ...cfg } },
         requestKey: `s3-check-${filesystem}`,
       });
       if (draftKey() === key) ui.check = { result, key };

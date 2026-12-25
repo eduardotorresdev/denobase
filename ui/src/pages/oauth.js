@@ -1,6 +1,6 @@
 import { badge, confirm, empty, formatDate, loaded, loadInto, page, table, toast, toastError } from "../ui.js";
 
-const api = (path, opts = {}) => app.pb.send(path, { method: "GET", ...opts });
+const api = (path, opts) => app.pb.send(path, opts);
 
 const TABS = [
   { id: "clients", label: "Clients" },

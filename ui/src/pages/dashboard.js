@@ -9,7 +9,7 @@ import { errorState, formatBytes, loading, onUnmount, page, pbDate } from "../ui
 const REFRESH_MS = 30_000;
 const STATS_MS = 10_000;
 
-const api = (path, key) => app.pb.send(path, { method: "GET", requestKey: key });
+const api = (path, key) => app.pb.send(path, { requestKey: key });
 
 /** "812ms", "1.24s", "2m 05s": seconds from 1s up so an outlier never reads "140976.0ms". */
 function fmtMs(v) {

@@ -22,8 +22,7 @@ const STATE_KIND = {
 };
 const STATUS_KIND = { queued: "neutral", sent: "info", delivered: "accent", read: "success", failed: "danger" };
 
-const api = (path, opts = {}) =>
-  app.pb.send(`/api/notifications${path}`, { ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined });
+const api = (path, opts) => app.pb.send(`/api/notifications${path}`, opts);
 
 /** Providers (enable, WhatsApp pairing, logout, groups) and the send log with retry (/api/notifications). */
 export function render(_route) {

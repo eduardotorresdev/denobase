@@ -29,7 +29,7 @@ const PERIODS = [
   { label: "7d", ms: 7 * 864e5 },
 ];
 
-const api = (path, opts = {}) => app.pb.send(path, { method: "GET", ...opts });
+const api = (path, opts) => app.pb.send(path, opts);
 const slowMs = () => app.store.settings?.traces?.slowMs || 1000;
 const ms = (n) => (n == null ? "" : n >= 1000 ? `${(n / 1000).toFixed(2)}s` : `${Number(n).toFixed(n < 10 ? 2 : 1)}ms`);
 /** OTel's UNSET is "no error recorded": shown as ok, like an explicit OK; only errors stand out. */

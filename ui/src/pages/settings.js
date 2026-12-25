@@ -483,19 +483,15 @@ export function render(route) {
 
   async function loadMigration() {
     try {
-      mig.state = await app.pb.send(MIGRATION, { method: "GET", requestKey: "files-migration" });
+      mig.state = await app.pb.send(MIGRATION, { requestKey: "files-migration" });
     } catch (err) {
       if (!err?.isAbort) toastError(err);
     }
   }
 
-  async function migrationCall(path, body) {
+  async function migrationCall(path, body = {}) {
     try {
-      mig.state = await app.pb.send(`${MIGRATION}${path}`, {
-        method: "POST",
-        body: JSON.stringify(body || {}),
-        headers: { "content-type": "application/json" },
-      });
+      mig.state = await app.pb.send(`${MIGRATION}${path}`, { method: "POST", body });
       return true;
     } catch (err) {
       toastError(err);
@@ -557,7 +553,7 @@ export function render(route) {
       ), { title: "Migrate files to the new storage", size: "md" });
     loadMigration();
     try {
-      f.plan = await app.pb.send(`${MIGRATION}/plan`, { method: "GET", requestKey: "files-migration-plan" });
+      f.plan = await app.pb.send(`${MIGRATION}/plan`, { requestKey: "files-migration-plan" });
       if (!f.plan) f.error = new Error("There is no previous storage to migrate files from.");
     } catch (err) {
       if (!err?.isAbort) f.error = err;
