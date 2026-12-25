@@ -23,8 +23,8 @@ function authCollection(ctx: Ctx, slug: string): CollectionConfig {
   return col;
 }
 
-function otpEnabled(col: CollectionConfig): boolean {
-  return typeof col.auth === "object" && !!col.auth.otp?.enabled;
+export function otpEnabled(col: CollectionConfig | undefined): boolean {
+  return typeof col?.auth === "object" && !!col.auth.otp?.enabled;
 }
 
 /**

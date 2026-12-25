@@ -173,7 +173,7 @@ export function authorizeRoutes(app: Hono<AppEnv>, f: Flow): void {
     }
     const cred = o.http.s.credentials(o.db, h.collection, { id: h.recordId });
     if (!cred) return false;
-    await startSession(o, c, iss, h.collection, cred.id, cred.tokenKey);
+    await startSession(o, c, iss, h.collection, cred);
     return true;
   };
 

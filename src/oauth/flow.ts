@@ -6,7 +6,8 @@ import { publicAuthRecord } from "../auth/jwt.ts";
 import type { OAuthCtx } from "./context.ts";
 import { hashPassword } from "../auth/password.ts";
 import { randomToken, safeEqual } from "./pkce.ts";
-import { isLoopback } from "./clients.ts";
+import { otpEnabled } from "../http/routes.ts";
+import { isLoopback, resolveClient } from "./clients.ts";
 import { sameBrowser, sameOrigin } from "./session.ts";
 import { type LoginData, pageHeaders, renderPage } from "./pages.ts";
 import { type Messages, messages } from "./messages.ts";
@@ -20,6 +21,12 @@ export interface Handoff {
   collection: string;
   recordId: string;
   expires: number;
+}
+
+export interface FormPost {
+  iss: string;
+  form: URLSearchParams;
+  t: OAuthRequest;
 }
 
 /**
@@ -66,9 +73,7 @@ export class Flow {
 
   /** 303 back to the client, when no one decided on a page (errors, remembered consent). */
   back(c: C, t: Pick<OAuthRequest, "redirectUri" | "state">, params: Record<string, string>): Response {
-    c.header("Cache-Control", "no-store");
-    c.header("Referrer-Policy", "no-referrer");
-    return c.redirect(this.returnUrl(c, t, params).href, 303);
+    return this.away(c, this.returnUrl(c, t, params).href);
   }
 
   /** The final page after the consent form: the result delivered to the client while the page says what happened. */
@@ -117,13 +122,10 @@ export class Flow {
     return c.redirect(`/oauth/authorize?txn=${encodeURIComponent(t.id)}`, 303);
   }
 
-  otpOn(col: CollectionConfig): boolean {
-    return typeof col.auth === "object" && !!col.auth.otp?.enabled;
-  }
-
   /** The collection the request signs in against, as it was validated; never one sent by a form. */
   collectionOf(t: OAuthRequest): CollectionConfig | undefined {
-    return this.o.collections().find((x) => x.slug === t.collection);
+    const col = this.o.authCollection();
+    return col?.slug === t.collection ? col : undefined;
   }
 
   #dummyHash?: Promise<string>;
@@ -143,7 +145,7 @@ export class Flow {
       u.searchParams.set("oauth_txn", t.id);
       return u.href;
     }
-    if (this.o.http.adminUi && this.o.collections().some((c) => c.slug === "_superusers")) {
+    if (this.o.http.adminUi && this.o.authCollection()) {
       return `/_/#/oauth-handoff?txn=${encodeURIComponent(t.id)}`;
     }
     return undefined;
@@ -161,7 +163,7 @@ export class Flow {
     return Number(r.changes) === 1 ? href : undefined;
   }
 
-  /** 303 to the handoff page, carrying nothing but the request id. */
+  /** 303 to the client or to a handoff page, leaving no copy of this URL behind. */
   away(c: C, href: string): Response {
     c.header("Cache-Control", "no-store");
     c.header("Referrer-Policy", "no-referrer");
@@ -177,7 +179,7 @@ export class Flow {
         clientName: clientLabel(client, this.m.someApp),
         txn: t.id,
         csrf: t.csrf,
-        otp: this.o.collections().some((col) => this.otpOn(col)),
+        otp: otpEnabled(this.o.authCollection()),
         email: extra.email ?? "",
         error: extra.error ?? "",
       }),
@@ -191,27 +193,29 @@ export class Flow {
     return row ? { id: s.recordId, collection: s.collection, record: publicAuthRecord(row) } : null;
   }
 
-  /**
-   * The common start of every form POST: enabled, our own origin, the form and the pending request. `preSession`
-   * forms (login, codes) also prove they come from the browser that opened the request, with its form token.
-   */
-  async post(
-    c: C,
-    preSession: boolean,
-  ): Promise<{ res: Response } | { res?: undefined; iss: string; form: URLSearchParams; t: OAuthRequest }> {
-    if (!this.o.enabled) return { res: this.off(c) };
+  /** The common start of every form POST: enabled, our own origin, the form and the pending request. */
+  async post(c: C): Promise<Response | FormPost> {
+    if (!this.o.enabled) return this.off(c);
     const iss = this.o.issuer(c);
-    if (!sameOrigin(c, iss)) return { res: this.errorPage(c, this.m.forbidden, this.m.crossSite, 403) };
+    if (!sameOrigin(c, iss)) return this.errorPage(c, this.m.forbidden, this.m.crossSite, 403);
     const form = await formOf(c);
     const t = this.loadTxn(form.get("txn"));
-    if (!t) return { res: this.expired(c) };
-    if (preSession) {
-      const sent = form.get("csrf") ?? "";
-      if (!t.csrf || !sent || !safeEqual(sent, t.csrf) || !(await sameBrowser(c, iss, t.bindHash))) {
-        return { res: this.errorPage(c, this.m.forbidden, this.m.invalidForm, 403) };
-      }
+    return t ? { iss, form, t } : this.expired(c);
+  }
+
+  /**
+   * post() of a form sent before any session (login, codes): it also proves, with its form token, that it comes from
+   * the browser that opened the request.
+   */
+  async preSession(c: C): Promise<Response | FormPost & { client: OAuthClient }> {
+    const p = await this.post(c);
+    if (p instanceof Response) return p;
+    const sent = p.form.get("csrf") ?? "";
+    if (!p.t.csrf || !sent || !safeEqual(sent, p.t.csrf) || !(await sameBrowser(c, p.iss, p.t.bindHash))) {
+      return this.errorPage(c, this.m.forbidden, this.m.invalidForm, 403);
     }
-    return { iss, form, t };
+    const client = await resolveClient(this.o, p.t.clientId);
+    return client ? { ...p, client } : this.expired(c);
   }
 }
 

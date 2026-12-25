@@ -46,7 +46,7 @@ export async function loadSession(o: OAuthCtx, c: Context<AppEnv>, issuer: strin
     | OAuthSession
     | undefined;
   if (!s || s.expires <= Date.now()) return null;
-  if (!o.collections().some((col) => col.slug === s.collection)) return null;
+  if (o.authCollection()?.slug !== s.collection) return null;
   const cred = o.http.s.credentials(o.db, s.collection, { id: s.recordId });
   if (!cred || !safeEqual(await sha256(cred.tokenKey), s.keyHash)) return null;
   return s;
@@ -60,8 +60,7 @@ export async function startSession(
   c: Context<AppEnv>,
   issuer: string,
   collection: string,
-  recordId: string,
-  tokenKey: string,
+  cred: { id: string; tokenKey: string },
 ): Promise<OAuthSession> {
   const old = readCookie(c, cookieName(issuer));
   if (old) o.db.prepare(`DELETE FROM _oauth_sessions WHERE idHash = ?`).run(await sha256(old));
@@ -71,9 +70,9 @@ export async function startSession(
   const s: OAuthSession = {
     idHash: await sha256(id),
     collection,
-    recordId,
+    recordId: cred.id,
     csrf: randomToken(),
-    keyHash: await sha256(tokenKey),
+    keyHash: await sha256(cred.tokenKey),
     created: now,
     expires: now + ttl * 1000,
   };

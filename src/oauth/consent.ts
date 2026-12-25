@@ -68,8 +68,8 @@ export function consentRoutes(app: Hono<AppEnv>, f: Flow): void {
   const m = f.m;
 
   app.post("/oauth/consent", async (c) => {
-    const p = await f.post(c, false);
-    if (p.res) return p.res;
+    const p = await f.post(c);
+    if (p instanceof Response) return p;
     const { iss, form, t } = p;
     const s = await loadSession(o, c, iss);
     if (!s) return f.errorPage(c, m.signedOut, m.sessionEnded, 401);

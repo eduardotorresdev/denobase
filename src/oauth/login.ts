@@ -1,13 +1,13 @@
 import type { Hono } from "hono";
 import type { AppEnv } from "../http/app.ts";
-import { loginAlert, otpMailFailed } from "../http/routes.ts";
+import { loginAlert, otpEnabled, otpMailFailed } from "../http/routes.ts";
 import { realIp } from "../http/logs.ts";
-import { resolveClient } from "./clients.ts";
 import { randomToken, sha256 } from "./pkce.ts";
+import type { CollectionConfig } from "../core/types.ts";
 import { startSession } from "./session.ts";
 import { renderPage } from "./pages.ts";
 import { newId } from "../core/db.ts";
-import { type C, clientLabel, type Flow, formOf } from "./flow.ts";
+import { type C, clientLabel, type Flow, formOf, type FormPost } from "./flow.ts";
 import { failureDelayMs, LIMITS } from "./ratelimit.ts";
 
 const HANDOFF_TTL_MS = 60_000;
@@ -36,12 +36,16 @@ export function loginRoutes(app: Hono<AppEnv>, f: Flow): void {
     o.limiter.hit(`fail:${account}`, ...LIMITS.accountFail);
   };
 
+  const signedIn = async (c: C, p: FormPost, col: CollectionConfig, cred: { id: string; tokenKey: string }) => {
+    await startSession(o, c, p.iss, col.slug, cred);
+    loginAlert(c, o.http, col, cred.id);
+    return f.resume(c, p.t);
+  };
+
   app.post("/oauth/login", async (c) => {
-    const p = await f.post(c, true);
-    if (p.res) return p.res;
-    const { iss, form, t } = p;
-    const client = await resolveClient(o, t.clientId);
-    if (!client) return f.expired(c);
+    const p = await f.preSession(c);
+    if (p instanceof Response) return p;
+    const { form, t, client } = p;
     const email = (form.get("email") ?? "").trim();
     const password = form.get("password") ?? "";
     // The request's collection, never the form's: a "collection" field sent here is ignored.
@@ -59,17 +63,13 @@ export function loginRoutes(app: Hono<AppEnv>, f: Flow): void {
       failed(c, account);
       return fail(m.invalidCredentials);
     }
-    await startSession(o, c, iss, col.slug, cred.id, cred.tokenKey);
-    loginAlert(c, o.http, col, cred.id);
-    return f.resume(c, t);
+    return signedIn(c, p, col, cred);
   });
 
   app.post("/oauth/otp/request", async (c) => {
-    const p = await f.post(c, true);
-    if (p.res) return p.res;
-    const { form, t } = p;
-    const client = await resolveClient(o, t.clientId);
-    if (!client) return f.expired(c);
+    const p = await f.preSession(c);
+    if (p instanceof Response) return p;
+    const { form, t, client } = p;
     const email = (form.get("email") ?? "").trim();
     const col = f.collectionOf(t);
     if (!email) return f.loginPage(c, t, client, { error: m.enterEmail }, 400);
@@ -82,7 +82,7 @@ export function loginRoutes(app: Hono<AppEnv>, f: Flow): void {
     }
     // The same page whether or not the account exists in this collection (or it has codes at all); only then is a
     // code sent, and a made-up id simply never verifies.
-    const { otpId } = col && f.otpOn(col)
+    const { otpId } = col && otpEnabled(col)
       ? await o.http.s.requestOtp(
         o.db,
         o.http.mailer,
@@ -119,11 +119,9 @@ export function loginRoutes(app: Hono<AppEnv>, f: Flow): void {
   };
 
   app.post("/oauth/otp/verify", async (c) => {
-    const p = await f.post(c, true);
-    if (p.res) return p.res;
-    const { iss, form, t } = p;
-    const client = await resolveClient(o, t.clientId);
-    if (!client) return f.expired(c);
+    const p = await f.preSession(c);
+    if (p instanceof Response) return p;
+    const { form, t, client } = p;
     const col = f.collectionOf(t);
     const otpId = (form.get("otpId") ?? "").slice(0, 100);
     if (!o.limiter.hit(`login:ip:${ip(c)}`, ...LIMITS.login)) {
@@ -133,7 +131,7 @@ export function loginRoutes(app: Hono<AppEnv>, f: Flow): void {
     if (!(await mayTry(c, account))) return f.loginPage(c, t, client, { error: m.tooManyAttempts }, 429);
     let recordId: string;
     try {
-      if (!col || !f.otpOn(col)) throw new Error("no codes");
+      if (!col || !otpEnabled(col)) throw new Error("no codes");
       recordId = (await o.http.s.verifyOtp(o.db, col.slug, otpId, form.get("code") ?? "")).id;
     } catch {
       failed(c, account);
@@ -141,9 +139,7 @@ export function loginRoutes(app: Hono<AppEnv>, f: Flow): void {
     }
     const cred = o.http.s.credentials(o.db, col.slug, { id: recordId });
     if (!cred) return f.loginPage(c, t, client, { error: m.invalidCode }, 400);
-    await startSession(o, c, iss, col.slug, cred.id, cred.tokenKey);
-    loginAlert(c, o.http, col, cred.id);
-    return f.resume(c, t);
+    return signedIn(c, p, col, cred);
   });
 
   /**
@@ -158,7 +154,7 @@ export function loginRoutes(app: Hono<AppEnv>, f: Flow): void {
       return json({ error: "slow_down", error_description: "Too many requests." }, 429);
     }
     const user = c.get("user");
-    if (!user || !o.collections().some((col) => col.slug === user.collection)) {
+    if (!user || o.authCollection()?.slug !== user.collection) {
       return json({ error: "invalid_token", error_description: "Sign in with an account that may authorize." }, 401);
     }
     let txn: string | null = null;
