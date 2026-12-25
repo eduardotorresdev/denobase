@@ -1,9 +1,8 @@
 import type { Context, Hono } from "hono";
 import type { AppEnv, Ctx } from "./app.ts";
 import { badRequest, notFound } from "../core/errors.ts";
-import { getCollection } from "../core/registry.ts";
 import { exportCollection, scaffolds } from "../collections/export.ts";
-import { superuser } from "./guards.ts";
+import { findCollection, superuser } from "./guards.ts";
 import { collectionValidationError, fieldsOptionsErrors, importValidationError } from "../core/field_options.ts";
 
 type Ctx2 = Context<AppEnv>;
@@ -37,12 +36,8 @@ export function collectionRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     });
   });
   app.get("/api/collections/:c", superuser, (c) => {
-    let col;
-    try {
-      col = getCollection(c.req.param("c"), ctx.collections);
-    } catch {
-      throw notFound();
-    }
+    const col = findCollection(ctx, c.req.param("c"));
+    if (!col) throw notFound();
     return c.json(exportCollection(col, ctx.collections));
   });
 

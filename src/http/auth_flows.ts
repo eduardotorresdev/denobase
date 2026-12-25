@@ -3,7 +3,6 @@ import { z } from "zod";
 import type { AppEnv, Ctx } from "./app.ts";
 import type { CollectionConfig } from "../core/types.ts";
 import { badRequest, type FieldError, forbidden, notFound, unauthorized } from "../core/errors.ts";
-import { getCollection } from "../core/registry.ts";
 import { quoteIdent, tableName } from "../schema/mod.ts";
 import { MIN_PASSWORD } from "../engine/auth.ts";
 import { signToken, tokenClaims, type TokenType, type VerifiedToken, verifyToken } from "../auth/jwt.ts";
@@ -12,7 +11,7 @@ import { sendInBackground } from "../auth/mailer.ts";
 import { LEVEL } from "../logs/mod.ts";
 import { verifyPassword } from "../auth/password.ts";
 import { ownRecord } from "./routes.ts";
-import { requireSuperuser } from "./guards.ts";
+import { findCollection, requireSuperuser } from "./guards.ts";
 import { notEmail, required, str, validate } from "./form.ts";
 
 /**
@@ -64,10 +63,7 @@ export function authFlowRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
   const throttled = (key: string) => (sentAt.get(key) ?? 0) > Date.now();
 
   function authCol(c: Context<AppEnv>): CollectionConfig {
-    let col: CollectionConfig | undefined;
-    try {
-      col = getCollection(c.req.param("c") ?? "", ctx.collections);
-    } catch { /* 404 below */ }
+    const col = findCollection(ctx, c.req.param("c") ?? "");
     if (!col?.auth) throw notFound("Missing or invalid auth collection context.");
     return col;
   }
