@@ -5,7 +5,8 @@
  * library's order: a parent matches first and its children refine it; nothing matching falls back to text/plain when
  * the bytes are text, else application/octet-stream.
  */
-import { ascii, concat, indexOf, u16le, u32be, u32le } from "./bytes.ts";
+import { decodeHex } from "@std/encoding/hex";
+import { ascii, concat, indexOf, u16le, u32le } from "./bytes.ts";
 
 /** mimetype's default read limit: only this many leading bytes are inspected. */
 export const READ_LIMIT = 3072;
@@ -35,7 +36,10 @@ interface Node {
   children?: Node[];
 }
 
-const bytesOf = (s: string) => Uint8Array.from(s, (c) => c.charCodeAt(0));
+/** A signature: text (one char per byte), or the bytes themselves. */
+type Sig = string | number[] | Uint8Array;
+
+const bytesOf = (s: Sig) => typeof s === "string" ? Uint8Array.from(s, (c) => c.charCodeAt(0)) : Uint8Array.from(s);
 
 function startsWith(raw: Uint8Array, sig: Uint8Array, offset = 0): boolean {
   if (raw.length < offset + sig.length) return false;
@@ -43,15 +47,14 @@ function startsWith(raw: Uint8Array, sig: Uint8Array, offset = 0): boolean {
   return true;
 }
 
-const prefix = (...sigs: (string | number[])[]): Matcher => {
-  const bytes = sigs.map((s) => (typeof s === "string" ? bytesOf(s) : Uint8Array.from(s)));
-  return (raw) => bytes.some((b) => startsWith(raw, b));
+/** One of sigs at that offset. */
+const at = (offset: number, ...sigs: Sig[]): Matcher => {
+  const bytes = sigs.map(bytesOf);
+  return (raw) => bytes.some((b) => startsWith(raw, b, offset));
 };
-
-const offset = (sig: string | number[], at: number): Matcher => {
-  const b = typeof sig === "string" ? bytesOf(sig) : Uint8Array.from(sig);
-  return (raw) => startsWith(raw, b, at);
-};
+const prefix = (...sigs: Sig[]) => at(0, ...sigs);
+const any = (...ms: Matcher[]): Matcher => (raw, limit) => ms.some((m) => m(raw, limit));
+const all = (...ms: Matcher[]): Matcher => (raw, limit) => ms.every((m) => m(raw, limit));
 
 // --- zip and its children --------------------------------------------------------------------------------------
 
@@ -80,84 +83,52 @@ const ooxml = (dir: string): Matcher => (raw) => {
 };
 
 /** ODF and EPUB: an uncompressed "mimetype" entry first, its contents the type. */
-const zipMimetype = (mime: string): Matcher => offset(`mimetype${mime}`, 30);
+const zipMimetype = (mime: string): Matcher => at(30, `mimetype${mime}`);
 
 const jar: Matcher = (raw) => zipEntries(raw).some((n) => n === "META-INF/MANIFEST.MF" || n === "META-INF/");
 
 // --- ole and its children --------------------------------------------------------------------------------------
 
 /** The CLSID of the root directory entry, when it falls within the read bytes. */
-const oleClsid = (clsid: number[]): Matcher => (raw) => {
-  if (raw.length < 52) return false;
-  const sectorLength = 1 << u16le(raw, 30);
-  const firstSecId = u32le(raw, 48);
-  const at = sectorLength * (1 + firstSecId) + 80;
-  return startsWith(raw, Uint8Array.from(clsid), at);
+const clsid = (...ids: string[]): Matcher => {
+  const guids = ids.map(decodeHex);
+  return (raw) => {
+    if (raw.length < 52) return false;
+    const sectorLength = 1 << u16le(raw, 30);
+    const root = sectorLength * (1 + u32le(raw, 48)) + 80;
+    return guids.some((id) => startsWith(raw, id, root));
+  };
 };
-
-const ole = (clsids: number[][], sigs: [number[], number][] = []): Matcher => (raw) =>
-  clsids.some((c) => oleClsid(c)(raw, READ_LIMIT)) || sigs.some(([s, at]) => startsWith(raw, Uint8Array.from(s), at));
 
 // --- images ----------------------------------------------------------------------------------------------------
 
-const jpeg = prefix([0xff, 0xd8, 0xff]);
-const png = prefix([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-const apng: Matcher = (raw) => startsWith(raw, bytesOf("acTL"), 37);
-const gif = prefix("GIF87a", "GIF89a");
-const webp: Matcher = (raw) => startsWith(raw, bytesOf("RIFF")) && startsWith(raw, bytesOf("WEBP"), 8);
 const bmp: Matcher = (raw) => {
   if (raw.length < 18 || !startsWith(raw, bytesOf("BM"))) return false;
   // The DIB header size must be one of the known versions, as mimetype checks.
-  const dib = u32le(raw, 14);
-  return [12, 40, 52, 56, 64, 108, 124].includes(dib);
+  return [12, 40, 52, 56, 64, 108, 124].includes(u32le(raw, 14));
 };
-const tiff = prefix([0x49, 0x49, 0x2a, 0x00], [0x4d, 0x4d, 0x00, 0x2a]);
-const ico = prefix([0x00, 0x00, 0x01, 0x00], [0x00, 0x00, 0x02, 0x00]);
-const psd = prefix("8BPS");
 
-/** ISO-BMFF: "ftyp" at 4, then the major brand and the compatible brands. */
-function ftypBrands(raw: Uint8Array): string[] {
-  if (raw.length < 12 || !startsWith(raw, bytesOf("ftyp"), 4)) return [];
-  const size = Math.min(u32be(raw, 0), raw.length);
-  const brands = [ascii(raw, 8, 4)];
-  for (let i = 16; i + 4 <= size; i += 4) brands.push(ascii(raw, i, 4));
-  return brands;
-}
-const ftyp = (...want: string[]): Matcher => (raw) => {
-  const b = ftypBrands(raw);
-  return b.length > 0 && want.includes(b[0]);
+/** ISO-BMFF: a box of one of these types at 4, long enough to carry a brand. */
+const box = (...types: string[]): Matcher => {
+  const type = at(4, ...types);
+  return (raw, limit) => raw.length >= 12 && type(raw, limit);
 };
-const anyFtyp: Matcher = (raw) => ftypBrands(raw).length > 0;
+/** A file whose major brand is one of these. */
+const ftyp = (...brands: string[]): Matcher => all(box("ftyp"), at(8, ...brands));
 
 // --- audio and video -------------------------------------------------------------------------------------------
 
-const mp3: Matcher = (raw) => {
-  if (startsWith(raw, bytesOf("ID3"))) return true;
-  if (raw.length < 2) return false;
-  const v = ((raw[0] << 8) | raw[1]) & 0xfffe;
-  // MPEG-1, -2 and -2.5 layer III frame syncs.
-  return v === 0xfffa || v === 0xfff2 || v === 0xffe2;
-};
-const aac = prefix([0xff, 0xf1], [0xff, 0xf9]);
-const riff = (form: string): Matcher => (raw) => startsWith(raw, bytesOf("RIFF")) && startsWith(raw, bytesOf(form), 8);
-const aiff: Matcher = (raw) => startsWith(raw, bytesOf("FORM")) && startsWith(raw, bytesOf("AIFF"), 8);
+/** ID3, or an MPEG-1, -2 or -2.5 layer III frame sync. */
+const mp3 = prefix("ID3", [0xff, 0xfa], [0xff, 0xfb], [0xff, 0xf2], [0xff, 0xf3], [0xff, 0xe2], [0xff, 0xe3]);
+const riff = (form: string) => all(prefix("RIFF"), at(8, form));
 const ebml = (doctype: string): Matcher => (raw) => {
   if (!startsWith(raw, Uint8Array.from([0x1a, 0x45, 0xdf, 0xa3]))) return false;
   // DocType element (0x4282) followed by its size and value.
   const i = indexOf(raw.subarray(0, 4096), Uint8Array.from([0x42, 0x82]));
   if (i === -1 || i + 3 > raw.length) return false;
-  const n = raw[i + 2] & 0x7f;
-  return ascii(raw, i + 3, n) === doctype;
+  return ascii(raw, i + 3, raw[i + 2] & 0x7f) === doctype;
 };
-const mpegPS = prefix([0x00, 0x00, 0x01, 0xba], [0x00, 0x00, 0x01, 0xb3]);
-const flv = prefix([0x46, 0x4c, 0x56, 0x01]);
-const asf = prefix([0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c]);
-const quicktime: Matcher = (raw) => {
-  if (ftypBrands(raw)[0] === "qt  ") return true;
-  if (raw.length < 12) return false;
-  const atom = ascii(raw, 4, 4);
-  return ["moov", "mdat", "free", "wide", "skip", "pnot"].includes(atom);
-};
+const quicktime = any(ftyp("qt  "), box("moov", "mdat", "free", "wide", "skip", "pnot"));
 
 // --- text and its children -------------------------------------------------------------------------------------
 
@@ -435,19 +406,6 @@ const zipChildren: Node[] = [
   { mime: "application/jar", ext: ".jar", aliases: ["application/java-archive"], match: jar },
 ];
 
-const WORD_CLSIDS = [
-  [0x06, 0x09, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
-  [0x00, 0x09, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
-];
-const EXCEL_CLSIDS = [
-  [0x10, 0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
-  [0x20, 0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
-];
-const PPT_CLSIDS = [
-  [0x10, 0x8d, 0x81, 0x64, 0x9b, 0x4f, 0xcf, 0x11, 0x86, 0xea, 0x00, 0xaa, 0x00, 0xb9, 0x29, 0xe8],
-  [0x70, 0xae, 0x7b, 0xea, 0x3b, 0xfb, 0xcd, 0x11, 0xa9, 0x03, 0x00, 0xaa, 0x00, 0x51, 0x0e, 0xa3],
-];
-
 const textChildren: Node[] = [
   { mime: "text/html; charset=utf-8", ext: ".html", match: html },
   { mime: "image/svg+xml", ext: ".svg", match: svg },
@@ -481,64 +439,57 @@ const ROOT: Node[] = [
     ext: "",
     match: prefix([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]),
     children: [
-      { mime: "application/msword", ext: ".doc", aliases: ["application/vnd.ms-word"], match: ole(WORD_CLSIDS) },
+      {
+        mime: "application/msword",
+        ext: ".doc",
+        aliases: ["application/vnd.ms-word"],
+        match: clsid("0609020000000000c000000000000046", "0009020000000000c000000000000046"),
+      },
       {
         mime: "application/vnd.ms-excel",
         ext: ".xls",
         aliases: ["application/msexcel"],
-        match: ole(EXCEL_CLSIDS, [
-          [[0x09, 0x08, 0x10, 0x00, 0x00, 0x06, 0x05, 0x00], 512],
-          [[0xfd, 0xff, 0xff, 0xff, 0x10], 512],
-          [[0xfd, 0xff, 0xff, 0xff, 0x1f], 512],
-          [[0xfd, 0xff, 0xff, 0xff, 0x22], 512],
-          [[0xfd, 0xff, 0xff, 0xff, 0x23], 512],
-          [[0xfd, 0xff, 0xff, 0xff, 0x28], 512],
-          [[0xfd, 0xff, 0xff, 0xff, 0x29], 512],
-        ]),
+        match: any(
+          clsid("1008020000000000c000000000000046", "2008020000000000c000000000000046"),
+          at(512, [0x09, 0x08, 0x10, 0x00, 0x00, 0x06, 0x05, 0x00]),
+          all(at(512, [0xfd, 0xff, 0xff, 0xff]), at(516, [0x10], [0x1f], [0x22], [0x23], [0x28], [0x29])),
+        ),
       },
       {
         mime: "application/vnd.ms-powerpoint",
         ext: ".ppt",
         aliases: ["application/mspowerpoint"],
-        match: ole(PPT_CLSIDS, [
-          [[0xa0, 0x46, 0x1d, 0xf0], 512],
-          [[0x00, 0x6e, 0x1e, 0xf0], 512],
-          [[0x0f, 0x00, 0xe8, 0x03], 512],
-        ]),
+        match: any(
+          clsid("108d81649b4fcf1186ea00aa00b929e8", "70ae7bea3bfbcd11a90300aa00510ea3"),
+          at(512, [0xa0, 0x46, 0x1d, 0xf0], [0x00, 0x6e, 0x1e, 0xf0], [0x0f, 0x00, 0xe8, 0x03]),
+        ),
       },
     ],
   },
   { mime: "application/postscript", ext: ".ps", match: prefix("%!PS-Adobe-") },
-  { mime: "image/vnd.adobe.photoshop", ext: ".psd", aliases: ["image/x-psd", "application/photoshop"], match: psd },
+  {
+    mime: "image/vnd.adobe.photoshop",
+    ext: ".psd",
+    aliases: ["image/x-psd", "application/photoshop"],
+    match: prefix("8BPS"),
+  },
   {
     mime: "application/ogg",
     ext: ".ogg",
     aliases: ["application/x-ogg"],
     match: prefix("OggS"),
     children: [
-      {
-        mime: "audio/ogg",
-        ext: ".oga",
-        match: (raw) =>
-          startsWith(raw, bytesOf("\x7fFLAC"), 28) || startsWith(raw, bytesOf("\x01vorbis"), 28) ||
-          startsWith(raw, bytesOf("OpusHead"), 28) || startsWith(raw, bytesOf("Speex   "), 28),
-      },
-      {
-        mime: "video/ogg",
-        ext: ".ogv",
-        match: (raw) =>
-          startsWith(raw, bytesOf("\x80theora"), 28) || startsWith(raw, bytesOf("fishead\0"), 28) ||
-          startsWith(raw, bytesOf("\x01video\0\0\0"), 28),
-      },
+      { mime: "audio/ogg", ext: ".oga", match: at(28, "\x7fFLAC", "\x01vorbis", "OpusHead", "Speex   ") },
+      { mime: "video/ogg", ext: ".ogv", match: at(28, "\x80theora", "fishead\0", "\x01video\0\0\0") },
     ],
   },
   {
     mime: "image/png",
     ext: ".png",
-    match: png,
-    children: [{ mime: "image/vnd.mozilla.apng", ext: ".png", match: apng }],
+    match: prefix([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    children: [{ mime: "image/vnd.mozilla.apng", ext: ".png", match: at(37, "acTL") }],
   },
-  { mime: "image/jpeg", ext: ".jpg", match: jpeg },
+  { mime: "image/jpeg", ext: ".jpg", match: prefix([0xff, 0xd8, 0xff]) },
   {
     mime: "image/jxl",
     ext: ".jxl",
@@ -547,13 +498,13 @@ const ROOT: Node[] = [
   {
     mime: "image/jp2",
     ext: ".jp2",
-    match: (raw) => startsWith(raw, bytesOf("\0\0\0\x0cjP  \r\n\x87\n")) && startsWith(raw, bytesOf("jp2 "), 20),
+    match: all(prefix("\0\0\0\x0cjP  \r\n\x87\n"), at(20, "jp2 ")),
   },
-  { mime: "image/gif", ext: ".gif", match: gif },
-  { mime: "image/webp", ext: ".webp", match: webp },
-  { mime: "image/tiff", ext: ".tiff", match: tiff },
+  { mime: "image/gif", ext: ".gif", match: prefix("GIF87a", "GIF89a") },
+  { mime: "image/webp", ext: ".webp", match: riff("WEBP") },
+  { mime: "image/tiff", ext: ".tiff", match: prefix([0x49, 0x49, 0x2a, 0x00], [0x4d, 0x4d, 0x00, 0x2a]) },
   { mime: "image/bmp", ext: ".bmp", aliases: ["image/x-bmp", "image/x-ms-bmp"], match: bmp },
-  { mime: "image/x-icon", ext: ".ico", match: ico },
+  { mime: "image/x-icon", ext: ".ico", match: prefix([0x00, 0x00, 0x01, 0x00], [0x00, 0x00, 0x02, 0x00]) },
   { mime: "image/x-icns", ext: ".icns", match: prefix("icns") },
   {
     mime: "audio/mpeg",
@@ -567,9 +518,9 @@ const ROOT: Node[] = [
   { mime: "audio/musepack", ext: ".mpc", match: prefix("MPCK") },
   { mime: "audio/amr", ext: ".amr", aliases: ["audio/amr-nb"], match: prefix("#!AMR") },
   { mime: "audio/wav", ext: ".wav", aliases: ["audio/x-wav", "audio/vnd.wave", "audio/wave"], match: riff("WAVE") },
-  { mime: "audio/aiff", ext: ".aiff", aliases: ["audio/x-aiff"], match: aiff },
+  { mime: "audio/aiff", ext: ".aiff", aliases: ["audio/x-aiff"], match: all(prefix("FORM"), at(8, "AIFF")) },
   { mime: "audio/basic", ext: ".au", match: prefix(".snd") },
-  { mime: "video/mpeg", ext: ".mpeg", match: mpegPS },
+  { mime: "video/mpeg", ext: ".mpeg", match: prefix([0x00, 0x00, 0x01, 0xba], [0x00, 0x00, 0x01, 0xb3]) },
   { mime: "video/quicktime", ext: ".mov", match: quicktime },
   { mime: "image/avif", ext: ".avif", match: ftyp("avif", "avis") },
   {
@@ -590,13 +541,18 @@ const ROOT: Node[] = [
   { mime: "image/heic-sequence", ext: ".heic", match: ftyp("hevc", "hevx") },
   { mime: "image/heif", ext: ".heif", match: ftyp("mif1", "heim", "heis", "avic") },
   { mime: "image/heif-sequence", ext: ".heif", match: ftyp("msf1", "hevm", "hevs", "avcs") },
-  { mime: "video/mp4", ext: ".mp4", match: anyFtyp },
+  { mime: "video/mp4", ext: ".mp4", match: box("ftyp") },
   { mime: "video/webm", ext: ".webm", aliases: ["audio/webm"], match: ebml("webm") },
   { mime: "video/x-matroska", ext: ".mkv", match: ebml("matroska") },
   { mime: "video/x-msvideo", ext: ".avi", aliases: ["video/avi", "video/msvideo"], match: riff("AVI LIST") },
-  { mime: "video/x-flv", ext: ".flv", match: flv },
-  { mime: "video/x-ms-asf", ext: ".asf", aliases: ["video/asf", "video/x-ms-wmv"], match: asf },
-  { mime: "audio/aac", ext: ".aac", match: aac },
+  { mime: "video/x-flv", ext: ".flv", match: prefix([0x46, 0x4c, 0x56, 0x01]) },
+  {
+    mime: "video/x-ms-asf",
+    ext: ".asf",
+    aliases: ["video/asf", "video/x-ms-wmv"],
+    match: prefix(decodeHex("3026b2758e66cf11a6d900aa0062ce6c")),
+  },
+  { mime: "audio/aac", ext: ".aac", match: prefix([0xff, 0xf1], [0xff, 0xf9]) },
   {
     mime: "application/gzip",
     ext: ".gz",
@@ -619,7 +575,7 @@ const ROOT: Node[] = [
     aliases: ["application/x-rar"],
     match: prefix("Rar!\x1a\x07\x00", "Rar!\x1a\x07\x01\x00"),
   },
-  { mime: "application/x-tar", ext: ".tar", match: offset("ustar", 257) },
+  { mime: "application/x-tar", ext: ".tar", match: at(257, "ustar") },
   {
     mime: "font/ttf",
     ext: ".ttf",
