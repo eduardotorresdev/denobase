@@ -1,5 +1,6 @@
 import { fieldErrors } from "../pb.js";
 import { confirm, copyButton, field, jsonView, modal, page, toast, toastError } from "../ui.js";
+import { pad } from "../time.js";
 import { groupFields, resolveCollection, typeBadge } from "./records/shared.js";
 
 const SKIP = new Set(["autodate"]);
@@ -375,10 +376,9 @@ function initial(f, v, isNew) {
     if (!v) return "";
     const d = new Date(String(v).replace(" ", "T"));
     if (isNaN(d)) return "";
-    const p = (n) => String(n).padStart(2, "0");
-    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${
-      p(d.getSeconds())
-    }`;
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${
+      pad(d.getMinutes())
+    }:${pad(d.getSeconds())}`;
   }
   if (Array.isArray(v)) return v.join(",");
   return v == null ? "" : String(v);

@@ -2,8 +2,7 @@ import { humanizeCron, lastRun, nextRun } from "../cron.js";
 import { badge, empty, formatDate, loaded, loadInto, page, table, toastError } from "../ui.js";
 import { healthAlarms, jobsTable, openJob, statusKind } from "./queue.js";
 import { alarms, timeCell, tzTip } from "../alerts.js";
-
-const pad = (n) => String(n).padStart(2, "0");
+import { pad } from "../time.js";
 
 /** "in 2h 05m" / "in 3d" relative text. */
 function relative(date, now = Date.now()) {

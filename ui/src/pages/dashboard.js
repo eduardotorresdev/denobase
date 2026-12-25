@@ -2,7 +2,7 @@
 // day's traffic against the day before, where the time goes, and the jobs that fail silently. Every card loads on
 // its own from its own endpoint, so a slow one never holds the page; all of them read server-side rollups.
 
-import { appTimeZone, formatDateTime, formatTime, offsetLabel, toDate, wallClock } from "../time.js";
+import { appTimeZone, formatDateTime, formatTime, offsetLabel, pad, toDate, wallClock } from "../time.js";
 import { humanizeCron, nextRun } from "../cron.js";
 import { errorState, formatBytes, loading, onUnmount, page, pbDate } from "../ui.js";
 
@@ -18,7 +18,7 @@ function fmtMs(v) {
   if (v < 1000) return `${v.toFixed(v < 10 ? 1 : 0)}ms`;
   if (v < 60_000) return `${(v / 1000).toFixed(v < 10_000 ? 2 : 1)}s`;
   const s = Math.round(v / 1000);
-  return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+  return `${Math.floor(s / 60)}m ${pad(s % 60)}s`;
 }
 
 const fmtInt = (n) => (n == null ? "–" : Math.round(n).toLocaleString("en-US"));
@@ -349,9 +349,7 @@ function requestsSvg(rows, W, H) {
     const x = PL + i * bw + bw * 0.16, w = bw * 0.68;
     const hh = wallClock(toDate(r.date)).hour;
     if (hh % every === 0) {
-      g += `<text x="${PL + i * bw + bw / 2}" y="${H - 5}" text-anchor="middle">${
-        String(hh).padStart(2, "0")
-      }:00</text>`;
+      g += `<text x="${PL + i * bw + bw / 2}" y="${H - 5}" text-anchor="middle">${pad(hh)}:00</text>`;
     }
     // The last bar is the hour in progress: drawn lighter and hatched, "so far" in its tooltip, so it never reads as
     // a drop in traffic.
