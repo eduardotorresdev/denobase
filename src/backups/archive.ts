@@ -1,7 +1,7 @@
 import { SOCKET_PREFIX } from "../services/socket.ts";
 import { backup, type DatabaseSync } from "node:sqlite";
 import { Inflate, zipSync } from "fflate";
-import { crc32 } from "./crc32.ts";
+import { crc32 } from "node:zlib";
 
 /** The zip a backup is: data.db and auxiliary.db snapshots plus the rest of pb_data, as PB lays it out. */
 
@@ -68,7 +68,7 @@ async function writeEntry(f: Deno.FsFile, e: Entry, start: number, path: string,
     let written = 0, crc = 0;
     let ready: Uint8Array[] = [];
     const sink = (chunk: Uint8Array) => {
-      crc = crc32(crc, chunk);
+      crc = crc32(chunk, crc);
       written += chunk.byteLength;
       ready.push(chunk);
     };

@@ -2,7 +2,7 @@ import { TRASH_DIR } from "../restore.ts";
 import { tuneConnection } from "../../core/db.ts";
 import { backup, DatabaseSync } from "node:sqlite";
 import { type AsyncFlateStreamHandler, Zip, type ZipInputFile } from "fflate";
-import { crc32 } from "../crc32.ts";
+import { crc32 } from "node:zlib";
 import { excluded } from "../archive.ts";
 import { pruneBackups, writeBackup } from "../store.ts";
 import { storageFromSettings } from "../../files/current.ts";
@@ -158,7 +158,7 @@ export function zipStream(files: [string, string][], counter: { bytes: number })
           const n = await src.read(buf);
           if (n === null) break;
           const chunk = buf.slice(0, n);
-          entry.crc = crc32(entry.crc, chunk);
+          entry.crc = crc32(chunk, entry.crc);
           entry.size += n;
           await writer.write(chunk);
           yield* drain();
