@@ -2,9 +2,13 @@ import type { CollectionConfig, Doc, Field, Req } from "../core/types.ts";
 import { collectionId, getCollection } from "../core/registry.ts";
 import { allFields, SECRET_FIELDS } from "./fields.ts";
 import { bypass } from "./access.ts";
+import type { FindArgs } from "./args.ts";
 import { find, findById } from "./read.ts";
 
 /** The read pipeline a record goes through before leaving: hooks, field access, hidden/email strip, expand, fields. */
+
+/** What every read and write takes about the record it gives back. */
+export type PresentArgs = Pick<FindArgs, "req" | "overrideAccess" | "showHidden" | "expand" | "fields">;
 
 /**
  * Read pipeline: beforeRead, field afterRead (fills virtuals), afterRead, then field read access and hidden strip.
@@ -12,15 +16,16 @@ import { find, findById } from "./read.ts";
  * sorted output object is built; hidden and email strips skip keys instead of deleting them.
  */
 export async function present(
-  req: Req,
   c: CollectionConfig,
   raw: Doc,
-  opts: { override?: boolean; showHidden?: boolean; expand?: string; fields?: string; memo?: ExpandMemo },
+  opts: PresentArgs,
+  memo?: ExpandMemo,
 ): Promise<Doc> {
+  const { req } = opts;
   const fields = allFields(c);
   const before = c.hooks?.beforeRead;
   const after = c.hooks?.afterRead;
-  const checkAccess = !bypass(req, opts.override);
+  const checkAccess = !bypass(req, opts.overrideAccess);
   let slow = !!before?.length || !!after?.length;
   for (let i = 0; !slow && i < fields.length; i++) {
     const f = fields[i];
@@ -53,7 +58,7 @@ export async function present(
     if (!(await emailVisible(req, c, doc.id, visibility))) (dropped ??= []).push("email");
   }
   const out = sortedRecord(c, doc, dropped);
-  if (opts.expand) await expandDoc(req, c, out, opts.expand, opts.memo);
+  if (opts.expand) await expandDoc(req, c, out, opts.expand, memo);
   // expand (asked for or set by a hook) and fields reshape the record: re-sort, as PB serializes maps.
   return opts.expand || opts.fields || "expand" in out
     ? sortKeys(opts.fields ? pickFields(out, opts.fields) : out)

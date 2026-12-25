@@ -35,7 +35,7 @@ async function createRecord(a: WriteArgs): Promise<Doc> {
   return await writeTx(req.db, async () => {
     const manage = !!c.auth && await canManage(c, { req, user: req.user, data: a.data }, a.overrideAccess);
     const input = applyModifiers(c, await authInput(c, a.data, "create", !!a.overrideAccess, undefined, manage));
-    let data = withDefaults(c, known(c, input));
+    const data = withDefaults(c, known(c, input));
     if (!bypass(req, a.overrideAccess)) {
       // A Where makes no sense for a row that does not exist yet, so only true allows.
       const r = await access(c, "create", { req, user: req.user, data });
@@ -43,31 +43,9 @@ async function createRecord(a: WriteArgs): Promise<Doc> {
       // PB answers a create rule that evaluates false with this 400, never 403.
       if (r !== true) throw badRequest("Failed to create record.");
     }
-    await runFieldHooks(req, c, "beforeValidate", data, "create");
-    data = known(c, await runCollHooks(req, c, "beforeValidate", data, "create"));
-    const id = recordId(req, c, a.data.id, a.overrideAccess);
-    const errs = {};
-    const files = await prepareFiles(c, data, undefined, errs);
-    validate(c, data, "create", errs);
-    checkDb(req, c, data, "create", id);
-    await runFieldHooks(req, c, "beforeChange", data, "create");
-    data = known(c, await runCollHooks(req, c, "beforeChange", data, "create"));
-    // PB's FileField uploads before the row is written and deletes the new files if the save or commit fails.
-    await storeFiles(req, c, id, files);
-    let doc = sql.insert(req.db, c, id, data);
-    const after = c.hooks?.afterChange ?? [];
-    doc = await traceHook(c, "afterChange", after.length, async () => {
-      for (const h of after) doc = (await h({ req, collection: c, operation: "create", data, doc })) ?? doc;
-      return doc;
-    });
-    await afterChangeMany(req, c, "create", [{ data, doc }]);
-    notifyChanged({ db: req.db, collection: c, id, action: "create" });
-    return present(req, c, doc, {
-      override: a.overrideAccess,
-      showHidden: a.showHidden,
-      expand: a.expand,
-      fields: a.fields,
-    });
+    // The id comes after the first hooks, which may still refuse the record.
+    const doc = await save(req, c, data, () => recordId(req, c, a.data.id, a.overrideAccess));
+    return present(c, doc, a);
   });
 }
 
@@ -82,13 +60,7 @@ async function updateRecord(a: WriteArgs & { id: string }): Promise<Doc> {
   const req = a.req;
   return await writeTx(req.db, async () => {
     const original = await guarded(req, c, "update", a.id, a.overrideAccess, known(c, a.data));
-    const doc = await applyUpdate(c, req, a, original);
-    return present(req, c, doc, {
-      override: a.overrideAccess,
-      showHidden: a.showHidden,
-      expand: a.expand,
-      fields: a.fields,
-    });
+    return present(c, await applyUpdate(c, req, a, original), a);
   });
 }
 
@@ -105,25 +77,41 @@ async function applyUpdate(c: CollectionConfig, req: Req, a: WriteArgs & { id: s
       if (!(await f.access.update({ req, user: req.user, id: a.id, data, doc: original }))) delete data[f.name];
     }
   }
-  await runFieldHooks(req, c, "beforeValidate", data, "update", original);
-  data = known(c, await runCollHooks(req, c, "beforeValidate", data, "update", original));
+  return await save(req, c, data, () => a.id, original);
+}
+
+/**
+ * What create and update share once data is known and allowed: before hooks, validation, files, the write (an update
+ * when there is an original), after hooks and realtime.
+ */
+async function save(
+  req: Req,
+  c: CollectionConfig,
+  data: Record<string, unknown>,
+  idOf: () => string,
+  originalDoc?: Doc,
+): Promise<Doc> {
+  const operation = originalDoc ? "update" : "create";
+  const before = async (phase: "beforeValidate" | "beforeChange") => {
+    await runFieldHooks(req, c, phase, data, operation, originalDoc);
+    data = known(c, await runCollHooks(req, c, phase, data, operation, originalDoc));
+  };
+  await before("beforeValidate");
+  const id = idOf();
   const errs = {};
-  const files = await prepareFiles(c, data, original, errs);
-  validate(c, { ...original, ...data }, "update", errs);
-  checkDb(req, c, data, "update", a.id);
-  await runFieldHooks(req, c, "beforeChange", data, "update", original);
-  data = known(c, await runCollHooks(req, c, "beforeChange", data, "update", original));
-  await storeFiles(req, c, a.id, files);
-  let doc = sql.update(req.db, c, a.id, data)!;
+  const files = await prepareFiles(c, data, originalDoc, errs);
+  validate(c, { ...originalDoc, ...data }, operation, errs);
+  checkDb(req, c, data, operation, id);
+  await before("beforeChange");
+  // PB's FileField uploads before the row is written and deletes the new files if the save or commit fails.
+  await storeFiles(req, c, id, files);
+  let doc = originalDoc ? sql.update(req.db, c, id, data)! : sql.insert(req.db, c, id, data);
   const after = c.hooks?.afterChange ?? [];
-  doc = await traceHook(c, "afterChange", after.length, async () => {
-    for (const h of after) {
-      doc = (await h({ req, collection: c, operation: "update", data, originalDoc: original, doc })) ?? doc;
-    }
-    return doc;
+  await traceHook(c, "afterChange", after.length, async () => {
+    for (const h of after) doc = (await h({ req, collection: c, operation, data, originalDoc, doc })) ?? doc;
   });
-  await afterChangeMany(req, c, "update", [{ data, originalDoc: original, doc }]);
-  notifyChanged({ db: req.db, collection: c, id: a.id, action: "update" });
+  await afterChangeMany(req, c, operation, [{ data, originalDoc, doc }]);
+  notifyChanged({ db: req.db, collection: c, id, action: operation });
   return doc;
 }
 

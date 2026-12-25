@@ -1,10 +1,9 @@
-import { type Doc, LOCKED, type Where } from "../core/types.ts";
-import { notFound } from "../core/errors.ts";
+import type { CollectionConfig, Doc } from "../core/types.ts";
 import { andWhere, parsePbSort } from "../query/mod.ts";
 import * as sql from "../store/sqlite.ts";
-import { access, bypass, coll, loadRaw, locked, NOTHING, readWhere } from "./access.ts";
+import { bypass, coll, guarded, readWhere } from "./access.ts";
 import type { ByIdArgs, FindArgs, ListResult, QueryArgs } from "./args.ts";
-import { present } from "./present.ts";
+import { type ExpandMemo, present, type PresentArgs } from "./present.ts";
 import { traced } from "../telemetry/instrument/child.ts";
 import { checkRuleFields, compileRead, requestInfo, sortFields } from "./request.ts";
 
@@ -17,14 +16,8 @@ export function find(a: FindArgs): Promise<ListResult> {
 
 async function list(a: FindArgs): Promise<ListResult> {
   const c = coll(a.collection);
-  let accessWhere: Where | undefined;
-  if (!bypass(a.req, a.overrideAccess)) {
-    const r = await access(c, "read", { req: a.req, user: a.req.user });
-    // PB: a nil ListRule is 403; a rule that matches nothing is just an empty page.
-    if (r === LOCKED) throw locked();
-    if (r === false) accessWhere = NOTHING;
-    else if (r !== true) accessWhere = r;
-  }
+  // PB: a nil ListRule is 403; a rule that matches nothing is just an empty page.
+  const accessWhere = await readWhere(a.req, c, a.overrideAccess);
   const info = requestInfo(a);
   checkRuleFields(a.req, info, a.overrideAccess);
   // PB's realtime filter resolver never allows hidden fields, not even for superusers.
@@ -36,15 +29,7 @@ async function list(a: FindArgs): Promise<ListResult> {
   const page = Math.max(1, Math.trunc(a.page ?? 1));
   const totalItems = a.skipTotal ? -1 : sql.count(a.req.db, c, where, pb);
   const raws = sql.findMany(a.req.db, c, { where, limit: perPage, offset: (page - 1) * perPage }, pb);
-  const opts = {
-    override: a.overrideAccess,
-    showHidden: a.showHidden,
-    expand: a.expand,
-    fields: a.fields,
-    memo: new Map(),
-  };
-  const items: Doc[] = [];
-  for (const raw of raws) items.push(await present(a.req, c, raw, opts));
+  const items = await presentAll(c, raws, a);
   const totalPages = a.skipTotal ? -1 : Math.ceil(totalItems / perPage);
   return { page, perPage, totalItems, totalPages, items };
 }
@@ -57,9 +42,13 @@ export async function query(a: QueryArgs): Promise<Doc[]> {
   // Sorting goes through the PB compiler so relation paths join like PB sort does.
   const pb = await compileRead(a.req, c, { sort: sortFields(q) }, null, bypass(a.req, a.overrideAccess));
   const raws = sql.findMany(a.req.db, c, { ...q, where }, pb);
-  const opts = { override: a.overrideAccess, showHidden: a.showHidden, expand: a.expand, memo: new Map() };
+  return await presentAll(c, raws, a);
+}
+
+async function presentAll(c: CollectionConfig, raws: Doc[], a: PresentArgs): Promise<Doc[]> {
+  const memo: ExpandMemo = new Map();
   const out: Doc[] = [];
-  for (const raw of raws) out.push(await present(a.req, c, raw, opts));
+  for (const raw of raws) out.push(await present(c, raw, a, memo));
   return out;
 }
 
@@ -77,19 +66,5 @@ export function findById(a: ByIdArgs): Promise<Doc> {
 
 async function view(a: ByIdArgs): Promise<Doc> {
   const c = coll(a.collection);
-  let where: Where = {};
-  if (!bypass(a.req, a.overrideAccess)) {
-    const r = await access(c, "read", { req: a.req, user: a.req.user, id: a.id });
-    if (r === LOCKED) throw locked();
-    if (r === false) throw notFound();
-    if (r !== true) where = r;
-  }
-  const raw = loadRaw(a.req, c, a.id, where);
-  if (!raw) throw notFound();
-  return present(a.req, c, raw, {
-    override: a.overrideAccess,
-    showHidden: a.showHidden,
-    expand: a.expand,
-    fields: a.fields,
-  });
+  return present(c, await guarded(a.req, c, "read", a.id, a.overrideAccess), a);
 }
