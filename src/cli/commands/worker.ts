@@ -1,7 +1,7 @@
 import * as migrations from "../../migrations/mod.ts";
 import { openDb } from "../../core/db.ts";
 import { type Command, type CommandContext, UsageError } from "../engine.ts";
-import { dataDirOf, DEFAULT_DB } from "../data.ts";
+import { dbPlace, onStop } from "../data.ts";
 import { Supervisor } from "../../queue/supervisor.ts";
 import { ExecutorUnavailable, resolveLaunch } from "../../queue/launch.ts";
 import { DEFAULT_CONCURRENCY, nodeId, stopGraceMs } from "../../queue/runtime.ts";
@@ -40,22 +40,18 @@ export function queueFlags(c: CommandContext, none = false): { normal: number; h
  * Before opening the dbs: wait while a restore marker beats (§16 N6). An orphan (its beat stopped) is cleared by a
  * serve once data.db passes quick_check, refused otherwise; a worker only waits for a serve to clear it.
  */
-export async function awaitRestoreMarker(dataDir: string | null, dbPath: string, serve: boolean): Promise<void> {
+export async function awaitRestoreMarker(dataDir: string | undefined, dbPath: string, serve: boolean): Promise<void> {
   if (!dataDir) return;
   let warned = false;
   for (;;) {
     const m = readMarker(dataDir);
     if (!m) return;
-    if (!isOrphan(m)) {
-      if (!warned) console.log(`waiting: a restore (${m.key}) is running`);
+    const running = !isOrphan(m);
+    if (running || !serve) {
+      const why = running ? `a restore (${m.key}) is running` : "a stale restore marker is left; a serve clears it";
+      if (!warned) console.log(`waiting: ${why}`);
       warned = true;
-      await new Promise((r) => setTimeout(r, 1_000));
-      continue;
-    }
-    if (!serve) {
-      if (!warned) console.log("waiting: a stale restore marker is left; a serve clears it");
-      warned = true;
-      await new Promise((r) => setTimeout(r, 2_000));
+      await new Promise((r) => setTimeout(r, running ? 1_000 : 2_000));
       continue;
     }
     const db = openDb(dbPath);
@@ -83,9 +79,7 @@ export function workerCommand(opts: ServeOptions = {}): Command {
     usage: "[--db path] [--queues normal,heavy] [--concurrency N] [--heavy-concurrency N] [--id name]",
     description: "consume the job queue (normal and/or heavy) in executor subprocesses",
     run: async (c) => {
-      const dbPath = c.str("db") ?? Deno.env.get("DB_PATH") ?? DEFAULT_DB;
-      const own = dataDirOf(dbPath);
-      const dir = own ?? ".";
+      const { path: dbPath, own, dir } = dbPlace(c.str("db"));
       const concurrency = queueFlags(c) ?? DEFAULT_CONCURRENCY;
       await awaitRestoreMarker(own, dbPath, false);
       // Jobs never run against a schema behind the code: the serve migrates, workers wait for it.
@@ -100,9 +94,10 @@ export function workerCommand(opts: ServeOptions = {}): Command {
       } finally {
         check.close();
       }
+      const setup = opts.setup === undefined ? undefined : String(opts.setup);
       let launch;
       try {
-        launch = resolveLaunch(opts.setup === undefined ? undefined : String(opts.setup), opts.executorFlags);
+        launch = resolveLaunch(setup, opts.executorFlags);
       } catch (e) {
         if (e instanceof ExecutorUnavailable) {
           console.error(`worker: ${e.message}`);
@@ -117,8 +112,8 @@ export function workerCommand(opts: ServeOptions = {}): Command {
         dbPath,
         auxPath: `${dir}/auxiliary.db`,
         storageDir: `${dir}/storage`,
-        dataDir: own ?? undefined,
-        setup: opts.setup === undefined ? undefined : String(opts.setup),
+        dataDir: own,
+        setup,
         concurrency,
         launch,
         restoring: (why) => {
@@ -128,9 +123,7 @@ export function workerCommand(opts: ServeOptions = {}): Command {
       });
       // Before start: the supervisor claims while it boots, and a SIGTERM before the listener would kill the process
       // with the job still held (its lease lapses and the try is spent) instead of giving it back.
-      for (const sig of ["SIGINT", "SIGTERM"] as const) {
-        if (Deno.build.os !== "windows" || sig === "SIGINT") Deno.addSignalListener(sig, () => leave.resolve(0));
-      }
+      onStop(() => leave.resolve(0));
       await sup.start();
       console.log(
         `worker: consuming ${Object.entries(concurrency).filter(([, n]) => n).map(([q, n]) => `${q}×${n}`).join(", ")}`,

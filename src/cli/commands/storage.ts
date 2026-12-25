@@ -2,7 +2,7 @@ import { FsStorage } from "../../files/storage.ts";
 import { openDb } from "../../core/db.ts";
 import { type Command, type CommandContext, UsageError } from "../engine.ts";
 import { createApp } from "../../app.ts";
-import { dataDirOf, DEFAULT_DB, openFileDb } from "../data.ts";
+import { dbPlace, openFileDb } from "../data.ts";
 import { CurrentStorage } from "../../files/current.ts";
 import { FILES_MIGRATION_JOB } from "../../files/tasks/migrate.ts";
 import {
@@ -60,10 +60,9 @@ export function storageCommand(opts: ServeOptions = {}): Command {
       if ((from !== "local" && from !== "s3") || (to !== "local" && to !== "s3")) {
         throw new UsageError("--from and --to must be local or s3");
       }
-      const dbPath = c.str("db") ?? Deno.env.get("DB_PATH") ?? DEFAULT_DB;
-      const dir = dataDirOf(dbPath) ?? ".";
+      const { path, dir } = dbPlace(c.str("db"));
       const app = createApp({
-        db: openFileDb(dbPath),
+        db: openFileDb(path),
         settings: opts.settings,
         storage: new FsStorage(`${dir}/storage`),
         auxDb: openDb(`${dir}/auxiliary.db`),
@@ -110,6 +109,9 @@ async function migrate(
     } finally {
       clearInterval(tick);
     }
+    const end = mig.get(id)!;
+    console.log(line(end));
+    return end;
   };
 
   const source: MigrationSource = from === "s3" ? { kind: "s3", s3: fromS3(c) } : { kind: "local" };
@@ -127,10 +129,7 @@ async function migrate(
       return 1;
     }
     console.log(`a files migration is already running (${active.from} -> ${active.to}): following it`);
-    await run(active.id);
-    const end = mig.get(active.id)!;
-    console.log(line(end));
-    return end.status === "done" ? 0 : 1;
+    return (await run(active.id)).status === "done" ? 0 : 1;
   }
 
   if (dryRun) {
@@ -143,9 +142,7 @@ async function migrate(
   }
   const job = await mig.create({ from: source, deleteSource });
   console.log(`files migration ${job.id}: ${job.from} -> ${job.to}`);
-  await run(job.id);
-  const end = mig.get(job.id)!;
-  console.log(line(end));
+  const end = await run(job.id);
   for (const f of end.failures) console.error(`  ${f.key}: ${f.error}`);
   return end.status === "done" ? 0 : 1;
 }

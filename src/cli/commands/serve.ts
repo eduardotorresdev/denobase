@@ -12,7 +12,7 @@ import { awaitRestoreMarker, queueFlags } from "./worker.ts";
 import type { SettingsPatch } from "../../settings/mod.ts";
 import type { Mailer } from "../../auth/mailer.ts";
 import type { McpOptions } from "../../mcp/types.ts";
-import { dataDirOf, DEFAULT_DB, openFileDb } from "../data.ts";
+import { dbPlace, onStop, openFileDb } from "../data.ts";
 
 export interface ServeOptions {
   /**
@@ -54,13 +54,11 @@ export function serveCommand(opts: ServeOptions = {}): Command {
 export async function serve(
   opts: { port?: number; dbPath?: string; concurrency?: { normal: number; heavy: number } } & ServeOptions,
 ): Promise<void> {
-  const dbPath = opts.dbPath ?? Deno.env.get("DB_PATH") ?? DEFAULT_DB;
-  // A restore in progress (another serve swapping pb_data): open nothing until it ends; an orphan is cleared.
-  await awaitRestoreMarker(dataDirOf(dbPath), dbPath, true);
-  const db = openFileDb(dbPath);
   // PB keeps uploads next to the db: pb_data/storage.
-  const own = dataDirOf(dbPath);
-  const dataDir = own ?? ".";
+  const { path: dbPath, own, dir: dataDir } = dbPlace(opts.dbPath);
+  // A restore in progress (another serve swapping pb_data): open nothing until it ends; an orphan is cleared.
+  await awaitRestoreMarker(own, dbPath, true);
+  const db = openFileDb(dbPath);
   const auxDb = offRequestCheckpoints(openDb(`${dataDir}/auxiliary.db`));
   const app = await withBootBusyTimeout([db, auxDb], async () => {
     await migrations.up(db, await migrations.loadMigrations());
@@ -83,7 +81,7 @@ export async function serve(
       storage: new FsStorage(`${dataDir}/storage`),
       auxDb,
       // Backups zip the whole data dir, so only a real pb_data-style dir enables them (never the cwd).
-      dataDir: own ?? undefined,
+      dataDir: own,
       adminUiDir: Deno.env.get("DENOBASE_UI") === "off" ? false : undefined,
       setup: opts.setup,
       role: "serve",
@@ -111,16 +109,14 @@ export async function serve(
     await app.terminate();
     await server.shutdown();
   };
-  for (const sig of ["SIGINT", "SIGTERM"] as const) {
-    if (Deno.build.os !== "windows" || sig === "SIGINT") Deno.addSignalListener(sig, stop);
-  }
+  onStop(stop);
   // The queue's supervisor thread, always (--no-worker only leaves normal/heavy to `worker` processes).
   // A restore that died with its serve left its row holding the backups key: freed at boot (B5).
   freeOrphanRestore(app.queue, app.backups?.dataDir);
   const queue = await startServeQueue(app, {
     concurrency: opts.concurrency ?? workerEnvConcurrency(),
     storageDir: `${dataDir}/storage`,
-    dataDir: own ?? undefined,
+    dataDir: own,
     executorFlags: opts.executorFlags,
     // Another node restores pb_data, or it was swapped: stop serving and leave for the restarted process (75).
     onRestoring: (why) => {
