@@ -1,4 +1,4 @@
-import type { Context, Hono } from "hono";
+import type { Hono } from "hono";
 import type { AppEnv } from "../http/app.ts";
 import { realIp } from "../http/logs.ts";
 import { signToken } from "../auth/jwt.ts";
@@ -7,11 +7,12 @@ import { authenticateClient, touchClient } from "./clients.ts";
 import { randomToken, safeEqual, sha256, verifyS256 } from "./pkce.ts";
 import { OFFLINE_ACCESS, splitScope } from "./scopes.ts";
 import { insert, liveGrant, revokeGrant } from "./tables.ts";
-import { canonicalResource, formOf } from "./flow.ts";
+import { type C, canonicalResource, formOf } from "./flow.ts";
+import { NO_STORE } from "./metadata.ts";
 import { LIMITS } from "./ratelimit.ts";
 import { type OAuthClient, OAuthError, type OAuthGrant } from "./types.ts";
 
-const NO_STORE = { "Cache-Control": "no-store", Pragma: "no-cache" };
+const NO_CACHE = { ...NO_STORE, Pragma: "no-cache" };
 
 interface CodeRow {
   codeHash: string;
@@ -38,22 +39,27 @@ interface RefreshRow {
   consumedAt: number | null;
 }
 
-/** An OAuth error as the token endpoints answer it (RFC 6749 §5.2). */
-export function oauthErrorResponse(c: Context<AppEnv>, e: unknown): Response {
-  if (!(e instanceof OAuthError)) throw e;
-  if (e.error === "invalid_client" && c.req.header("authorization")?.startsWith("Basic ")) {
-    c.header("WWW-Authenticate", 'Basic realm="oauth"');
-  }
-  return c.json({ error: e.error, error_description: e.description }, e.status as 400, NO_STORE);
-}
+/** A JSON endpoint: an OAuthError thrown in the handler is its answer (RFC 6749 §5.2). */
+export const jsonEndpoint =
+  (handler: (c: C) => Promise<Response>, headers: Record<string, string> = NO_CACHE) => async (c: C) => {
+    try {
+      return await handler(c);
+    } catch (e) {
+      if (!(e instanceof OAuthError)) throw e;
+      if (e.error === "invalid_client" && c.req.header("authorization")?.startsWith("Basic ")) {
+        c.header("WWW-Authenticate", 'Basic realm="oauth"');
+      }
+      return c.json({ error: e.error, error_description: e.description }, e.status as 400, headers);
+    }
+  };
 
 /** POST /oauth/token: authorization_code (PKCE S256) and refresh_token (rotated, reuse revokes the family). */
 export function tokenRoutes(app: Hono<AppEnv>, o: OAuthCtx): void {
-  app.post("/oauth/token", async (c) => {
-    try {
+  app.post(
+    "/oauth/token",
+    jsonEndpoint(async (c) => {
       if (!o.enabled) throw new OAuthError("invalid_request", "Authorization is turned off.", 404);
-      const [max, win] = LIMITS.token;
-      if (!o.limiter.hit(`token:${realIp(c, o.http)}`, max, win)) {
+      if (!o.limiter.hit(`token:${realIp(c, o.http)}`, ...LIMITS.token)) {
         throw new OAuthError("slow_down", "Too many requests.", 429);
       }
       if (!(c.req.header("content-type") ?? "").startsWith("application/x-www-form-urlencoded")) {
@@ -69,11 +75,9 @@ export function tokenRoutes(app: Hono<AppEnv>, o: OAuthCtx): void {
         throw new OAuthError("unauthorized_client", `This client may not use ${type}.`);
       }
       const body = type === "authorization_code" ? await byCode(o, client, form) : await byRefresh(o, client, form);
-      return c.json(body, 200, NO_STORE);
-    } catch (e) {
-      return oauthErrorResponse(c, e);
-    }
-  });
+      return c.json(body, 200, NO_CACHE);
+    }),
+  );
 }
 
 const invalidGrant = (msg: string) => new OAuthError("invalid_grant", msg);

@@ -6,6 +6,9 @@ import { randomToken, sha256 } from "./pkce.ts";
 import type { CollectionConfig } from "../core/types.ts";
 import { startSession } from "./session.ts";
 import { renderPage } from "./pages.ts";
+import { NO_STORE } from "./metadata.ts";
+import { jsonEndpoint } from "./token.ts";
+import { OAuthError } from "./types.ts";
 import { newId } from "../core/db.ts";
 import { type C, clientLabel, type Flow, formOf, type FormPost } from "./flow.ts";
 import { failureDelayMs, LIMITS } from "./ratelimit.ts";
@@ -147,35 +150,37 @@ export function loginRoutes(app: Hono<AppEnv>, f: Flow): void {
    * that session to the pending request `txn`. Answers the URL the app sends the browser to; the code in it works once,
    * for a minute, and only in the browser that opened the request.
    */
-  app.post("/oauth/handoff", async (c) => {
-    const json = (body: unknown, status: number) => c.json(body, status as 200, { "Cache-Control": "no-store" });
-    if (!o.enabled) return json({ error: "invalid_request", error_description: "Authorization is turned off." }, 404);
-    if (!o.limiter.hit(`handoff:${ip(c)}`, ...LIMITS.token)) {
-      return json({ error: "slow_down", error_description: "Too many requests." }, 429);
-    }
-    const user = c.get("user");
-    if (!user || o.authCollection()?.slug !== user.collection) {
-      return json({ error: "invalid_token", error_description: "Sign in with an account that may authorize." }, 401);
-    }
-    let txn: string | null = null;
-    if ((c.req.header("content-type") ?? "").startsWith("application/json")) {
-      const body = await c.req.json().catch(() => null) as { txn?: unknown } | null;
-      txn = typeof body?.txn === "string" ? body.txn : null;
-    } else {
-      txn = (await formOf(c)).get("txn");
-    }
-    const t = f.loadTxn(txn);
-    if (!t) return json({ error: "invalid_request", error_description: "Unknown or expired request." }, 400);
-    const now = Date.now();
-    if (f.handoffs.size > 1_000) { for (const [k, h] of f.handoffs) if (h.expires < now) f.handoffs.delete(k); }
-    const code = randomToken();
-    f.handoffs.set(await sha256(code), {
-      txn: t.id,
-      collection: user.collection,
-      recordId: user.id,
-      expires: now + HANDOFF_TTL_MS,
-    });
-    const url = `${o.issuer(c)}/oauth/authorize?txn=${encodeURIComponent(t.id)}&handoff=${code}`;
-    return json({ url }, 200);
-  });
+  app.post(
+    "/oauth/handoff",
+    jsonEndpoint(async (c) => {
+      if (!o.enabled) throw new OAuthError("invalid_request", "Authorization is turned off.", 404);
+      if (!o.limiter.hit(`handoff:${ip(c)}`, ...LIMITS.token)) {
+        throw new OAuthError("slow_down", "Too many requests.", 429);
+      }
+      const user = c.get("user");
+      if (!user || o.authCollection()?.slug !== user.collection) {
+        throw new OAuthError("invalid_token", "Sign in with an account that may authorize.", 401);
+      }
+      let txn: string | null = null;
+      if ((c.req.header("content-type") ?? "").startsWith("application/json")) {
+        const body = await c.req.json().catch(() => null) as { txn?: unknown } | null;
+        txn = typeof body?.txn === "string" ? body.txn : null;
+      } else {
+        txn = (await formOf(c)).get("txn");
+      }
+      const t = f.loadTxn(txn);
+      if (!t) throw new OAuthError("invalid_request", "Unknown or expired request.");
+      const now = Date.now();
+      if (f.handoffs.size > 1_000) { for (const [k, h] of f.handoffs) if (h.expires < now) f.handoffs.delete(k); }
+      const code = randomToken();
+      f.handoffs.set(await sha256(code), {
+        txn: t.id,
+        collection: user.collection,
+        recordId: user.id,
+        expires: now + HANDOFF_TTL_MS,
+      });
+      const url = `${o.issuer(c)}/oauth/authorize?txn=${encodeURIComponent(t.id)}&handoff=${code}`;
+      return c.json({ url }, 200, NO_STORE);
+    }, NO_STORE),
+  );
 }

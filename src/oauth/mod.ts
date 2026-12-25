@@ -14,7 +14,7 @@ import { authorizeRoutes } from "./authorize.ts";
 import { loginRoutes } from "./login.ts";
 import { consentRoutes } from "./consent.ts";
 import { Flow } from "./flow.ts";
-import { tokenRoutes } from "./token.ts";
+import { jsonEndpoint, tokenRoutes } from "./token.ts";
 import { revokeRoutes } from "./revoke.ts";
 import { adminRoutes } from "./admin.ts";
 import { registerClient } from "./clients.ts";
@@ -48,28 +48,21 @@ export function oauthRoutes(app: Hono<AppEnv>, ctx: Ctx): OAuthCtx | null {
   const o = new OAuthCtx(ctx, opts.oauth);
   authorizationServerRoutes(app, o);
 
-  app.post("/oauth/register", async (c) => {
-    const json = (body: unknown, status: number) => c.json(body, status as 201, NO_STORE);
-    if (!o.enabled || !o.settings.dcrEnabled) {
-      return json({ error: "invalid_request", error_description: "Registration is disabled." }, 403);
-    }
-    const [max, win] = LIMITS.register;
-    if (!o.limiter.hit(`register:${realIp(c, ctx)}`, max, win)) {
-      return json({ error: "slow_down", error_description: "Too many registrations." }, 429);
-    }
-    let body: unknown;
-    try {
-      body = await c.req.json();
-    } catch {
-      return json({ error: "invalid_client_metadata", error_description: "Body must be JSON." }, 400);
-    }
-    try {
-      return json(await registerClient(o, body), 201);
-    } catch (e) {
-      if (!(e instanceof OAuthError)) throw e;
-      return json({ error: e.error, error_description: e.description }, e.status);
-    }
-  });
+  app.post(
+    "/oauth/register",
+    jsonEndpoint(async (c) => {
+      if (!o.enabled || !o.settings.dcrEnabled) {
+        throw new OAuthError("invalid_request", "Registration is disabled.", 403);
+      }
+      if (!o.limiter.hit(`register:${realIp(c, ctx)}`, ...LIMITS.register)) {
+        throw new OAuthError("slow_down", "Too many registrations.", 429);
+      }
+      const body = await c.req.json().catch(() => {
+        throw new OAuthError("invalid_client_metadata", "Body must be JSON.");
+      });
+      return c.json(await registerClient(o, body), 201, NO_STORE);
+    }, NO_STORE),
+  );
 
   const flow = new Flow(o);
   authorizeRoutes(app, flow);
