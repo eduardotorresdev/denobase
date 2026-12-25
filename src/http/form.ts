@@ -19,7 +19,7 @@ export const str = (v: unknown): string => (typeof v === "string" ? v : "");
 
 /** ozzo ValidateStruct: every failing field at once, under one message. */
 export function validate(
-  fields: Record<string, FieldError | null>,
+  fields: Record<string, FieldError | null | undefined>,
   message = "An error occurred while validating the submitted data.",
 ): void {
   const data = Object.fromEntries(Object.entries(fields).filter((e): e is [string, FieldError] => !!e[1]));
