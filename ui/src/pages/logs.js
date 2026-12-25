@@ -49,24 +49,21 @@ function withErrors(stats, errStats) {
  * the error share (when `errors` is present) in black on top.
  */
 export function statsChart(rows) {
-  const box = t.div({ className: "bars", style: "height:120px" });
-  if (!rows.length) return box;
   const max = Math.max(...rows.map((r) => r.total), 1);
-  for (const r of rows) {
-    const errors = Math.min(r.errors || 0, r.total);
-    const ok = r.total - errors;
-    const pct = (n) => `${Math.max(n > 0 ? 1.5 : 0, (n / max) * 100).toFixed(2)}%`;
-    const tip = `${formatDate(r.date)} · ${r.total} request${r.total === 1 ? "" : "s"}` +
-      (r.errors != null ? ` · ${errors} error${errors === 1 ? "" : "s"}` : "");
-    box.append(
-      t.div(
+  const pct = (n) => `${Math.max(n > 0 ? 1.5 : 0, (n / max) * 100).toFixed(2)}%`;
+  return t.div(
+    { className: "bars", style: "height:120px" },
+    rows.map((r) => {
+      const errors = Math.min(r.errors || 0, r.total);
+      const tip = `${formatDate(r.date)} · ${r.total} request${r.total === 1 ? "" : "s"}` +
+        (r.errors != null ? ` · ${errors} error${errors === 1 ? "" : "s"}` : "");
+      return t.div(
         { className: "bar", title: tip },
         errors ? t.i({ className: "err", style: `--h:${pct(errors)}` }) : null,
-        t.i({ style: `--h:${pct(ok)}` }),
-      ),
-    );
-  }
-  return box;
+        t.i({ style: `--h:${pct(r.total - errors)}` }),
+      );
+    }),
+  );
 }
 
 /** Head of the hourly chart card (shared with Traces): title and legend. */
@@ -157,14 +154,13 @@ export function render(route) {
     error: null,
   });
 
-  function fullFilter() {
-    const parts = [];
-    if (s.filter.trim()) parts.push(`(${s.filter.trim()})`);
-    if (s.errorsOnly) parts.push(`(${ERRORS_FILTER})`);
-    if (s.lastHour) parts.push(`created>="${pbDate(new Date(Date.now() - 3600_000))}"`);
-    if (s.levels.length) parts.push(`(${s.levels.map((l) => `level=${l}`).join("||")})`);
-    return parts.join("&&");
-  }
+  const fullFilter = () =>
+    [
+      s.filter.trim() && `(${s.filter.trim()})`,
+      s.errorsOnly && `(${ERRORS_FILTER})`,
+      s.lastHour && `created>="${pbDate(new Date(Date.now() - 3600_000))}"`,
+      s.levels.length && `(${s.levels.map((l) => `level=${l}`).join("||")})`,
+    ].filter(Boolean).join("&&");
 
   const load = () =>
     loadInto(s, async () => {
@@ -175,10 +171,12 @@ export function render(route) {
         app.pb.logs.getStats({ filter, requestKey: "logs-stats" }),
         app.pb.logs.getStats({ filter: errFilter, requestKey: "logs-stats-err" }).catch(() => []),
       ]);
-      s.items = list.items;
-      s.totalItems = list.totalItems;
-      s.totalPages = list.totalPages;
-      s.stats = withErrors(stats, errStats);
+      Object.assign(s, {
+        items: list.items,
+        totalItems: list.totalItems,
+        totalPages: list.totalPages,
+        stats: withErrors(stats, errStats),
+      });
     });
 
   function reload() {
@@ -198,7 +196,7 @@ export function render(route) {
   watch(() => {
     const rows = s.stats;
     const total = rows.reduce((a, r) => a + r.total, 0);
-    const errors = rows.reduce((a, r) => a + (r.errors || 0), 0);
+    const errors = rows.reduce((a, r) => a + r.errors, 0);
     chartBox.replaceChildren(
       chartHead("Requests per hour", "requests", total, errors),
       rows.length ? statsChart(rows) : empty("No data for this filter."),
