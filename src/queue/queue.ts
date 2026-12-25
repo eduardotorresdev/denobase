@@ -3,7 +3,7 @@ import { ApiError, notFound, stableError } from "../core/errors.ts";
 import { afterCommit, inTransaction, tx } from "../core/db.ts";
 import { Schedule } from "../cron/schedule.ts";
 import { currentSpan } from "../telemetry/context.ts";
-import { formatTraceparent } from "../telemetry/propagation.ts";
+import { traceparentOf } from "../telemetry/propagation.ts";
 import { dbPath } from "../workers/mod.ts";
 import type { App } from "../app.ts";
 import { runningJob } from "./context.ts";
@@ -276,9 +276,7 @@ export class Queue {
       ...jobDefaults(this.#defs.get(name)?.opts),
       name,
       payload: toWire(payload),
-      traceparent: span?.isRecording
-        ? formatTraceparent({ traceId: span.traceId, spanId: span.id, sampled: span.sampled })
-        : null,
+      traceparent: span?.isRecording ? traceparentOf(span) : null,
     };
   }
 

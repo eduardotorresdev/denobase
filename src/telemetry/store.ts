@@ -1,8 +1,9 @@
+import { txSync } from "../core/db.ts";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { CollectionConfig } from "../core/types.ts";
 import { stamp } from "../core/time.ts";
 import { badRequest } from "../core/errors.ts";
-import { atomic, compileOver, paging } from "./aux_db.ts";
+import { compileOver, paging } from "./aux_db.ts";
 import type { AttrValue, SpanEvent, SpanRecord } from "./span.ts";
 import { deleteInBatches, deleteOldestInBatches } from "../cron/tasks/batched_delete.ts";
 import type { Page } from "../logs/mod.ts";
@@ -207,7 +208,7 @@ export class Spans {
    */
   #ensureRollup(): void {
     if (this.db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_spans_hourly'`).get()) return;
-    atomic(this.db, "BEGIN IMMEDIATE", () => {
+    txSync(this.db, () => {
       // Another connection (the job worker) may have built it while this one waited for the lock.
       if (this.db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_spans_hourly'`).get()) return;
       this.db.exec(`CREATE TABLE _spans_hourly (hour TEXT NOT NULL, name TEXT NOT NULL, total INTEGER NOT NULL,
@@ -248,7 +249,7 @@ export class Spans {
        "rootName", attributes, events, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const acc = new Map<string, Rollup>();
-    atomic(this.db, "BEGIN", () => {
+    txSync(this.db, () => {
       for (const s of spans) {
         const created = stamp(new Date(Math.floor(s.start / 1000)));
         // The admin UI's own requests stay out of the home's figures (ADMIN_UI_ATTR, set by the HTTP middleware).

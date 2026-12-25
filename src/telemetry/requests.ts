@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { atomic } from "./aux_db.ts";
+import { txSync } from "../core/db.ts";
 import { stamp } from "../core/time.ts";
 import { type Hist, histAdd, histIndex, histParse, histQuantile, histText, hourWindow } from "./histogram.ts";
 
@@ -51,7 +51,7 @@ export class RequestStats {
     );
     const own = !this.db.isTransaction;
     try {
-      atomic(this.db, "BEGIN", () => {
+      txSync(this.db, () => {
         for (const [hour, pend] of pending) {
           // Merged on a copy: a failed flush hands `pending` back, and it must hold only what was never written.
           const h = { ...pend, hist: new Map(pend.hist) };
@@ -77,8 +77,8 @@ export class RequestStats {
       });
     } catch (e) {
       // Counts are best effort: a failed flush must never fail the request that triggered it. Rolled back (a busy db),
-      // they go back to the pending ones and the next flush writes them; inside a caller's transaction nothing is
-      // known about what stays, so they are dropped rather than counted twice.
+      // they go back to the pending ones and the next flush writes them; inside a caller's transaction they are
+      // dropped: that transaction's fate is not known here.
       if (own) {
         this.#pending = pending;
         this.#minutes = minutes;
