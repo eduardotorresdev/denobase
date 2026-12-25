@@ -53,56 +53,59 @@ export function need(s: Snapshot, slug: string): CollectionSnapshot {
   return c;
 }
 
+/** Applies one op to `out`, which it changes. */
+function applyOp(out: Snapshot, o: MigrationOp): void {
+  switch (o.op) {
+    case "createCollection":
+      if (out[o.collection.slug]) throw new Error(`collection already exists: ${o.collection.slug}`);
+      out[o.collection.slug] = clone(o.collection);
+      break;
+    case "dropCollection":
+      need(out, o.slug);
+      delete out[o.slug];
+      break;
+    case "renameCollection":
+      if (out[o.to]) throw new Error(`collection already exists: ${o.to}`);
+      out[o.to] = { ...need(out, o.from), slug: o.to };
+      delete out[o.from];
+      break;
+    case "addField": {
+      const c = need(out, o.slug);
+      if (c.fields.some((f) => f.name === o.field.name)) throw new Error(`field exists: ${o.slug}.${o.field.name}`);
+      c.fields.push(clone(o.field));
+      break;
+    }
+    case "removeField": {
+      const c = need(out, o.slug);
+      c.fields = c.fields.filter((f) => f.name !== o.name);
+      break;
+    }
+    case "alterField": {
+      const c = need(out, o.slug);
+      const i = c.fields.findIndex((f) => f.name === o.field.name);
+      if (i < 0) throw new Error(`unknown field: ${o.slug}.${o.field.name}`);
+      c.fields[i] = clone(o.field);
+      break;
+    }
+    case "addIndex":
+      need(out, o.slug).indexes.push(clone(o.index));
+      break;
+    case "dropIndex": {
+      const c = need(out, o.slug);
+      c.indexes = c.indexes.filter((i) => i.name !== o.name);
+      break;
+    }
+    case "alterView":
+      need(out, o.collection.slug);
+      out[o.collection.slug] = clone(o.collection);
+      break;
+  }
+}
+
 /** Pure: applies ops to a snapshot. */
 export function applyOps(s: Snapshot, ops: MigrationOp[]): Snapshot {
   const out = clone(s);
-  for (const o of ops) {
-    switch (o.op) {
-      case "createCollection":
-        if (out[o.collection.slug]) throw new Error(`collection already exists: ${o.collection.slug}`);
-        out[o.collection.slug] = clone(o.collection);
-        break;
-      case "dropCollection":
-        need(out, o.slug);
-        delete out[o.slug];
-        break;
-      case "renameCollection":
-        if (out[o.to]) throw new Error(`collection already exists: ${o.to}`);
-        out[o.to] = { ...need(out, o.from), slug: o.to };
-        delete out[o.from];
-        break;
-      case "addField": {
-        const c = need(out, o.slug);
-        if (c.fields.some((f) => f.name === o.field.name)) throw new Error(`field exists: ${o.slug}.${o.field.name}`);
-        c.fields.push(clone(o.field));
-        break;
-      }
-      case "removeField": {
-        const c = need(out, o.slug);
-        c.fields = c.fields.filter((f) => f.name !== o.name);
-        break;
-      }
-      case "alterField": {
-        const c = need(out, o.slug);
-        const i = c.fields.findIndex((f) => f.name === o.field.name);
-        if (i < 0) throw new Error(`unknown field: ${o.slug}.${o.field.name}`);
-        c.fields[i] = clone(o.field);
-        break;
-      }
-      case "addIndex":
-        need(out, o.slug).indexes.push(clone(o.index));
-        break;
-      case "dropIndex": {
-        const c = need(out, o.slug);
-        c.indexes = c.indexes.filter((i) => i.name !== o.name);
-        break;
-      }
-      case "alterView":
-        need(out, o.collection.slug);
-        out[o.collection.slug] = clone(o.collection);
-        break;
-    }
-  }
+  for (const o of ops) applyOp(out, o);
   return indexesByName(out);
 }
 
@@ -111,7 +114,7 @@ export function applyOps(s: Snapshot, ops: MigrationOp[]): Snapshot {
  * removing or dropping a missing one is a no-op, altering a missing field adds it.
  */
 export function applyOpsLenient(s: Snapshot, ops: MigrationOp[]): Snapshot {
-  let out = clone(s);
+  const out = clone(s);
   for (const o of ops) {
     const has = (slug: string) => !!out[slug];
     const hasField = (slug: string, n: string) => !!out[slug]?.fields.some((f) => f.name === n);
@@ -123,23 +126,23 @@ export function applyOpsLenient(s: Snapshot, ops: MigrationOp[]): Snapshot {
         delete out[o.slug];
         break;
       case "renameCollection":
-        if (has(o.from) && !has(o.to)) out = applyOps(out, [o]);
+        if (has(o.from) && !has(o.to)) applyOp(out, o);
         break;
       case "addField":
       case "alterField":
         if (!has(o.slug)) throw new Error(`unknown collection in migration: ${o.slug}`);
-        out = applyOps(out, [hasField(o.slug, o.field.name) ? { ...o, op: "alterField" } : { ...o, op: "addField" }]);
+        applyOp(out, hasField(o.slug, o.field.name) ? { ...o, op: "alterField" } : { ...o, op: "addField" });
         break;
       case "removeField":
-        if (hasField(o.slug, o.name)) out = applyOps(out, [o]);
+        if (hasField(o.slug, o.name)) applyOp(out, o);
         break;
       case "addIndex":
         if (!has(o.slug)) throw new Error(`unknown collection in migration: ${o.slug}`);
         out[o.slug].indexes = out[o.slug].indexes.filter((i) => i.name !== o.index.name);
-        out = applyOps(out, [o]);
+        applyOp(out, o);
         break;
       case "dropIndex":
-        if (has(o.slug)) out = applyOps(out, [o]);
+        if (has(o.slug)) applyOp(out, o);
         break;
       case "alterView":
         out[o.collection.slug] = clone(o.collection);
@@ -152,5 +155,8 @@ export function applyOpsLenient(s: Snapshot, ops: MigrationOp[]): Snapshot {
 /** Strict ops that move `s` to where the (possibly overlapping) op leaves it; [] when it is already there. */
 export function normalizeOp(s: Snapshot, op: MigrationOp): MigrationOp[] {
   if (op.op === "renameCollection") return s[op.from] && !s[op.to] ? [op] : [];
-  return diff(s, applyOpsLenient(s, [op]));
+  // Only its own collection can change: the others are not copied nor compared.
+  const slug = "slug" in op ? op.slug : op.collection.slug;
+  const own: Snapshot = s[slug] ? { [slug]: s[slug] } : {};
+  return diff(own, applyOpsLenient(own, [op]));
 }

@@ -45,5 +45,5 @@ export function heads(ms: Migration[]): string[] {
 
 /** Replays every migration from empty; the snapshot file is only a cache of this. Merged branches may overlap. */
 export function replay(ms: Migration[]): Snapshot {
-  return topoSort(ms).reduce((s, m) => applyOpsLenient(s, m.ops), {} as Snapshot);
+  return applyOpsLenient({}, topoSort(ms).flatMap((m) => m.ops));
 }
