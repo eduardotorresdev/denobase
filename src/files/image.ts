@@ -123,6 +123,10 @@ export async function decodeImage(b: Uint8Array): Promise<Rgba> {
 /** Chunks fast-png needs; the rest (iCCP above all, which it inflates with no limit) is dropped before decoding. */
 const PNG_KEEP = new Set(["IHDR", "PLTE", "tRNS", "IDAT", "IEND"]);
 const ADAM7 = [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]];
+/** The passes of an Adam7 image that hold any pixel, with their size. */
+const adam7Passes = (width: number, height: number) =>
+  ADAM7.map(([x, y, dx, dy]) => ({ x, y, dx, dy, w: Math.ceil((width - x) / dx), h: Math.ceil((height - y) / dy) }))
+    .filter((p) => p.w > 0 && p.h > 0);
 const PNG_CHANNELS: Record<number, number> = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
 
 /**
@@ -133,14 +137,8 @@ export function sanitizePng(b: Uint8Array): { png: Uint8Array; key: number[] | n
   if (b.length < 33) throw new Error("png: truncated");
   const width = u32be(b, 16), height = u32be(b, 20), depth = b[24], channels = PNG_CHANNELS[b[25]], interlace = b[28];
   if (!channels) throw new Error("png: invalid color type");
-  const rowBytes = (w: number) => (w > 0 ? 1 + Math.ceil((w * channels * depth) / 8) : 0);
-  let expected = 0;
-  if (interlace === 1) {
-    for (const [x, y, dx, dy] of ADAM7) {
-      const pw = Math.ceil((width - x) / dx), ph = Math.ceil((height - y) / dy);
-      if (pw > 0 && ph > 0) expected += ph * rowBytes(pw);
-    }
-  } else expected = height * rowBytes(width);
+  const passes = interlace === 1 ? adam7Passes(width, height) : [{ w: width, h: height }];
+  const expected = passes.reduce((n, p) => n + p.h * (1 + Math.ceil((p.w * channels * depth) / 8)), 0);
   // fast-png de-interlaces as if every sample were a byte, so a sub-byte Adam7 image is rewritten here as a plain one.
   const adam7Packed = interlace === 1 && depth < 8;
   const raw: Uint8Array[] = [];
@@ -197,30 +195,14 @@ function chunk(type: string, data: Uint8Array): Uint8Array {
   return withCrc(c);
 }
 
-/** PNG's per-row unfilter; bpp is 1 for every sub-byte format. */
-function unfilter(row: Uint8Array, prev: Uint8Array | null, filter: number, bpp: number): void {
+/** PNG's per-row unfilter of a sub-byte format, whose neighbour to the left is always the byte before. */
+function unfilter(row: Uint8Array, prev: Uint8Array, filter: number): void {
+  if (filter > 4) throw new Error("png: invalid filter type");
   for (let i = 0; i < row.length; i++) {
-    const a = i >= bpp ? row[i - bpp] : 0, up = prev ? prev[i] : 0, c = prev && i >= bpp ? prev[i - bpp] : 0;
-    switch (filter) {
-      case 0:
-        break;
-      case 1:
-        row[i] = (row[i] + a) & 0xff;
-        break;
-      case 2:
-        row[i] = (row[i] + up) & 0xff;
-        break;
-      case 3:
-        row[i] = (row[i] + ((a + up) >> 1)) & 0xff;
-        break;
-      case 4: {
-        const p = a + up - c, pa = Math.abs(p - a), pb = Math.abs(p - up), pc = Math.abs(p - c);
-        row[i] = (row[i] + (pa <= pb && pa <= pc ? a : pb <= pc ? up : c)) & 0xff;
-        break;
-      }
-      default:
-        throw new Error("png: invalid filter type");
-    }
+    const a = i ? row[i - 1] : 0, up = prev[i], c = i ? prev[i - 1] : 0;
+    const p = a + up - c, pa = Math.abs(p - a), pb = Math.abs(p - up), pc = Math.abs(p - c);
+    const paeth = pa <= pb && pa <= pc ? a : pb <= pc ? up : c;
+    row[i] += [0, a, up, (a + up) >> 1, paeth][filter];
   }
 }
 
@@ -233,21 +215,19 @@ export function deinterlacePacked(data: Uint8Array, width: number, height: numbe
   const out = new Uint8Array(height * (stride + 1));
   const mask = (1 << bits) - 1;
   let at = 0;
-  for (const [x0, y0, dx, dy] of ADAM7) {
-    const pw = Math.ceil((width - x0) / dx), ph = Math.ceil((height - y0) / dy);
-    if (pw <= 0 || ph <= 0) continue;
-    const rb = Math.ceil((pw * bits) / 8);
-    let prev: Uint8Array | null = null;
-    for (let j = 0; j < ph; j++) {
+  for (const pass of adam7Passes(width, height)) {
+    const rb = Math.ceil((pass.w * bits) / 8);
+    let prev: Uint8Array = new Uint8Array(rb);
+    for (let j = 0; j < pass.h; j++) {
       if (at + 1 + rb > data.length) throw new Error("png: truncated image data");
       const row = data.subarray(at + 1, at + 1 + rb);
-      unfilter(row, prev, data[at], 1);
+      unfilter(row, prev, data[at]);
       prev = row;
       at += 1 + rb;
-      const y = y0 + j * dy;
-      for (let i = 0; i < pw; i++) {
+      const y = pass.y + j * pass.dy;
+      for (let i = 0; i < pass.w; i++) {
         const v = (row[(i * bits) >> 3] >> (8 - bits - ((i * bits) & 7))) & mask;
-        const xb = (x0 + i * dx) * bits;
+        const xb = (pass.x + i * pass.dx) * bits;
         out[y * (stride + 1) + 1 + (xb >> 3)] |= v << (8 - bits - (xb & 7));
       }
     }
@@ -339,36 +319,15 @@ export function exifOrientation(b: Uint8Array): number {
 export function orient(img: Rgba, o: number): Rgba {
   if (o <= 1 || o > 8) return img;
   const { width: w, height: h, data } = img;
-  const swap = o >= 5;
-  const W = swap ? h : w;
-  const H = swap ? w : h;
+  // Every orientation is the image mirrored along x, along y or both; from 5 on the axes are swapped too.
+  const flipX = [2, 3, 7, 8].includes(o), flipY = [3, 4, 6, 7].includes(o), swap = o >= 5;
+  const W = swap ? h : w, H = swap ? w : h;
   const out = new Uint8Array(data.length);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      let dx: number, dy: number;
-      switch (o) {
-        case 2: // flip horizontal
-          [dx, dy] = [w - 1 - x, y];
-          break;
-        case 3: // rotate 180
-          [dx, dy] = [w - 1 - x, h - 1 - y];
-          break;
-        case 4: // flip vertical
-          [dx, dy] = [x, h - 1 - y];
-          break;
-        case 5: // transpose
-          [dx, dy] = [y, x];
-          break;
-        case 6: // rotate 270 (90 clockwise)
-          [dx, dy] = [h - 1 - y, x];
-          break;
-        case 7: // transverse
-          [dx, dy] = [h - 1 - y, w - 1 - x];
-          break;
-        default: // 8: rotate 90 (counter-clockwise)
-          [dx, dy] = [y, w - 1 - x];
-      }
-      out.set(data.subarray((y * w + x) * 4, (y * w + x) * 4 + 4), (dy * W + dx) * 4);
+  for (let y = 0, s = 0; y < h; y++) {
+    for (let x = 0; x < w; x++, s += 4) {
+      const dx = flipX ? w - 1 - x : x, dy = flipY ? h - 1 - y : y;
+      const d = (swap ? dx * W + dy : dy * W + dx) * 4;
+      for (let k = 0; k < 4; k++) out[d + k] = data[s + k];
     }
   }
   return { width: W, height: H, data: out };
@@ -443,7 +402,7 @@ function pass(img: Rgba, dstW: number, dstH: number, horizontal: boolean): Rgba 
 export function resize(img: Rgba, w: number, h: number): Rgba {
   if (w === 0) w = Math.max(1, Math.floor((h * img.width) / img.height + 0.5));
   if (h === 0) h = Math.max(1, Math.floor((w * img.height) / img.width + 0.5));
-  if (w === img.width && h === img.height) return { ...img, data: img.data.slice() };
+  if (w === img.width && h === img.height) return img;
   let out = img;
   if (w !== img.width) out = pass(out, w, out.height, true);
   if (h !== img.height) out = pass(out, out.width, h, false);
@@ -452,7 +411,7 @@ export function resize(img: Rgba, w: number, h: number): Rgba {
 
 /** imaging.Fit: shrink into a w x h box, never enlarge. */
 export function fit(img: Rgba, w: number, h: number): Rgba {
-  if (img.width <= w && img.height <= h) return { ...img, data: img.data.slice() };
+  if (img.width <= w && img.height <= h) return img;
   const srcAspect = img.width / img.height;
   const maxAspect = w / h;
   let nw: number, nh: number;
@@ -483,7 +442,7 @@ function crop(img: Rgba, w: number, h: number, anchor: Anchor): Rgba {
 
 /** imaging.Fill: cover w x h, then crop the overflow at the anchor. */
 export function fill(img: Rgba, w: number, h: number, anchor: Anchor): Rgba {
-  if (img.width === w && img.height === h) return { ...img, data: img.data.slice() };
+  if (img.width === w && img.height === h) return img;
   const srcAspect = img.width / img.height;
   const dstAspect = w / h;
   if (img.width >= 100 && img.height >= 100) {
@@ -517,11 +476,7 @@ const PLAN9: number[][] = (() => {
       for (let g = 0; g < 4; g++) {
         for (let b = 0; b < 4; b++) {
           const den = Math.max(r, g, b);
-          if (den === 0) p.push([17 * v, 17 * v, 17 * v]);
-          else {
-            const num = 17 * (4 * den + v);
-            p.push([Math.floor((r * num) / den), Math.floor((g * num) / den), Math.floor((b * num) / den)]);
-          }
+          p.push([r, g, b].map((c) => den ? Math.floor((c * 17 * (4 * den + v)) / den) : 17 * v));
         }
       }
     }
