@@ -30,25 +30,11 @@ export class SpooledFile extends File {
   }
 
   override stream(): ReadableStream<Uint8Array<ArrayBuffer>> {
-    let file: Deno.FsFile | undefined;
     const path = this.#path;
-    return new ReadableStream({
-      type: "bytes",
-      async pull(ctrl) {
-        file ??= await Deno.open(path, { read: true });
-        const buf = new Uint8Array(64 << 10);
-        const n = await file.read(buf);
-        if (n === null) {
-          file.close();
-          ctrl.close();
-          return;
-        }
-        ctrl.enqueue(buf.subarray(0, n));
-      },
-      cancel() {
-        file?.close();
-      },
-    });
+    // Opened by the first read: a stream nobody reads holds no file.
+    return ReadableStream.from((async function* () {
+      yield* (await Deno.open(path)).readable;
+    })());
   }
 
   override async arrayBuffer(): Promise<ArrayBuffer> {
@@ -255,35 +241,19 @@ export function multipartBody(
   const boundary = `denobase${crypto.randomUUID().replaceAll("-", "")}`;
   // WHATWG's multipart/form-data escaping, what FormData itself would send.
   const esc = (s: string) => s.replace(/\n/g, "%0A").replace(/\r/g, "%0D").replace(/"/g, "%22");
-  const it = fields[Symbol.iterator]();
-  let current: ReadableStreamDefaultReader<Uint8Array> | null = null;
-  let ended = false;
-  const body = new ReadableStream<Uint8Array>({
-    async pull(ctrl) {
-      if (current) {
-        const r = await current.read();
-        if (!r.done) return ctrl.enqueue(r.value);
-        current = null;
-        return ctrl.enqueue(enc.encode("\r\n"));
-      }
-      if (ended) return ctrl.close();
-      const n = it.next();
-      if (n.done) {
-        ended = true;
-        return ctrl.enqueue(enc.encode(`--${boundary}--\r\n`));
-      }
-      const [k, v] = n.value;
-      if (typeof v === "string") {
-        return ctrl.enqueue(
-          enc.encode(`--${boundary}\r\nContent-Disposition: form-data; name="${esc(k)}"\r\n\r\n${v}\r\n`),
+  async function* chunks() {
+    for (const [k, v] of fields) {
+      const head = `--${boundary}\r\nContent-Disposition: form-data; name="${esc(k)}"`;
+      if (typeof v === "string") yield enc.encode(`${head}\r\n\r\n${v}\r\n`);
+      else {
+        yield enc.encode(
+          `${head}; filename="${esc(v.name)}"\r\nContent-Type: ${v.type || "application/octet-stream"}\r\n\r\n`,
         );
+        yield* v.stream();
+        yield enc.encode("\r\n");
       }
-      current = v.stream().getReader();
-      ctrl.enqueue(enc.encode(
-        `--${boundary}\r\nContent-Disposition: form-data; name="${esc(k)}"; filename="${esc(v.name)}"\r\n` +
-          `Content-Type: ${v.type || "application/octet-stream"}\r\n\r\n`,
-      ));
-    },
-  });
-  return { body, contentType: `multipart/form-data; boundary=${boundary}` };
+    }
+    yield enc.encode(`--${boundary}--\r\n`);
+  }
+  return { body: ReadableStream.from(chunks()), contentType: `multipart/form-data; boundary=${boundary}` };
 }

@@ -117,26 +117,15 @@ function safe(key: string): string {
 
 const ATTRS = ".attrs";
 
-/** Stream of [start, end) of an open file, closing it when done or cancelled. */
-function fileSlice(file: Deno.FsFile, start: number, end: number): ReadableStream<Uint8Array> {
-  let left = end - start;
-  let positioned = false;
+/** Stream of the next `left` bytes of an open file, closing it when done or cancelled. */
+function fileSlice(file: Deno.FsFile, left: number): ReadableStream<Uint8Array> {
   return new ReadableStream({
     type: "bytes",
     async pull(ctl) {
       try {
-        if (!positioned) {
-          await file.seek(start, Deno.SeekMode.Start);
-          positioned = true;
-        }
-        if (left <= 0) {
-          file.close();
-          ctl.close();
-          return;
-        }
         const buf = new Uint8Array(Math.min(left, 64 * 1024));
-        const n = await file.read(buf);
-        if (n === null || n === 0) {
+        const n = left > 0 ? await file.read(buf) : 0;
+        if (!n) {
           file.close();
           ctl.close();
           return;
@@ -215,8 +204,9 @@ export class FsStorage implements BlobStore {
         return null;
       }
       const [s, e] = clampRange(st.size, opts?.range);
+      await file.seek(s, Deno.SeekMode.Start);
       const type = await this.#type(path);
-      return { key, size: st.size, type, modified: st.mtime ?? new Date(0), body: fileSlice(file, s, e) };
+      return { key, size: st.size, type, modified: st.mtime ?? new Date(0), body: fileSlice(file, e - s) };
     } catch (e) {
       file.close();
       throw e;
