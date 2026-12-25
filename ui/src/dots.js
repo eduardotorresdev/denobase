@@ -1,7 +1,7 @@
 // Animated gray dot grid (GitHub-contribution-heatmap look). Only DOM + CSS keyframes (.dots in app.css).
 
 /** Deterministic 0..1 hash of (index, seed): same grid every render, no Math.random. */
-export function unit(i, seed) {
+function unit(i, seed) {
   let x = (i + 1) * 374761393 + seed * 668265263;
   x = (x ^ (x >>> 13)) * 1274126177;
   x = (x ^ (x >>> 16)) >>> 0;
@@ -12,7 +12,7 @@ export function unit(i, seed) {
  * Grid of cols*rows squares in 5 gray tones, each pulsing with its own CSS delay.
  * size/gap in px. Returns an Element.
  */
-export function dots({ cols = 24, rows = 8, seed = 1, size = 8, gap = 3 } = {}) {
+export function dots({ cols, rows, seed, size, gap }) {
   const cells = [];
   for (let i = 0; i < cols * rows; i++) {
     const tone = Math.floor(unit(i, seed) * 5) + 1;

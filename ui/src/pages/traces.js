@@ -21,7 +21,7 @@ import {
 } from "../ui.js";
 import { chartHead, httpBadge, resultsBox, showLog, statsChart } from "./logs.js";
 
-export const KINDS = ["internal", "server", "client", "producer", "consumer"];
+const KINDS = ["internal", "server", "client", "producer", "consumer"];
 const TRACE_ID = /^[0-9a-f]{32}$/i;
 const PERIODS = [
   { label: "Last hour", ms: 3600_000 },

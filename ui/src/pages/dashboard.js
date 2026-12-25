@@ -12,7 +12,7 @@ const STATS_MS = 10_000;
 const api = (path, key) => app.pb.send(path, { method: "GET", requestKey: key });
 
 /** "812ms", "1.24s", "2m 05s": seconds from 1s up so an outlier never reads "140976.0ms". */
-export function fmtMs(v) {
+function fmtMs(v) {
   if (v == null || isNaN(v)) return "–";
   if (v < 1) return `${v.toFixed(2)}ms`;
   if (v < 1000) return `${v.toFixed(v < 10 ? 1 : 0)}ms`;

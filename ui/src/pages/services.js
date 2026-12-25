@@ -4,7 +4,7 @@ import { age, shortNode } from "./queue.js";
 
 const api = (path, opts = {}) => app.pb.send(`/api/services${path}`, { method: "GET", ...opts });
 
-export const serviceKind = (s) =>
+const serviceKind = (s) =>
   ({
     running: "success",
     starting: "info",
@@ -36,8 +36,8 @@ const OPS = {
   stopping: [],
 };
 
-/** A scheduler alarm (shared with the Crons page): no live serve runs it, so no schedule is enqueued. */
-export function schedulerAlarm(items) {
+/** A scheduler alarm: no live serve runs it, so no schedule is enqueued. */
+function schedulerAlarm(items) {
   const sched = items.filter((v) => v.name === "scheduler" && v.alive !== false);
   if (!sched.length || sched.some((v) => v.state === "running")) return [];
   return [{

@@ -26,9 +26,9 @@ export const LEVELS = [
   { value: 8, label: "ERROR", kind: "danger" },
 ];
 
-export const ERRORS_FILTER = "level>=8||data.status>=400";
+const ERRORS_FILTER = "level>=8||data.status>=400";
 
-export function levelBadge(level) {
+function levelBadge(level) {
   const l = LEVELS.find((x) => x.value === level);
   return badge(l?.label || `L${level}`, l?.kind || "neutral");
 }
@@ -39,7 +39,7 @@ export function httpBadge(code) {
 }
 
 /** Merges the errors-only /api/logs/stats into the full stats: rows gain `errors` (0 when none). */
-export function withErrors(stats, errStats) {
+function withErrors(stats, errStats) {
   const errByDate = new Map(errStats.map((r) => [r.date, r.total]));
   return stats.map((r) => ({ ...r, errors: errByDate.get(r.date) || 0 }));
 }

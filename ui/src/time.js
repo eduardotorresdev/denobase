@@ -83,11 +83,6 @@ export function formatDateTime(value, opts) {
   return `${w.year}-${p2(w.month)}-${p2(w.day)} ${p2(w.hour)}:${p2(w.minute)}:${p2(w.second)}`;
 }
 
-/** "YYYY-MM-DD" in the app timezone. */
-export function formatDate(value) {
-  return formatDateTime(value).slice(0, 10);
-}
-
 /** "HH:MM:SS" in the app timezone. */
 export function formatTime(value) {
   return formatDateTime(value).slice(11);

@@ -31,7 +31,7 @@ const GUEST = {
 let bootstrapped = false;
 
 /** Loads what the shell needs once per session (collections for the sidebar, settings for the app name). */
-export async function bootstrap() {
+async function bootstrap() {
   if (bootstrapped) return;
   bootstrapped = true;
   await Promise.all([loadCollections(), loadSettings()]).catch((err) => {

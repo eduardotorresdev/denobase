@@ -74,16 +74,8 @@ const FIELDS = {
     ["oauth", "allowLoopback", "Allow loopback redirects (apps on the user's computer)", "bool"],
     ["oauth", "allowedRedirectHosts", "Redirect hosts allowed (comma separated, empty = any https host)", "list"],
   ],
-  s3: [
-    ["s3", "enabled", "Use S3 storage for record files", "bool"],
-    ["s3", "endpoint", "Endpoint", "text"],
-    ["s3", "bucket", "Bucket", "text"],
-    ["s3", "region", "Region", "text"],
-    ["s3", "accessKey", "Access key", "text"],
-    // GET never returns it: left empty, the saved secret stays.
-    ["s3", "secret", "Secret (leave empty to keep the saved one)", "password"],
-    ["s3", "forcePathStyle", "Force path-style addressing", "bool"],
-  ],
+  // The tab has its own editor: these keys only say what to save. GET never returns the secret: left empty, it stays.
+  s3: ["enabled", "endpoint", "bucket", "region", "accessKey", "secret", "forcePathStyle"].map((key) => ["s3", key]),
   batch: [
     ["batch", "enabled", "Enable batch API", "bool"],
     ["batch", "maxRequests", "Max requests per batch", "number"],
@@ -376,8 +368,7 @@ export function render(route) {
     }
     return t.input({
       className: () => err() ? "input invalid" : "input",
-      type: type === "number" ? "number" : type === "password" ? "password" : "text",
-      autocomplete: type === "password" ? "new-password" : undefined,
+      type: type === "number" ? "number" : "text",
       step: type === "number" ? "any" : undefined,
       value: () => data.form?.[sec]?.[key] ?? "",
       oninput: (e) => {
@@ -456,7 +447,7 @@ export function render(route) {
   function collectionsTab() {
     return t.div(
       { className: "list" },
-      app.store.collections.map((c) => collectionRow(c, c.id)),
+      app.store.collections.map(collectionRow),
     );
   }
 

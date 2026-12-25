@@ -100,9 +100,7 @@ export function confirm(message, opts = {}) {
 }
 
 /** "2024-01-02 03:04:05.678Z" (PB date) -> "2024-01-02 00:04:05" in the app timezone (see time.js). Empty -> "". */
-export function formatDate(value) {
-  return formatDateTime(value);
-}
+export { formatDateTime as formatDate };
 
 /** UTC "YYYY-MM-DD HH:MM:SS" of a Date, as PB filters expect. */
 export function pbDate(d) {
@@ -111,7 +109,7 @@ export function pbDate(d) {
 
 /** <time> with the app-timezone date and the raw UTC value as tooltip. */
 export function formattedDate(value) {
-  return t.time({ className: "date", title: value || "", textContent: formatDate(value) || "N/A" });
+  return t.time({ className: "date", title: value || "", textContent: formatDateTime(value) || "N/A" });
 }
 
 /** Bytes -> "1.2 MB". */
@@ -175,53 +173,6 @@ export function table(head, rows, className = "table") {
       t.thead({}, t.tr({}, head.map((h) => t.th(typeof h === "string" ? { textContent: h } : h)))),
       t.tbody({}, rows),
     ),
-  );
-}
-
-/** Big number + label (+ optional delta text). value/label may be functions. */
-export function stat(value, label, delta = "") {
-  return t.div(
-    { className: "stat" },
-    t.span({ className: "stat-value", textContent: value }),
-    t.span({ className: "stat-label", textContent: label }),
-    delta ? t.span({ className: "stat-delta", textContent: delta }) : null,
-  );
-}
-
-/** List row: title (element or text), description, actions (elements). opts: { href, onclick, lead }. */
-export function listRow(title, desc, actions = [], opts = {}) {
-  const tag = opts.href ? "a" : "div";
-  return t[tag](
-    { className: "list-row", href: opts.href, onclick: opts.onclick },
-    opts.lead || null,
-    t.div(
-      { className: "list-row-main" },
-      t.div({ className: "list-row-title" }, typeof title === "string" ? t.span({ textContent: title }) : title),
-      desc ? t.div({ className: "list-row-desc", textContent: desc }) : null,
-    ),
-    t.div({ className: "list-row-actions" }, ...[].concat(actions)),
-  );
-}
-
-/** Tabbed code block: snippets = [{ label, code }]. Dark code panel with a Copy button. */
-export function codeTabs(snippets) {
-  const s = store({ i: 0 });
-  return t.div(
-    { className: "code-tabs" },
-    t.div(
-      { className: "tabs" },
-      snippets.map((x, i) =>
-        t.button({
-          type: "button",
-          className: () => `tab ${s.i === i ? "active" : ""}`,
-          textContent: x.label,
-          onclick: () => s.i = i,
-        })
-      ),
-      t.span({ className: "spacer" }),
-      copyButton(() => snippets[s.i].code),
-    ),
-    t.pre({ className: "code", textContent: () => snippets[s.i].code }),
   );
 }
 
@@ -367,10 +318,4 @@ export function field(label, input, error = "") {
     input,
     t.span({ className: "field-error", textContent: error }),
   );
-}
-
-/** Truncated text with full value as tooltip. */
-export function ellipsis(text, max = 60) {
-  const s = text == null ? "" : String(text);
-  return t.span({ className: "ellipsis", title: s, textContent: s.length > max ? s.slice(0, max) + "…" : s });
 }
