@@ -9,11 +9,11 @@ import type { OAuthSession } from "./types.ts";
 const NAME = "denobase_oauth";
 
 /** __Host- needs Secure, so plain-http (local dev) issuers use the bare name. */
-export function cookieName(issuer: string): string {
-  return issuer.startsWith("https:") ? `__Host-${NAME}` : NAME;
+export function cookieName(issuer: string, name = NAME): string {
+  return issuer.startsWith("https:") ? `__Host-${name}` : name;
 }
 
-export function readCookie(c: Context<AppEnv>, name: string): string | null {
+function readCookie(c: Context<AppEnv>, name: string): string | null {
   const header = c.req.header("cookie") ?? "";
   for (const part of header.split(";")) {
     const i = part.indexOf("=");
@@ -22,17 +22,12 @@ export function readCookie(c: Context<AppEnv>, name: string): string | null {
   return null;
 }
 
-export function setSessionCookie(c: Context<AppEnv>, issuer: string, id: string, maxAge: number): void {
+/** Without maxAge, for the life of the browser session. */
+function setCookie(c: Context<AppEnv>, issuer: string, name: string, value: string, maxAge?: number): void {
+  const age = maxAge === undefined ? "" : `; Max-Age=${maxAge}`;
   const secure = issuer.startsWith("https:") ? "; Secure" : "";
-  c.header(
-    "Set-Cookie",
-    `${cookieName(issuer)}=${id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}`,
-    { append: true },
-  );
-}
-
-export function clearSessionCookie(c: Context<AppEnv>, issuer: string): void {
-  setSessionCookie(c, issuer, "", 0);
+  const cookie = `${cookieName(issuer, name)}=${value}; Path=/; HttpOnly; SameSite=Lax${age}${secure}`;
+  c.header("Set-Cookie", cookie, { append: true });
 }
 
 /**
@@ -81,18 +76,17 @@ export function startSession(
     userAgent: (c.req.header("user-agent") ?? "").slice(0, 200),
     ipHash: sha256(realIp(c, o.http)),
   });
-  setSessionCookie(c, issuer, id, ttl);
+  setCookie(c, issuer, NAME, id, ttl);
   return s;
 }
 
 export function endSession(o: OAuthCtx, c: Context<AppEnv>, issuer: string): void {
   const id = readCookie(c, cookieName(issuer));
   if (id) o.db.prepare(`DELETE FROM _oauth_sessions WHERE idHash = ?`).run(sha256(id));
-  clearSessionCookie(c, issuer);
+  setCookie(c, issuer, NAME, "", 0);
 }
 
 const BIND = "denobase_oauth_b";
-const bindName = (issuer: string) => issuer.startsWith("https:") ? `__Host-${BIND}` : BIND;
 
 /**
  * The browser's binding id: a cookie for the life of the browser session, set the first time it opens
@@ -100,18 +94,17 @@ const bindName = (issuer: string) => issuer.startsWith("https:") ? `__Host-${BIN
  * handoff code used elsewhere).
  */
 export function bindBrowser(c: Context<AppEnv>, issuer: string): string {
-  let id = readCookie(c, bindName(issuer));
+  let id = readCookie(c, cookieName(issuer, BIND));
   if (!id || id.length > 100) {
     id = randomToken();
-    const secure = issuer.startsWith("https:") ? "; Secure" : "";
-    c.header("Set-Cookie", `${bindName(issuer)}=${id}; Path=/; HttpOnly; SameSite=Lax${secure}`, { append: true });
+    setCookie(c, issuer, BIND, id);
   }
   return sha256(id);
 }
 
 /** Whether this request comes from the browser whose binding hash is `bindHash`. */
 export function sameBrowser(c: Context<AppEnv>, issuer: string, bindHash: string): boolean {
-  const id = readCookie(c, bindName(issuer));
+  const id = readCookie(c, cookieName(issuer, BIND));
   return !!id && !!bindHash && id.length <= 100 && safeEqual(sha256(id), bindHash);
 }
 
