@@ -3,7 +3,7 @@ import { formatBytes } from "./ui.js";
 import { formatDateTime } from "./time.js";
 
 /** "local" / "s3:bucket@endpoint" as people read it. */
-export function storageName(label) {
+function storageName(label) {
   if (!label || label === "local") return "local storage";
   return label.startsWith("s3:") ? `S3 ${label.slice(3)}` : label;
 }
