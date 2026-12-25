@@ -160,7 +160,6 @@ export function render(route) {
     const val = () => Number(data.form?.[sec]?.[key] ?? 0);
     const idxOf = (v) => Math.max(0, LEVELS.findIndex(([l]) => l === v));
     const frac = (v) => idxOf(v) / (LEVELS.length - 1);
-    const pos = spring(frac(val()), { stiffness: 0.08, damping: 0.5 });
     const counts = store({ byLevel: null });
     let dragging = false;
 
@@ -207,7 +206,7 @@ export function render(route) {
       const f = i / (BARS - 1);
       return t.i({ className: "level-bar", style: `--f:${f};height:${25 + f * 75}%` });
     });
-    pos.subscribe((p) => {
+    const glide = spring(frac(val()), { stiffness: 0.08, damping: 0.5 }, (p) => {
       root.style.setProperty("--pos", String(p));
       // A bar is "logged" (coloured) when its centre is at or left of the thumb.
       bars.forEach((b, i) => b.classList.toggle("off", (i + 0.5) / BARS > p));
@@ -218,13 +217,13 @@ export function render(route) {
       const r = root.getBoundingClientRect();
       return Math.min(1, Math.max(0, (e.clientX - r.left - 9) / (r.width - 18)));
     };
-    const move = (e) => pos.set(rawAt(e));
+    const move = (e) => glide(rawAt(e));
     const up = () => {
       dragging = false;
       globalThis.removeEventListener("pointermove", move);
       globalThis.removeEventListener("pointerup", up);
       globalThis.removeEventListener("pointercancel", up);
-      pos.set(frac(val()));
+      glide(frac(val()));
     };
     const setLevel = (l) => data.form[sec][key] = l;
 
@@ -240,7 +239,7 @@ export function render(route) {
         value: () => String(idxOf(val())),
         ariaValueText: () => {
           const v = val();
-          if (!dragging) pos.set(frac(v)); // keyboard, click, reset and load glide via the spring
+          if (!dragging) glide(frac(v)); // keyboard, click, reset and load glide via the spring
           return LEVELS[idxOf(v)][1];
         },
         oninput: (e) => setLevel(LEVELS[Number(e.target.value)][0]),
