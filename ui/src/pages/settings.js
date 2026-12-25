@@ -8,6 +8,7 @@ import {
   modal,
   onUnmount,
   page,
+  switchButton,
   table,
   toast,
   toastError,
@@ -287,18 +288,12 @@ export function render(route) {
   const loggingOn = (sec, key) => Number(data.form?.[sec]?.[key] ?? 0) > 0;
 
   function loggingSwitch(sec, key) {
-    return t.button({
-      type: "button",
-      role: "switch",
-      className: "switch",
-      ariaChecked: () => String(loggingOn(sec, key)),
-      onclick: () => {
-        if (loggingOn(sec, key)) {
-          lastDays = Number(data.form[sec][key]);
-          data.form[sec][key] = 0;
-        } else data.form[sec][key] = lastDays || 7;
-      },
-    }, t.span({ className: "switch-knob" }));
+    return switchButton(() => loggingOn(sec, key), () => {
+      if (loggingOn(sec, key)) {
+        lastDays = Number(data.form[sec][key]);
+        data.form[sec][key] = 0;
+      } else data.form[sec][key] = lastDays || 7;
+    });
   }
 
   function retention(sec, key, err) {

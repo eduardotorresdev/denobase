@@ -310,6 +310,14 @@ export function onUnmount(el, fn) {
   return el;
 }
 
+/** On/off switch; `on` is a function. */
+export function switchButton(on, onclick, props) {
+  return t.button(
+    { type: "button", role: "switch", className: "switch", ariaChecked: () => String(on()), onclick, ...props },
+    t.span({ className: "switch-knob" }),
+  );
+}
+
 /** Labeled form field wrapper; error is a string or () => string. */
 export function field(label, input, error = "") {
   return t.label(

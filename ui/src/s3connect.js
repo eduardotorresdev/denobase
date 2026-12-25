@@ -3,7 +3,7 @@
  * paste any bucket URL to fill the form, pick the provider by name, and watch a staged check of the unsaved draft
  * (reach, sign in, bucket, write, read back, clean up) with one-click fixes for what the server points out.
  */
-import { onUnmount } from "./ui.js";
+import { field, onUnmount, switchButton } from "./ui.js";
 import { errMessage } from "./pb.js";
 import {
   checkable,
@@ -49,8 +49,7 @@ export function storageEditor(opts) {
     paste: "",
     pasteNote: "",
     flash: [],
-    showAdvanced: false,
-    check: null, // { running, result, error, key }
+    check: null, // { key } with running, result or error
   });
 
   const p = () => provider(ui.provider);
@@ -74,7 +73,7 @@ export function storageEditor(opts) {
   function syncEndpoint() {
     const pv = p();
     if (pv.fixedRegion) cfg.region = pv.fixedRegion;
-    if (pv.endpoint) cfg.endpoint = pv.endpoint({ region: cfg.region, account: ui.account });
+    cfg.endpoint = pv.endpoint({ region: cfg.region, account: ui.account });
   }
 
   function pickProvider(id) {
@@ -82,7 +81,7 @@ export function storageEditor(opts) {
     ui.provider = id;
     const pv = p();
     if (pv.regions && !pv.regions.includes(cfg.region)) cfg.region = pv.regions[0];
-    if (!pv.endpoint && !pv.fixedRegion && !cfg.region) cfg.region = "us-east-1";
+    if (!pv.endpoint && !cfg.region) cfg.region = "us-east-1";
     if (pv.endpoint) syncEndpoint();
     else if (detectProvider(cfg.endpoint).id !== id) cfg.endpoint = "";
     if (typeof pv.pathStyle === "boolean") cfg.forcePathStyle = pv.pathStyle;
@@ -106,9 +105,10 @@ export function storageEditor(opts) {
       keys.push(k);
     }
     if (!cfg.region) cfg.region = "us-east-1";
-    const names = { endpoint: "endpoint", bucket: "bucket", region: "region", forcePathStyle: "addressing style" };
     ui.pasteNote = keys.length
-      ? `Filled ${keys.map((k) => names[k]).join(", ")} from the URL${cfg.accessKey ? "." : ". Now the keys."}`
+      ? `Filled ${keys.map((k) => k === "forcePathStyle" ? "addressing style" : k).join(", ")} from the URL${
+        cfg.accessKey ? "." : ". Now the keys."
+      }`
       : "Already matches the form.";
     flash(keys);
     ui.paste = "";
@@ -123,7 +123,7 @@ export function storageEditor(opts) {
   async function runCheck() {
     clearTimeout(timer);
     const key = draftKey();
-    ui.check = { running: true, result: null, error: "", key };
+    ui.check = { running: true, key };
     try {
       const result = await app.pb.send(CHECK, {
         method: "POST",
@@ -131,13 +131,13 @@ export function storageEditor(opts) {
         headers: { "content-type": "application/json" },
         requestKey: `s3-check-${filesystem}`,
       });
-      if (draftKey() === key) ui.check = { running: false, result, error: "", key };
+      if (draftKey() === key) ui.check = { result, key };
     } catch (err) {
       if (err?.isAbort) return;
       const fe = err?.response?.data || {};
       const missing = Object.keys(fe).filter((k) => k !== "filesystem");
       const error = missing.includes("secret") ? "Enter the secret to check this access key." : errMessage(err);
-      if (draftKey() === key) ui.check = { running: false, result: null, error, key };
+      if (draftKey() === key) ui.check = { error, key };
     }
   }
 
@@ -255,17 +255,29 @@ export function storageEditor(opts) {
     );
   }
 
-  const label = (text, ...children) =>
-    t.label({ className: "field" }, t.span({ className: "field-label", textContent: text }), ...children);
-  const err = (key) => t.span({ className: "field-error", textContent: () => opts.error(key) });
+  const labeled = (key, label, input) => field(label, input, () => opts.error(key));
+  /** Text field of the draft. */
+  const text = (key, label, props) =>
+    labeled(
+      key,
+      label,
+      t.input({
+        className: fieldClass(key, "input mono"),
+        spellcheck: false,
+        value: () => cfg[key],
+        oninput: (e) => cfg[key] = e.target.value.trim(),
+        ...props,
+      }),
+    );
 
   function where() {
-    return () => {
-      const pv = p();
-      const parts = [];
-      if (pv.account) {
-        parts.push(label(
-          "Account ID",
+    const pv = p();
+    return t.div(
+      { className: "s3-grid" },
+      pv.account
+        ? t.label(
+          { className: "field" },
+          t.span({ className: "field-label", textContent: "Account ID" }),
           t.input({
             className: fieldClass("account", "input mono"),
             placeholder: "32-character id from the R2 dashboard",
@@ -276,10 +288,11 @@ export function storageEditor(opts) {
               syncEndpoint();
             },
           }),
-        ));
-      }
-      if (pv.regions) {
-        parts.push(label(
+        )
+        : null,
+      pv.regions
+        ? labeled(
+          "region",
           "Region",
           t.select(
             {
@@ -295,49 +308,20 @@ export function storageEditor(opts) {
               t.option({ value: r, textContent: r, selected: () => cfg.region === r })
             ),
           ),
-          err("region"),
-        ));
-      }
-      if (!pv.endpoint) {
-        parts.push(label(
-          "Endpoint",
-          t.input({
-            className: fieldClass("endpoint", "input mono"),
-            placeholder: pv.id === "selfhosted" ? "http://localhost:9000" : "https://s3.example.com",
-            spellcheck: false,
-            value: () => cfg.endpoint,
-            oninput: (e) => {
-              cfg.endpoint = e.target.value.trim();
-              if (needsPathStyle(cfg.endpoint)) cfg.forcePathStyle = true;
-            },
-          }),
-          err("endpoint"),
-        ));
-        parts.push(label(
-          "Region",
-          t.input({
-            className: fieldClass("region", "input mono"),
-            placeholder: "us-east-1",
-            spellcheck: false,
-            value: () => cfg.region,
-            oninput: (e) => cfg.region = e.target.value.trim(),
-          }),
-          err("region"),
-        ));
-      }
-      parts.push(label(
-        "Bucket",
-        t.input({
-          className: fieldClass("bucket", "input mono"),
-          spellcheck: false,
-          placeholder: filesystem === "backups" ? "my-app-backups" : "my-app-files",
-          value: () => cfg.bucket,
-          oninput: (e) => cfg.bucket = e.target.value.trim(),
+        )
+        : null,
+      pv.endpoint ? null : [
+        text("endpoint", "Endpoint", {
+          placeholder: pv.id === "selfhosted" ? "http://localhost:9000" : "https://s3.example.com",
+          oninput: (e) => {
+            cfg.endpoint = e.target.value.trim();
+            if (needsPathStyle(cfg.endpoint)) cfg.forcePathStyle = true;
+          },
         }),
-        err("bucket"),
-      ));
-      return t.div({ className: "s3-grid" }, parts);
-    };
+        text("region", "Region", { placeholder: "us-east-1" }),
+      ],
+      text("bucket", "Bucket", { placeholder: filesystem === "backups" ? "my-app-backups" : "my-app-files" }),
+    );
   }
 
   function keys() {
@@ -345,18 +329,9 @@ export function storageEditor(opts) {
       { className: "stack s3-keys" },
       t.div(
         { className: "s3-grid" },
-        label(
-          "Access key",
-          t.input({
-            className: fieldClass("accessKey", "input mono"),
-            spellcheck: false,
-            autocomplete: "off",
-            value: () => cfg.accessKey,
-            oninput: (e) => cfg.accessKey = e.target.value.trim(),
-          }),
-          err("accessKey"),
-        ),
-        label(
+        text("accessKey", "Access key", { autocomplete: "off" }),
+        labeled(
+          "secret",
           "Secret",
           t.input({
             className: fieldClass("secret", "input mono"),
@@ -366,10 +341,9 @@ export function storageEditor(opts) {
             value: () => cfg.secret,
             oninput: (e) => cfg.secret = e.target.value.trim(),
           }),
-          err("secret"),
         ),
       ),
-      t.p({ className: "muted s3-hint", textContent: () => p().keyHint || "" }),
+      t.p({ className: "muted s3-hint", textContent: () => p().keyHint }),
     );
   }
 
@@ -380,14 +354,9 @@ export function storageEditor(opts) {
         { className: "s3-address-head" },
         t.span({ className: "muted", textContent: "Objects land at" }),
         t.span({ className: "spacer" }),
-        t.button({
-          type: "button",
-          role: "switch",
-          className: "switch",
+        switchButton(() => !!cfg.forcePathStyle, () => cfg.forcePathStyle = !cfg.forcePathStyle, {
           ariaLabel: "Force path-style addressing",
-          ariaChecked: () => String(!!cfg.forcePathStyle),
-          onclick: () => cfg.forcePathStyle = !cfg.forcePathStyle,
-        }, t.span({ className: "switch-knob" })),
+        }),
         t.span({
           className: "s3-address-mode",
           textContent: () => cfg.forcePathStyle ? "Path style" : "Virtual host",
@@ -408,10 +377,8 @@ export function storageEditor(opts) {
       const r = c?.result;
       const failed = r?.steps.find((s) => s.status === "fail");
       const stepState = (id, i) => {
-        if (!c) return "idle";
-        if (c.running) return "running";
-        if (!r) return "idle";
-        return r.steps[i]?.id === id ? r.steps[i].status : "idle";
+        if (c?.running) return "running";
+        return r?.steps[i]?.id === id ? r.steps[i].status : "idle";
       };
       const total = r ? r.steps.reduce((a, s) => a + s.ms, 0) : 0;
       const head = !c
@@ -492,7 +459,7 @@ export function storageEditor(opts) {
           { className: "s3-body" },
           pasteBar(),
           providers(),
-          where(),
+          where,
           keys(),
           addressing(),
           checkPanel(),

@@ -9,6 +9,7 @@ import {
   loadInto,
   modal,
   page,
+  switchButton,
   table,
   toast,
   toastError,
@@ -228,13 +229,7 @@ export function render(_route) {
         { className: "form auto-backup-form", onsubmit: (e) => (e.preventDefault(), !f.busy && save(close)) },
         t.label(
           { className: "field field-check" },
-          t.button({
-            type: "button",
-            role: "switch",
-            className: "switch",
-            ariaChecked: () => String(f.enabled),
-            onclick: () => f.enabled = !f.enabled,
-          }, t.span({ className: "switch-knob" })),
+          switchButton(() => f.enabled, () => f.enabled = !f.enabled),
           t.span({ className: "field-label", textContent: "Enable automatic backups" }),
         ),
         t.div(
