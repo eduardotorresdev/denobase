@@ -9,8 +9,9 @@ import { storageFromSettings } from "../../files/current.ts";
 import type { S3Config } from "../../settings/model.ts";
 import type { JobCtx } from "../../queue/types.ts";
 
-type JobContext = Pick<JobCtx, "span"> & Partial<Pick<JobCtx, "record">>;
 import type { Attrs, Span } from "../../telemetry/span.ts";
+
+type JobContext = Pick<JobCtx, "span"> & Partial<Pick<JobCtx, "record">>;
 
 export interface ArchiveInput {
   dataDir: string;
@@ -175,20 +176,5 @@ export function zipStream(files: [string, string][], counter: { bytes: number })
     zip.end();
     yield* drain();
   }
-  const it = chunks();
-  return new ReadableStream<Uint8Array>({
-    async pull(ctl) {
-      try {
-        const r = await it.next();
-        if (r.done) ctl.close();
-        else ctl.enqueue(r.value);
-      } catch (e) {
-        ctl.error(e);
-      }
-    },
-    async cancel() {
-      await it.return(undefined);
-      zip.terminate();
-    },
-  });
+  return ReadableStream.from(chunks());
 }
