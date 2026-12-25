@@ -1,6 +1,6 @@
 import { type CollectionConfig, type Field, LOCKED } from "../core/types.ts";
 import { ApiError, badRequest } from "../core/errors.ts";
-import { quoteIdent } from "../schema/mod.ts";
+import { isMany, quoteIdent } from "../schema/mod.ts";
 import { type Expr, type ExprGroup, FexprError, parse, type SignOp, type Token } from "./fexpr.ts";
 
 /**
@@ -111,7 +111,6 @@ interface RunState {
   alias: string;
   nullifyMissing: boolean;
   withMultiMatch: boolean;
-  mmAlias: string;
   mm: MultiMatch;
 }
 
@@ -123,6 +122,10 @@ function fail(reason: string): ApiError {
 const q = quoteIdent;
 const col = (alias: string, name: string) => `${q(alias)}.${q(name)}`;
 const NOT = (sql: string) => `NOT (${sql})`;
+const joinSql = (j: Join) => `LEFT JOIN ${j.table} ${q(j.alias)}${j.on ? ` ON ${j.on}` : ""}`;
+/** The alias a table takes inside the multi-match subquery, which repeats the path of the main query. */
+const mm = (alias: string) => `__mm_${alias}`;
+const NULL: Resolved = { id: "NULL", params: [] };
 
 const ALLOWED_FIELDS = [
   /^\w+[\w.:]*$/,
@@ -168,7 +171,7 @@ function getField(c: CollectionConfig, name: string): Field | undefined {
 }
 
 /** Stored as TEXT and compared as text: every single-valued field but numbers, checkboxes and json. */
-const textAffinity = (f: Field) => f.type !== "number" && f.type !== "checkbox" && f.type !== "json" && !isMultiple(f);
+const textAffinity = (f: Field) => f.type !== "number" && f.type !== "checkbox" && f.type !== "json" && !isMany(f);
 
 /**
  * A column that holds no NULL nor zero value, so COALESCE(col, '') orders as col does: the NOT NULL system columns of
@@ -177,11 +180,8 @@ const textAffinity = (f: Field) => f.type !== "number" && f.type !== "checkbox" 
 const neverEmpty = (c: CollectionConfig, f: Field) =>
   (!c.view && (f.name === "id" || f.name === "created" || f.name === "updated")) || !!f.required;
 
-/** PB MultiValuer: select, relation (file has no counterpart here). */
-// PB MultiValuer: select, relation and file.
+/** PB MultiValuer: select, relation and file. */
 const isMultiValuer = (f: Field) => f.type === "select" || f.type === "relationship" || f.type === "file";
-const isMultiple = (f: Field) =>
-  f.type === "file" ? (f.maxSelect ?? 1) > 1 : isMultiValuer(f) && !!(f as { hasMany?: boolean }).hasMany;
 
 function splitModifier(combined: string): [string, string] {
   const parts = combined.split(":");
@@ -213,7 +213,7 @@ function jsonExtract(column: string, path: string): string {
 function fieldColumn(alias: string, f: Field, isBase: boolean): string {
   const ref = col(alias, f.name);
   if (f.name === "id" || f.type === "json") return ref;
-  const zero = isMultiple(f) ? "'[]'" : f.type === "number" || f.type === "checkbox" ? "0" : "''";
+  const zero = isMany(f) ? "'[]'" : f.type === "number" || f.type === "checkbox" ? "0" : "''";
   const value = `COALESCE(${ref}, ${zero})`;
   return isBase ? value : `(CASE WHEN ${col(alias, "id")} IS NULL THEN NULL ELSE ${value} END)`;
 }
@@ -340,13 +340,7 @@ export class PbCompiler {
   /** ANDs a PB filter string into the compilation; throws ApiError 400 like PB on any parse/resolve error. */
   filter(raw: string): this {
     if (raw.length > MAX_FILTER_LENGTH) throw fail("max filter length limit reached");
-    let groups: ExprGroup[];
-    try {
-      groups = parse(raw);
-    } catch (e) {
-      throw e instanceof FexprError ? fail(e.message) : e;
-    }
-    const sql = this.groups(groups, { n: FILTER_EXPR_LIMIT });
+    const sql = this.compile(raw);
     this.where = this.where ? `${this.where} AND ${sql}` : sql;
     return this;
   }
@@ -383,8 +377,7 @@ export class PbCompiler {
 
   /** Placeholders become positional "?" in textual order, so a value used twice is bound twice. */
   build(): CompiledQuery {
-    const joins = this.joins.map((j) => `LEFT JOIN ${j.table} ${q(j.alias)}${j.on ? ` ON ${j.on}` : ""}`);
-    const jp = this.positional(joins.join("\n"));
+    const jp = this.positional(this.joins.map(joinSql).join("\n"));
     const w = this.positional(this.where);
     const o = this.positional(this.orderBy);
     if (o.params.length) throw fail("invalid sort expression");
@@ -407,10 +400,10 @@ export class PbCompiler {
     return { sql: out, params };
   }
 
-  private param(v: unknown): { id: string; name: string } {
-    const name = `p${++this.n}`;
+  private param(v: unknown): Resolved {
+    const name = this.unique("p");
     this.values.set(name, v);
-    return { id: `{:${name}}`, name };
+    return { id: `{:${name}}`, params: [name] };
   }
 
   private unique(prefix: string): string {
@@ -548,7 +541,7 @@ export class PbCompiler {
   }
 
   private multiMatchSql(m: MultiMatch): string {
-    const joins = m.joins.map((j) => ` LEFT JOIN ${j.table} ${q(j.alias)}${j.on ? ` ON ${j.on}` : ""}`).join("");
+    const joins = m.joins.map((j) => ` ${joinSql(j)}`).join("");
     return `SELECT ${m.value} as "multiMatchValue" FROM ${m.fromTable} ${q(m.fromAlias)}${joins} WHERE ${
       col(m.fromAlias, "id")
     } = ${col(m.targetAlias, "id")}`;
@@ -586,30 +579,20 @@ export class PbCompiler {
     switch (t.type) {
       case "identifier": {
         const macro = MACROS[t.literal];
-        if (macro) {
-          const p = this.param(macro(this.ctx.now?.() ?? new Date()));
-          return { id: p.id, params: [p.name] };
-        }
+        if (macro) return this.param(macro(this.ctx.now?.() ?? new Date()));
         try {
-          const r = this.resolve(t.literal);
-          if (r.id) return r;
+          return this.resolve(t.literal);
         } catch (e) {
           const norm = NORMALIZED[t.literal.toLowerCase()];
           if (norm) return { id: norm, params: [] };
           throw e;
         }
-        const norm = NORMALIZED[t.literal.toLowerCase()];
-        if (norm) return { id: norm, params: [] };
-        throw fail(`invalid identifier "${t.literal}"`);
       }
-      case "text": {
-        const p = this.param(t.literal);
-        return { id: p.id, params: [p.name] };
-      }
+      case "text":
+        return this.param(t.literal);
       case "number": {
         const n = Number(t.literal);
-        const p = this.param(Number.isFinite(n) ? n : 0);
-        return { id: p.id, params: [p.name] };
+        return this.param(Number.isFinite(n) ? n : 0);
       }
       case "function":
         return this.fn(t);
@@ -672,7 +655,8 @@ export class PbCompiler {
 
   // ---------------------------------------------------------------- record field resolver
 
-  private registerJoin(table: string, alias: string, on: string | undefined, c?: CollectionConfig): void {
+  private registerJoin(join: Join, c?: CollectionConfig): void {
+    const { alias } = join;
     if (!this.ctx.allowHidden && c) {
       // A collection without read access is superuser-only: PB treats all its fields as hidden.
       if (!c.access?.read || c.access.read === LOCKED) {
@@ -682,10 +666,27 @@ export class PbCompiler {
       if (rj) rj.collection = c;
       else this.ruleJoins.push({ collection: c, alias });
     }
-    const join: Join = { table, alias, on };
     const i = this.joins.findIndex((j) => j.alias === alias);
     if (i >= 0) this.joins[i] = join;
     else this.joins.push(join);
+  }
+
+  /** Moves the path to c, at alias: the joins that lead there go to the query and, mirrored, to the multi-match. */
+  private hop(s: RunState, c: CollectionConfig, alias: string, joins: (from: string, to: string) => Join[]): void {
+    for (const j of joins(s.alias, alias)) this.registerJoin(j, j.alias === alias ? c : undefined);
+    s.mm.joins.push(...joins(mm(s.alias), mm(alias)));
+    s.collection = c;
+    s.alias = alias;
+  }
+
+  /** What sql reads at the path and, when the path may match many rows, the same read in the multi-match. */
+  private value(s: RunState, sql: (alias: string) => string, nullFallback?: NullFallback): Resolved {
+    const out: Resolved = { id: sql(s.alias), params: [], nullFallback };
+    if (s.withMultiMatch) {
+      s.mm.value = sql(mm(s.alias));
+      out.multiMatch = s.mm;
+    }
+    return out;
   }
 
   /** PB RecordFieldResolver.Resolve for one identifier. */
@@ -699,12 +700,11 @@ export class PbCompiler {
       alias,
       nullifyMissing: props[0] === "@request",
       withMultiMatch: false,
-      mmAlias: "__mm_" + alias,
-      mm: { targetAlias: alias, fromTable: q(this.base.slug), fromAlias: "__mm_" + alias, value: "", joins: [] },
+      mm: { targetAlias: alias, fromTable: q(this.base.slug), fromAlias: mm(alias), value: "", joins: [] },
     };
     if (props[0] === "@collection") return this.collectionField(s, fieldName);
     if (props[0] === "@request") {
-      if (!this.ctx.request) return { id: "NULL", params: [] };
+      if (!this.ctx.request) return NULL;
       if (fieldName.startsWith("@request.auth.")) return this.authField(s, fieldName);
       if (fieldName.startsWith("@request.body.") && props.length > 2) {
         const [name, modifier] = splitModifier(props[2]);
@@ -740,9 +740,9 @@ export class PbCompiler {
       if (f?.type === "number" && /^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*$/.test(value)) value = Number(value);
     } else if (value !== null && value !== undefined && typeof value === "object") value = JSON.stringify(value);
     if (modifier !== "" && modifier !== "lower") throw fail(`invalid modifier sequence ${last}:${modifier}`);
-    if (value === null || value === undefined) return { id: "NULL", params: [] };
+    if (value === null || value === undefined) return NULL;
     const p = this.param(value);
-    return { id: modifier === "lower" ? `LOWER(${p.id})` : p.id, params: [p.name] };
+    return modifier === "lower" ? { ...p, id: `LOWER(${p.id})` } : p;
   }
 
   private collectionField(s: RunState, fieldName: string): Resolved {
@@ -750,12 +750,9 @@ export class PbCompiler {
     const [nameOrId, alias] = s.props[1].split(":");
     const c = this.collection(nameOrId);
     if (!c) throw fail(`failed to load collection "${s.props[1]}" from field path "${fieldName}"`);
-    s.collection = c;
-    s.alias = alias ? `__collection_alias_${alias}` : `__collection_${c.slug}`;
     s.withMultiMatch = true;
-    this.registerJoin(q(c.slug), s.alias, undefined, c);
-    s.mmAlias = "__mm_" + s.alias;
-    s.mm.joins.push({ table: q(c.slug), alias: s.mmAlias });
+    const to = alias ? `__collection_alias_${alias}` : `__collection_${c.slug}`;
+    this.hop(s, c, to, (_, to) => [{ table: q(c.slug), alias: to }]);
     s.props = s.props.slice(2);
     return this.activeProps(s, fieldName);
   }
@@ -763,16 +760,11 @@ export class PbCompiler {
   private authField(s: RunState, fieldName: string): Resolved {
     const auth = this.ctx.request?.auth;
     const c = auth ? this.collection(auth.collection) : undefined;
-    if (!auth || !c) return { id: "NULL", params: [] };
+    if (!auth || !c) return NULL;
     if (PLAIN_AUTH_FIELDS.has(fieldName.slice("@request.auth.".length))) return this.staticField(s.props.slice(1));
-    const authId = auth.record.id;
-    s.collection = c;
-    s.alias = `__auth_${c.slug}`;
-    const p1 = this.param(authId);
-    this.registerJoin(q(c.slug), s.alias, `${col(s.alias, "id")} = ${p1.id}`, c);
-    s.mmAlias = "__mm_" + s.alias;
-    const p2 = this.param(authId);
-    s.mm.joins.push({ table: q(c.slug), alias: s.mmAlias, on: `${col(s.mmAlias, "id")} = ${p2.id}` });
+    this.hop(s, c, `__auth_${c.slug}`, (_, to) => [
+      { table: q(c.slug), alias: to, on: `${col(to, "id")} = ${this.param(auth.record.id).id}` },
+    ]);
     s.props = s.props.slice(2);
     return this.activeProps(s, fieldName);
   }
@@ -783,7 +775,7 @@ export class PbCompiler {
 
   private bodyChanged(f: Field): Resolved {
     const name = f.name;
-    const sql = this.compileNested(`@request.body.${name}:isset = true && @request.body.${name} != ${name}`);
+    const sql = this.compile(`@request.body.${name}:isset = true && @request.body.${name} != ${name}`);
     const placeholder = `@changed@${name}${this.unique("_")}`;
     return {
       id: placeholder,
@@ -793,8 +785,8 @@ export class PbCompiler {
     };
   }
 
-  /** A nested filter compiled into this compilation's joins and values (PB reuses the resolver the same way). */
-  private compileNested(raw: string): string {
+  /** A filter, or one nested in it, compiled into this compilation's joins and values (PB reuses the resolver too). */
+  private compile(raw: string): string {
     let groups: ExprGroup[];
     try {
       groups = parse(raw);
@@ -806,7 +798,7 @@ export class PbCompiler {
 
   private bodyLower(f: Field): Resolved {
     const p = this.param(castString(this.body()[f.name]));
-    return { id: `LOWER(${p.id})`, params: [p.name] };
+    return { ...p, id: `LOWER(${p.id})` };
   }
 
   private bodyLength(f: Field): Resolved {
@@ -817,19 +809,12 @@ export class PbCompiler {
   private bodyEach(s: RunState, f: Field): Resolved {
     if (!isMultiValuer(f)) throw fail(`field "${f.name}" doesn't support multivalue operations`);
     const raw = JSON.stringify(toSlice(this.body()[f.name]));
-    const p = this.param(raw);
-    const jeAlias = `__dataEach_je_${f.name}`;
-    this.registerJoin(`json_each(${p.id})`, jeAlias, undefined);
-    const out: Resolved = { id: col(jeAlias, "value"), params: [] };
-    if (isMultiple(f)) s.withMultiMatch = true;
-    if (s.withMultiMatch) {
-      const p2 = this.param(raw);
-      const jeAlias2 = "__mm_" + jeAlias;
-      s.mm.joins.push({ table: `json_each(${p2.id})`, alias: jeAlias2 });
-      s.mm.value = col(jeAlias2, "value");
-      out.multiMatch = s.mm;
-    }
-    return out;
+    const each = (alias: string): Join => ({ table: `json_each(${this.param(raw).id})`, alias });
+    s.alias = `__dataEach_je_${f.name}`;
+    this.registerJoin(each(s.alias));
+    if (isMany(f)) s.withMultiMatch = true;
+    if (s.withMultiMatch) s.mm.joins.push(each(mm(s.alias)));
+    return this.value(s, (alias) => col(alias, "value"));
   }
 
   private bodyRelationField(s: RunState, f: Field): Resolved {
@@ -837,14 +822,15 @@ export class PbCompiler {
     const target = this.collection(f.relationTo);
     if (!target) throw fail(`failed to load collection "${f.relationTo}" from data field "${f.name}"`);
     const ids = [...new Set(toSlice(this.body()[f.name]).map(castString).filter((x) => x !== ""))];
-    if (ids.length === 0) return { id: "NULL", params: [] };
-    s.collection = target;
-    s.alias = `__data_${target.slug}_${f.name}`;
-    const inList = () => ids.map((id) => this.param(id).id).join(", ");
-    this.registerJoin(q(target.slug), s.alias, `${col(s.alias, "id")} IN (${inList()})`, target);
-    if (isMultiple(f)) s.withMultiMatch = true;
-    s.mmAlias = "__mm_" + s.alias;
-    s.mm.joins.push({ table: q(target.slug), alias: s.mmAlias, on: `${col(s.mmAlias, "id")} IN (${inList()})` });
+    if (ids.length === 0) return NULL;
+    if (isMany(f)) s.withMultiMatch = true;
+    this.hop(s, target, `__data_${target.slug}_${f.name}`, (_, to) => [
+      {
+        table: q(target.slug),
+        alias: to,
+        on: `${col(to, "id")} IN (${ids.map((id) => this.param(id).id).join(", ")})`,
+      },
+    ]);
     s.props = s.props.slice(3);
     return this.activeProps(s, f.name);
   }
@@ -870,22 +856,13 @@ export class PbCompiler {
             if (/^-?\d+$/.test(p)) path += `[${clean}]`;
             else path += (j > 0 ? "." : "") + clean;
           });}
-        const out: Resolved = {
-          id: jsonExtract(col(s.alias, prop), path),
-          params: [],
-          nullFallback: NullFallback.Disabled,
-        };
-        if (s.withMultiMatch) {
-          s.mm.value = jsonExtract(col(s.mmAlias, prop), path);
-          out.multiMatch = s.mm;
-        }
-        return out;
+        return this.value(s, (alias) => jsonExtract(col(alias, prop), path), NullFallback.Disabled);
       }
 
       if (i >= MAX_NESTED_RELS) throw fail(`max nested relations reached for field "${prop}"`);
 
       if (!field) {
-        if (!this.backRelation(s, c, prop)) return { id: "NULL", params: [] };
+        if (!this.backRelation(s, c, prop)) return NULL;
         continue;
       }
 
@@ -896,31 +873,12 @@ export class PbCompiler {
       // "rel.id" on a single relation is the rel column itself: no join, like PB.
       if (!field.hasMany && i === total - 2 && s.props[i + 1] === "id") return this.finalize(s, c, field.name);
 
-      const prefixed = col(s.alias, field.name);
-      const newAlias = `${s.alias}_${field.name}`;
-      if (!field.hasMany) {
-        this.registerJoin(q(target.slug), newAlias, `${col(newAlias, "id")} = ${prefixed}`, target);
-      } else {
-        const jeAlias = `__je_${newAlias}`;
-        this.registerJoin(jsonEach(prefixed), jeAlias, undefined);
-        this.registerJoin(q(target.slug), newAlias, `${col(newAlias, "id")} = ${col(jeAlias, "value")}`, target);
-      }
-      s.collection = target;
-      s.alias = newAlias;
-
       if (field.hasMany) s.withMultiMatch = true;
-      const newAlias2 = `${s.mmAlias}_${field.name}`;
-      const prefixed2 = col(s.mmAlias, field.name);
-      if (!field.hasMany) {
-        s.mm.joins.push({ table: q(target.slug), alias: newAlias2, on: `${col(newAlias2, "id")} = ${prefixed2}` });
-      } else {
-        const jeAlias2 = `${s.mmAlias}_${field.name}_je`;
-        s.mm.joins.push(
-          { table: jsonEach(prefixed2), alias: jeAlias2 },
-          { table: q(target.slug), alias: newAlias2, on: `${col(newAlias2, "id")} = ${col(jeAlias2, "value")}` },
-        );
-      }
-      s.mmAlias = newAlias2;
+      this.hop(s, target, `${s.alias}_${field.name}`, (from, to) => {
+        const rel = col(from, field.name), je = `__je_${to}`;
+        const join = (id: string): Join => ({ table: q(target.slug), alias: to, on: `${col(to, "id")} = ${id}` });
+        return field.hasMany ? [{ table: jsonEach(rel), alias: je }, join(col(je, "value"))] : [join(rel)];
+      });
     }
     throw fail(`failed to resolve field "${fieldName}"`);
   }
@@ -945,42 +903,20 @@ export class PbCompiler {
     if (backField.relationTo !== c.slug) {
       return missing(`invalid collection reference of a back relation field "${m[2]}"`);
     }
-    const newAlias = `${s.alias}_${prop}`;
-    const multiple = !!backField.hasMany;
-    const backCol = (alias: string) => col(alias, backField.name);
-    if (!multiple) {
-      this.registerJoin(q(back.slug), newAlias, `${backCol(newAlias)} = ${col(s.alias, "id")}`, back);
-    } else {
-      const je = `__je_${newAlias}`;
-      this.registerJoin(
-        q(back.slug),
-        newAlias,
-        `${col(s.alias, "id")} IN (SELECT ${col(je, "value")} FROM ${jsonEach(backCol(newAlias))} ${q(je)})`,
-        back,
-      );
-    }
-    s.collection = back;
-    s.alias = newAlias;
-
-    if (multiple) s.withMultiMatch = true;
+    if (backField.hasMany) s.withMultiMatch = true;
     else if (!s.withMultiMatch) {
       // A unique single relation can point back at most once, so no multi-match is needed.
       const unique = !!backField.unique ||
         (back.indexes ?? []).some((ix) => ix.unique && ix.fields.length === 1 && ix.fields[0] === backField.name);
       s.withMultiMatch = !unique;
     }
-    const newAlias2 = `${s.mmAlias}_${prop}`;
-    if (!multiple) {
-      s.mm.joins.push({ table: q(back.slug), alias: newAlias2, on: `${backCol(newAlias2)} = ${col(s.mmAlias, "id")}` });
-    } else {
-      const je2 = `__je_${newAlias2}`;
-      s.mm.joins.push({
-        table: q(back.slug),
-        alias: newAlias2,
-        on: `${col(s.mmAlias, "id")} IN (SELECT ${col(je2, "value")} FROM ${jsonEach(backCol(newAlias2))} ${q(je2)})`,
-      });
-    }
-    s.mmAlias = newAlias2;
+    this.hop(s, back, `${s.alias}_${prop}`, (from, to) => {
+      const rel = col(to, backField.name), id = col(from, "id"), je = `__je_${to}`;
+      const on = backField.hasMany
+        ? `${id} IN (SELECT ${col(je, "value")} FROM ${jsonEach(rel)} ${q(je)})`
+        : `${rel} = ${id}`;
+      return [{ table: q(back.slug), alias: to, on }];
+    });
     return true;
   }
 
@@ -988,60 +924,38 @@ export class PbCompiler {
     const [name, modifier] = splitModifier(prop);
     const field = getField(c, name);
     if (!field) {
-      if (s.nullifyMissing) return { id: "NULL", params: [] };
+      if (s.nullifyMissing) return NULL;
       throw fail(`unknown field "${name}"`);
     }
     if (field.hidden && !this.ctx.allowHidden) throw fail(`non-filterable field "${name}"`);
-    const isBase = s.alias === this.baseAlias;
-    const column = (alias: string) => col(alias, field.name);
+    const read = (alias: string) => fieldColumn(alias, field, alias === this.baseAlias);
 
     if (modifier === "length" && isMultiValuer(field)) {
-      const out: Resolved = { id: jsonArrayLength(column(s.alias)), params: [] };
-      if (s.withMultiMatch) {
-        s.mm.value = jsonArrayLength(column(s.mmAlias));
-        out.multiMatch = s.mm;
-      }
-      return out;
+      return this.value(s, (alias) => jsonArrayLength(col(alias, name)));
     }
 
     if (modifier === "each" && isMultiValuer(field)) {
-      const jeAlias = `__je_${s.alias}_${field.name}`;
-      this.registerJoin(jsonEach(fieldColumn(s.alias, field, isBase)), jeAlias, undefined);
-      const out: Resolved = { id: col(jeAlias, "value"), params: [] };
-      if (isMultiple(field)) s.withMultiMatch = true;
-      if (s.withMultiMatch) {
-        const jeAlias2 = `__je_${s.mmAlias}_${field.name}`;
-        s.mm.joins.push({ table: jsonEach(fieldColumn(s.mmAlias, field, false)), alias: jeAlias2 });
-        s.mm.value = col(jeAlias2, "value");
-        out.multiMatch = s.mm;
-      }
-      return out;
-    }
-
-    const out: Resolved = { id: fieldColumn(s.alias, field, isBase), params: [] };
-    if (s.withMultiMatch) {
-      s.mm.value = fieldColumn(s.mmAlias, field, false);
-      out.multiMatch = s.mm;
-    } else if (isBase && !modifier && textAffinity(field)) {
-      out.bare = { column: column(s.alias), sortable: neverEmpty(c, field) };
-    }
-
-    // Only auth records with a public email may be matched on it.
-    if (field.name === "email" && !this.ctx.allowHidden && c.auth) {
-      const alias = s.alias;
-      out.afterBuild = (expr) => `((${expr}) AND (${col(alias, "emailVisibility")} = TRUE))`;
+      const je = (alias: string) => `__je_${alias}_${name}`;
+      const each = (alias: string): Join => ({ table: jsonEach(read(alias)), alias: je(alias) });
+      this.registerJoin(each(s.alias));
+      if (isMany(field)) s.withMultiMatch = true;
+      if (s.withMultiMatch) s.mm.joins.push(each(mm(s.alias)));
+      return this.value(s, (alias) => col(je(alias), "value"));
     }
 
     // json_extract so top-level primitives stored as json compare like their SQL equivalent (PB #4068).
-    if (field.type === "json") {
-      out.nullFallback = NullFallback.Disabled;
-      out.id = jsonExtract(column(s.alias), "");
-      if (s.withMultiMatch) s.mm.value = jsonExtract(column(s.mmAlias), "");
+    const json = field.type === "json";
+    const out = this.value(s, (alias) => {
+      const sql = json ? jsonExtract(col(alias, name), "") : read(alias);
+      return modifier === "lower" ? `LOWER(${sql})` : sql;
+    }, json ? NullFallback.Disabled : undefined);
+    if (!s.withMultiMatch && s.alias === this.baseAlias && !modifier && textAffinity(field)) {
+      out.bare = { column: col(s.alias, name), sortable: neverEmpty(c, field) };
     }
 
-    if (modifier === "lower") {
-      out.id = `LOWER(${out.id})`;
-      if (s.withMultiMatch) s.mm.value = `LOWER(${s.mm.value})`;
+    // Only auth records with a public email may be matched on it.
+    if (name === "email" && !this.ctx.allowHidden && c.auth) {
+      out.afterBuild = (expr) => `((${expr}) AND (${col(s.alias, "emailVisibility")} = TRUE))`;
     }
     return out;
   }
