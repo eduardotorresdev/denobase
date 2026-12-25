@@ -171,78 +171,21 @@ function plainCharset(raw: Uint8Array, limit: number): string {
   }
 }
 
-const isWs = (b: number) => b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d || b === 0x0c;
+/** The bytes as text, without the BOM. */
+const textOf = (raw: Uint8Array) => new TextDecoder().decode(raw);
+/** The same without the leading whitespace the sniffers skip. */
+const trimmed = (raw: Uint8Array) => textOf(raw).replace(/^[ \t\n\f\r]+/, "");
 
-function trimStart(raw: Uint8Array): Uint8Array {
-  let i = 0;
-  if (startsWith(raw, Uint8Array.from([0xef, 0xbb, 0xbf]))) i = 3;
-  while (i < raw.length && isWs(raw[i])) i++;
-  return raw.subarray(i);
-}
+/** WHATWG's HTML sniff: one of these tags in any case, then a tag-terminating byte. */
+const HTML = /^<(?:!DOCTYPE HTML|HTML|HEAD|SCRIPT|IFRAME|H1|DIV|FONT|TABLE|A|STYLE|TITLE|B|BODY|BR|P|!--)[ >]/i;
 
-/** Case-insensitive prefix followed by a tag-terminating byte, WHATWG's HTML sniff. */
-const HTML_SIGS = [
-  "<!DOCTYPE HTML",
-  "<HTML",
-  "<HEAD",
-  "<SCRIPT",
-  "<IFRAME",
-  "<H1",
-  "<DIV",
-  "<FONT",
-  "<TABLE",
-  "<A",
-  "<STYLE",
-  "<TITLE",
-  "<B",
-  "<BODY",
-  "<BR",
-  "<P",
-  "<!--",
-];
-const html: Matcher = (raw) => {
-  const t = trimStart(raw);
-  return HTML_SIGS.some((s) => {
-    if (t.length <= s.length) return false;
-    for (let i = 0; i < s.length; i++) {
-      let b = t[i];
-      if (b >= 0x61 && b <= 0x7a) b -= 0x20;
-      if (b !== s.charCodeAt(i)) return false;
-    }
-    const end = t[s.length];
-    return end === 0x20 || end === 0x3e;
-  });
-};
-
-const xml: Matcher = (raw) => startsWith(trimStart(raw), bytesOf("<?xml"));
-
-/** An <svg root, after an optional xml declaration, comments and a doctype. */
-const svg: Matcher = (raw) => {
-  let s = new TextDecoder().decode(trimStart(raw));
-  for (;;) {
-    s = s.trimStart();
-    if (s.startsWith("<?xml")) {
-      const e = s.indexOf("?>");
-      if (e === -1) return false;
-      s = s.slice(e + 2);
-    } else if (s.startsWith("<!--")) {
-      const e = s.indexOf("-->");
-      if (e === -1) return false;
-      s = s.slice(e + 3);
-    } else if (/^<!doctype/i.test(s)) {
-      const e = s.indexOf(">");
-      if (e === -1) return false;
-      s = s.slice(e + 1);
-    } else break;
-  }
-  return /^<svg[\s>]/i.test(s);
-};
+/** What may come before the root of an SVG: xml declarations, comments and doctypes. */
+const SVG_PROLOGUE = /^(?:\s*(?:<\?xml[^]*?\?>|<!(?=--)[^]*?-->|<![Dd][Oo][Cc][Tt][Yy][Pp][Ee][^>]*>))+/;
 
 /** An object or array that parses, or a valid prefix of one when the bytes were cut at the read limit. */
 const json: Matcher = (raw, limit) => {
-  const t = trimStart(raw);
-  if (t[0] !== 0x7b && t[0] !== 0x5b) return false;
-  const s = new TextDecoder().decode(t);
+  const s = trimmed(raw);
+  if (s[0] !== "{" && s[0] !== "[") return false;
   try {
     JSON.parse(s);
     return true;
@@ -325,7 +268,7 @@ function jsonPrefixOk(s: string): boolean {
 
 /** mimetype's sv(): encoding/csv over at most 10 records, consistent field counts, more than 1 field and 1 line. */
 const sv = (sep: string): Matcher => (raw, limit) => {
-  let s = new TextDecoder().decode(raw);
+  let s = textOf(raw);
   const cut = raw.length >= limit;
   if (cut) {
     // The last line may be cut; mimetype drops it.
@@ -407,21 +350,26 @@ const zipChildren: Node[] = [
 ];
 
 const textChildren: Node[] = [
-  { mime: "text/html; charset=utf-8", ext: ".html", match: html },
-  { mime: "image/svg+xml", ext: ".svg", match: svg },
-  { mime: "text/xml; charset=utf-8", ext: ".xml", aliases: ["application/xml"], match: xml },
-  { mime: "text/x-php", ext: ".php", match: (raw) => /^<\?php/i.test(new TextDecoder().decode(trimStart(raw))) },
+  { mime: "text/html; charset=utf-8", ext: ".html", match: (raw) => HTML.test(trimmed(raw)) },
+  { mime: "image/svg+xml", ext: ".svg", match: (raw) => /^\s*<svg[\s>]/i.test(textOf(raw).replace(SVG_PROLOGUE, "")) },
+  {
+    mime: "text/xml; charset=utf-8",
+    ext: ".xml",
+    aliases: ["application/xml"],
+    match: (raw) => trimmed(raw).startsWith("<?xml"),
+  },
+  { mime: "text/x-php", ext: ".php", match: (raw) => /^\uFEFF?<\?php/i.test(trimmed(raw)) },
   { mime: "application/json", ext: ".json", match: json },
   { mime: "text/rtf", ext: ".rtf", aliases: ["application/rtf"], match: prefix("{\\rtf") },
   { mime: "text/csv", ext: ".csv", match: sv(",") },
   { mime: "text/tab-separated-values", ext: ".tsv", match: sv("\t") },
-  { mime: "text/vcard", ext: ".vcf", match: (raw) => /^BEGIN:VCARD\r?\n/i.test(new TextDecoder().decode(raw)) },
+  { mime: "text/vcard", ext: ".vcf", match: (raw) => /^BEGIN:VCARD\r?\n/i.test(textOf(raw)) },
   {
     mime: "text/calendar",
     ext: ".ics",
-    match: (raw) => /^BEGIN:VCALENDAR\r?\n/i.test(new TextDecoder().decode(raw)),
+    match: (raw) => /^BEGIN:VCALENDAR\r?\n/i.test(textOf(raw)),
   },
-  { mime: "text/vtt", ext: ".vtt", match: (raw) => /^(﻿)?WEBVTT([ \t\r\n]|$)/.test(new TextDecoder().decode(raw)) },
+  { mime: "text/vtt", ext: ".vtt", match: (raw) => /^(﻿)?WEBVTT([ \t\r\n]|$)/.test(textOf(raw)) },
 ];
 
 const ROOT: Node[] = [
