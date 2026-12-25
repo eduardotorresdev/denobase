@@ -6,7 +6,7 @@ import { badRequest } from "../core/errors.ts";
 import type { AttrValue, SpanEvent, SpanRecord } from "./span.ts";
 import { deleteInBatches, deleteOldestInBatches } from "../cron/tasks/batched_delete.ts";
 import type { Page } from "../logs/mod.ts";
-import { histIndex, histQuantile } from "./histogram.ts";
+import { type Hist, histAdd, histIndex, histParse, histQuantile, histText, hourWindow } from "./histogram.ts";
 import { ADMIN_UI_ATTR } from "./instrument/http.ts";
 
 /** _spans read like a collection, as _logs is, so PB filter/sort compile against it (attributes.* included). */
@@ -142,24 +142,22 @@ export interface TraceOverview {
   cronFailed: { current: number; previous: number; hours: { date: string; failed: number }[] };
 }
 
-type Rollup = { hour: string; name: string; total: number; errors: number; hist: Record<number, number> };
+type HBucket = { total: number; errors: number; hist: Hist };
+const hbucket = (): HBucket => ({ total: 0, errors: 0, hist: new Map() });
+function hmerge(b: HBucket, r: HBucket) {
+  b.total += r.total;
+  b.errors += r.errors;
+  for (const [k, n] of r.hist) histAdd(b.hist, k, n);
+}
+type RollupRow = { hour: string; name: string; total: number; errors: number; hist: string };
+type Rollup = HBucket & { hour: string; name: string };
 function roll(acc: Map<string, Rollup>, hour: string, name: string, status: number, ms: number) {
-  const key = `${hour}\u0000${name}`;
-  let r = acc.get(key);
-  if (!r) acc.set(key, r = { hour, name, total: 0, errors: 0, hist: {} });
+  const r = acc.getOrInsertComputed(`${hour}\u0000${name}`, () => ({ hour, name, ...hbucket() }));
   r.total++;
-  if (Number(status) === 2) r.errors++;
-  const k = histIndex(Number(ms));
-  r.hist[k] = (r.hist[k] ?? 0) + 1;
+  if (status === 2) r.errors++;
+  histAdd(r.hist, histIndex(ms));
 }
 
-type HBucket = { total: number; errors: number; hist: Map<number, number> };
-const hbucket = (): HBucket => ({ total: 0, errors: 0, hist: new Map() });
-function hmerge(b: HBucket, r: { total: number; errors: number }, hist: Record<string, number>) {
-  b.total += Number(r.total);
-  b.errors += Number(r.errors);
-  for (const [k, n] of Object.entries(hist)) b.hist.set(Number(k), (b.hist.get(Number(k)) ?? 0) + n);
-}
 function hfigures(b: HBucket): TraceFigures {
   return {
     total: b.total,
@@ -241,15 +239,9 @@ export class Spans {
       `INSERT OR REPLACE INTO _spans_hourly (hour, name, total, errors, hist) VALUES (?, ?, ?, ?, ?)`,
     );
     for (const r of acc.values()) {
-      const old = get.get(r.hour, r.name) as { total: number; errors: number; hist: string } | undefined;
-      if (old) {
-        r.total += Number(old.total);
-        r.errors += Number(old.errors);
-        for (const [k, n] of Object.entries(parse(old.hist, {}) as Record<string, number>)) {
-          r.hist[Number(k)] = (r.hist[Number(k)] ?? 0) + n;
-        }
-      }
-      put.run(r.hour, r.name, r.total, r.errors, JSON.stringify(r.hist));
+      const old = get.get(r.hour, r.name) as RollupRow | undefined;
+      if (old) hmerge(r, { ...old, hist: histParse(old.hist) });
+      put.run(r.hour, r.name, r.total, r.errors, histText(r.hist));
     }
   }
 
@@ -433,18 +425,16 @@ export class Spans {
    * Routes rank only with at least `minRoute` traces: a route seen 4 times has no p95 worth ranking.
    */
   overview(now: Date, hours = 24, minRoute = 20): TraceOverview {
-    const hourOf = (d: Date) => stamp(d).slice(0, 13);
-    const mid = hourOf(new Date(now.getTime() - (hours - 1) * 36e5));
-    const from = hourOf(new Date(now.getTime() - (2 * hours - 1) * 36e5));
+    const { mid, from } = hourWindow(now, hours);
     const rows = this.db.prepare(`SELECT hour, name, total, errors, hist FROM _spans_hourly WHERE hour >= ?`)
-      .all(from) as { hour: string; name: string; total: number; errors: number; hist: string }[];
+      .all(from) as RollupRow[];
     const cur = hbucket(), prev = hbucket(), byHour = new Map<string, HBucket>(), byName = new Map<string, HBucket>();
     const cronFailed = { current: 0, previous: 0, hours: new Map<string, number>() };
-    for (const r of rows) {
-      const hist = parse(r.hist, {}) as Record<string, number>;
-      const cronErrors = r.name.startsWith("cron ") ? Number(r.errors) : 0;
+    for (const row of rows) {
+      const r = { ...row, hist: histParse(row.hist) };
+      const cronErrors = r.name.startsWith("cron ") ? r.errors : 0;
       if (r.hour < mid) {
-        hmerge(prev, r, hist);
+        hmerge(prev, r);
         cronFailed.previous += cronErrors;
         continue;
       }
@@ -452,9 +442,9 @@ export class Spans {
         cronFailed.current += cronErrors;
         cronFailed.hours.set(r.hour, (cronFailed.hours.get(r.hour) ?? 0) + cronErrors);
       }
-      hmerge(cur, r, hist);
-      hmerge(byHour.get(r.hour) ?? byHour.set(r.hour, hbucket()).get(r.hour)!, r, hist);
-      hmerge(byName.get(r.name) ?? byName.set(r.name, hbucket()).get(r.name)!, r, hist);
+      hmerge(cur, r);
+      hmerge(byHour.getOrInsertComputed(r.hour, hbucket), r);
+      hmerge(byName.getOrInsertComputed(r.name, hbucket), r);
     }
     return {
       current: hfigures(cur),
