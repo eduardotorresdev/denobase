@@ -79,14 +79,14 @@ export class S3Client {
     const query = req.query ?? [];
     const url = this.#url(req.key ?? "", query);
     const date = amzDate();
-    const payloadHash = req.body && req.signBody ? await sha256Hex(req.body) : UNSIGNED;
+    const payloadHash = req.body && req.signBody ? sha256Hex(req.body) : UNSIGNED;
     const headers: Record<string, string> = {
       ...Object.fromEntries(Object.entries(req.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])),
       host: url.host,
       "x-amz-date": date,
       "x-amz-content-sha256": payloadHash,
     };
-    const { authorization } = await signature({
+    const { authorization } = signature({
       method: req.method,
       // URL normalizes the path the way fetch will put it on the wire.
       path: url.pathname,
