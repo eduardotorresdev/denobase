@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { atomic } from "./aux_db.ts";
 import { stamp } from "../core/time.ts";
 import { type Hist, histAdd, histIndex, histParse, histQuantile, histText, hourWindow } from "./histogram.ts";
 
@@ -49,37 +50,36 @@ export class RequestStats {
       `INSERT OR REPLACE INTO _requests_hourly (hour, total, e4xx, e5xx, "authFailed", hist) VALUES (?, ?, ?, ?, ?, ?)`,
     );
     const own = !this.db.isTransaction;
-    if (own) this.db.exec("BEGIN");
     try {
-      for (const [hour, pend] of pending) {
-        // Merged on a copy: a failed flush hands `pending` back, and it must hold only what was never written.
-        const h = { ...pend, hist: new Map(pend.hist) };
-        const old = get.get(hour) as HourRow | undefined;
-        if (old) merge(h, { ...old, hist: histParse(old.hist) });
-        put.run(hour, h.total, h.e4xx, h.e5xx, h.authFailed, histText(h.hist));
-      }
-      const addMinute = this.db.prepare(
-        `INSERT INTO _requests_minutely (minute, total, e5xx, "authFailed") VALUES (?, ?, ?, ?)
+      atomic(this.db, "BEGIN", () => {
+        for (const [hour, pend] of pending) {
+          // Merged on a copy: a failed flush hands `pending` back, and it must hold only what was never written.
+          const h = { ...pend, hist: new Map(pend.hist) };
+          const old = get.get(hour) as HourRow | undefined;
+          if (old) merge(h, { ...old, hist: histParse(old.hist) });
+          put.run(hour, h.total, h.e4xx, h.e5xx, h.authFailed, histText(h.hist));
+        }
+        const addMinute = this.db.prepare(
+          `INSERT INTO _requests_minutely (minute, total, e5xx, "authFailed") VALUES (?, ?, ?, ?)
          ON CONFLICT (minute) DO UPDATE SET total = total + excluded.total, e5xx = e5xx + excluded.e5xx,
          "authFailed" = "authFailed" + excluded."authFailed"`,
-      );
-      let newest = "";
-      for (const [minute, h] of minutes) {
-        addMinute.run(minute, h.total, h.e5xx, h.authFailed);
-        if (minute > newest) newest = minute;
-      }
-      // Two hours behind the newest minute written: enough for a sliding hour, and the table stays tiny.
-      if (newest) {
-        const cut = stamp(new Date(new Date(`${newest.replace(" ", "T")}:00Z`).getTime() - 2 * 36e5)).slice(0, 16);
-        this.db.prepare(`DELETE FROM _requests_minutely WHERE minute < ?`).run(cut);
-      }
-      if (own) this.db.exec("COMMIT");
+        );
+        let newest = "";
+        for (const [minute, h] of minutes) {
+          addMinute.run(minute, h.total, h.e5xx, h.authFailed);
+          if (minute > newest) newest = minute;
+        }
+        // Two hours behind the newest minute written: enough for a sliding hour, and the table stays tiny.
+        if (newest) {
+          const cut = stamp(new Date(new Date(`${newest.replace(" ", "T")}:00Z`).getTime() - 2 * 36e5)).slice(0, 16);
+          this.db.prepare(`DELETE FROM _requests_minutely WHERE minute < ?`).run(cut);
+        }
+      });
     } catch (e) {
       // Counts are best effort: a failed flush must never fail the request that triggered it. Rolled back (a busy db),
       // they go back to the pending ones and the next flush writes them; inside a caller's transaction nothing is
       // known about what stays, so they are dropped rather than counted twice.
       if (own) {
-        this.db.exec("ROLLBACK");
         this.#pending = pending;
         this.#minutes = minutes;
       }

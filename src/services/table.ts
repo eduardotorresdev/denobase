@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { atomic } from "../telemetry/aux_db.ts";
 import type { ServiceState } from "./types.ts";
 
 /** How often a node writes its services' rows and renews its singleton leases. */
@@ -39,8 +40,7 @@ function json(v: unknown): string | null {
 
 /** Writes this node's rows (all of them, one transaction) and drops the ones it no longer has. */
 export function writeStates(aux: DatabaseSync, node: string, states: ServiceState[], now: number): void {
-  aux.exec("BEGIN IMMEDIATE");
-  try {
+  atomic(aux, "BEGIN IMMEDIATE", () => {
     const up = aux.prepare(
       `INSERT OR REPLACE INTO _services (node, name, state, since, startedAt, retries, lastExitAt, lastExitReason,
          singleton, detail, addr, stats, beat) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -64,11 +64,7 @@ export function writeStates(aux: DatabaseSync, node: string, states: ServiceStat
     }
     aux.prepare(`DELETE FROM _services WHERE node = ? AND name NOT IN (SELECT value FROM json_each(?))`)
       .run(node, JSON.stringify(states.map((s) => s.name)));
-    aux.exec("COMMIT");
-  } catch (e) {
-    aux.exec("ROLLBACK");
-    throw e;
-  }
+  });
 }
 
 export function removeStates(aux: DatabaseSync, node: string): void {

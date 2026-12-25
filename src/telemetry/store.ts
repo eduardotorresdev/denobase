@@ -1,8 +1,8 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { CollectionConfig } from "../core/types.ts";
-import { type CompiledQuery, compilePb, parsePbSort } from "../query/pbfilter.ts";
 import { stamp } from "../core/time.ts";
 import { badRequest } from "../core/errors.ts";
+import { atomic, compileOver, paging } from "./aux_db.ts";
 import type { AttrValue, SpanEvent, SpanRecord } from "./span.ts";
 import { deleteInBatches, deleteOldestInBatches } from "../cron/tasks/batched_delete.ts";
 import type { Page } from "../logs/mod.ts";
@@ -207,28 +207,21 @@ export class Spans {
    */
   #ensureRollup(): void {
     if (this.db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_spans_hourly'`).get()) return;
-    const own = !this.db.isTransaction;
-    if (own) this.db.exec("BEGIN IMMEDIATE");
-    try {
+    atomic(this.db, "BEGIN IMMEDIATE", () => {
       // Another connection (the job worker) may have built it while this one waited for the lock.
-      if (!this.db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_spans_hourly'`).get()) {
-        this.db.exec(`CREATE TABLE _spans_hourly (hour TEXT NOT NULL, name TEXT NOT NULL, total INTEGER NOT NULL,
+      if (this.db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_spans_hourly'`).get()) return;
+      this.db.exec(`CREATE TABLE _spans_hourly (hour TEXT NOT NULL, name TEXT NOT NULL, total INTEGER NOT NULL,
           errors INTEGER NOT NULL, hist TEXT NOT NULL, PRIMARY KEY (hour, name)) WITHOUT ROWID`);
-        const roots = this.db.prepare(
-          `SELECT created, name, status, duration FROM "_spans"
+      const roots = this.db.prepare(
+        `SELECT created, name, status, duration FROM "_spans"
            WHERE root = 1 AND json_extract(attributes, '$."${ADMIN_UI_ATTR}"') IS NULL`,
-        );
-        const acc = new Map<string, Rollup>();
-        for (const r of roots.iterate() as Iterable<Record<string, unknown>>) {
-          roll(acc, String(r.created).slice(0, 13), String(r.name), Number(r.status), Number(r.duration));
-        }
-        this.#mergeRollup(acc);
+      );
+      const acc = new Map<string, Rollup>();
+      for (const r of roots.iterate() as Iterable<Record<string, unknown>>) {
+        roll(acc, String(r.created).slice(0, 13), String(r.name), Number(r.status), Number(r.duration));
       }
-      if (own) this.db.exec("COMMIT");
-    } catch (e) {
-      if (own) this.db.exec("ROLLBACK");
-      throw e;
-    }
+      this.#mergeRollup(acc);
+    });
   }
 
   /** Adds hour/name partials onto the stored rows (inside the caller's transaction). */
@@ -254,10 +247,8 @@ export class Spans {
       `INSERT OR REPLACE INTO _spans (id, "traceId", "parentId", name, kind, status, start, duration, root,
        "rootName", attributes, events, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
-    const own = !this.db.isTransaction;
     const acc = new Map<string, Rollup>();
-    if (own) this.db.exec("BEGIN");
-    try {
+    atomic(this.db, "BEGIN", () => {
       for (const s of spans) {
         const created = stamp(new Date(Math.floor(s.start / 1000)));
         // The admin UI's own requests stay out of the home's figures (ADMIN_UI_ATTR, set by the HTTP middleware).
@@ -282,24 +273,7 @@ export class Spans {
         );
       }
       this.#mergeRollup(acc);
-      if (own) this.db.exec("COMMIT");
-    } catch (e) {
-      if (own) this.db.exec("ROLLBACK");
-      throw e;
-    }
-  }
-
-  #compile(filter?: string, sort?: string): CompiledQuery {
-    try {
-      return compilePb(SPANS, { filter: filter || undefined, sort: sort ? parsePbSort(sort) : undefined }, {
-        collections: [SPANS],
-        request: null,
-        allowHidden: true,
-        flatJsonKeys: true,
-      });
-    } catch {
-      throw badRequest("Invalid filter format.");
-    }
+    });
   }
 
   /**
@@ -309,7 +283,7 @@ export class Spans {
    */
   #roots(q: TraceQuery = {}): { sql: string; params: SQLInputValue[] } {
     const { filter, since } = typeof q === "string" ? { filter: q, since: undefined } : q;
-    const pb = this.#compile(filter);
+    const pb = compileOver(SPANS, filter, undefined, true);
     const params: SQLInputValue[] = [];
     let sql = `"_spans"."root" = 1`;
     if (since) {
@@ -331,10 +305,9 @@ export class Spans {
   listTraces(
     q: { filter?: string; since?: string; sort?: string; page?: number; perPage?: number } = {},
   ): Page<TraceSummary> {
-    const page = q.page && q.page > 0 ? q.page : 1;
-    const perPage = Math.min(q.perPage && q.perPage > 0 ? q.perPage : 30, 500);
+    const { page, perPage } = paging(q, 500);
     const where = this.#roots({ filter: q.filter, since: q.since });
-    const order = this.#compile(undefined, q.sort || "-start").orderBy;
+    const order = compileOver(SPANS, undefined, q.sort || "-start", true).orderBy;
     const totalItems = Number(
       (this.db.prepare(`SELECT COUNT(*) AS n FROM "_spans" WHERE ${where.sql}`).get(...where.params) as { n: number })
         .n,
