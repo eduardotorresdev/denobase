@@ -17,31 +17,22 @@ const QUERY = {
 
 const expandFields = { expand: QUERY.expand, fields: QUERY.fields };
 
-/** Example value per PB field type (for the response example). */
+const DATE = "2026-01-01 12:00:00.000Z";
+const EXAMPLES = {
+  number: 0,
+  bool: false,
+  date: DATE,
+  autodate: DATE,
+  relation: "RELATION_RECORD_ID",
+  file: "filename.jpg",
+  json: {},
+  email: "test@example.com",
+};
+
+/** Example value of a field (for the response example). */
 function example(f) {
-  switch (f.type) {
-    case "number":
-      return 0;
-    case "bool":
-      return false;
-    case "date":
-    case "autodate":
-      return "2026-01-01 12:00:00.000Z";
-    case "relation":
-      return f.maxSelect > 1 ? ["RELATION_RECORD_ID"] : "RELATION_RECORD_ID";
-    case "file":
-      return f.maxSelect > 1 ? ["filename.jpg"] : "filename.jpg";
-    case "json":
-      return {};
-    case "select": {
-      const v = f.values?.[0] ?? "";
-      return f.maxSelect > 1 ? [v] : v;
-    }
-    case "email":
-      return "test@example.com";
-    default:
-      return f.name === "id" ? "RECORD_ID" : "text";
-  }
+  const one = f.type === "select" ? f.values?.[0] ?? "" : EXAMPLES[f.type] ?? (f.name === "id" ? "RECORD_ID" : "text");
+  return f.maxSelect > 1 && ["relation", "file", "select"].includes(f.type) ? [one] : one;
 }
 
 function record(col) {
@@ -68,7 +59,10 @@ const ERR = {
   404: pbError(404, "The requested resource wasn't found."),
 };
 
-/** Operations of a collection: request, responses, SDK code and the body its example sends (`send`). */
+/**
+ * Operations of a collection: request, responses, SDK code (`dart` only when more than the declaration differs from
+ * `js`) and the body its example sends (`send`).
+ */
 function operations(col) {
   const n = col.name;
   const rec = record(col);
@@ -141,7 +135,6 @@ function operations(col) {
         path: `${records}/:id`,
         responses: { 204: null, 400: pbError(400, "Failed to delete record."), 403: ERR[403], 404: ERR[404] },
         js: `await pb.collection('${n}').delete('RECORD_ID');`,
-        dart: `await pb.collection('${n}').delete('RECORD_ID');`,
       },
       {
         id: "realtime",
@@ -218,7 +211,6 @@ function operations(col) {
           404: ERR[404],
         },
         js: `const authData = await pb.collection('${n}').authRefresh();`,
-        dart: `final authData = await pb.collection('${n}').authRefresh();`,
       },
       {
         id: "passwordReset",
@@ -230,8 +222,6 @@ function operations(col) {
         responses: { 204: null, 400: pbError(400, "An error occurred while validating the submitted data.") },
         js:
           `await pb.collection('${n}').requestPasswordReset('test@example.com');\n\n// ---\n// (optional) in your custom confirmation page:\n// ---\nawait pb.collection('${n}').confirmPasswordReset(\n  'RESET_TOKEN',\n  'NEW_PASSWORD',\n  'NEW_PASSWORD_CONFIRM',\n);`,
-        dart:
-          `await pb.collection('${n}').requestPasswordReset('test@example.com');\n\n// (optional) in your custom confirmation page:\nawait pb.collection('${n}').confirmPasswordReset(\n  'RESET_TOKEN',\n  'NEW_PASSWORD',\n  'NEW_PASSWORD_CONFIRM',\n);`,
         send: { email: "test@example.com" },
       },
       {
@@ -244,8 +234,6 @@ function operations(col) {
         responses: { 204: null, 400: pbError(400, "An error occurred while validating the submitted data.") },
         js:
           `await pb.collection('${n}').requestVerification('test@example.com');\n\n// ---\n// (optional) in your custom confirmation page:\n// ---\nawait pb.collection('${n}').confirmVerification('VERIFICATION_TOKEN');`,
-        dart:
-          `await pb.collection('${n}').requestVerification('test@example.com');\n\n// (optional) in your custom confirmation page:\nawait pb.collection('${n}').confirmVerification('VERIFICATION_TOKEN');`,
         send: { email: "test@example.com" },
       },
       {
@@ -264,7 +252,6 @@ function operations(col) {
           },
         },
         js: `const result = await pb.collection('${n}').listAuthMethods();`,
-        dart: `final result = await pb.collection('${n}').listAuthMethods();`,
       },
     );
   }
@@ -277,6 +264,8 @@ function snippets(op, baseUrl) {
   const url = baseUrl + op.path.replace(":id", "RECORD_ID") + (op.search || "");
   const json = op.send ? JSON.stringify(op.send, null, 2) : "";
   const needsAuth = op.auth || ["create", "update", "delete", "batch"].includes(op.id);
+
+  const dart = op.dart ?? op.js.replace("const ", "final ").replaceAll("// ---\n", "");
 
   const curl = [
     `curl -X ${method} '${url}'`,
@@ -334,7 +323,7 @@ function snippets(op, baseUrl) {
     },
     {
       label: "Dart",
-      code: `import 'package:pocketbase/pocketbase.dart';\n\nfinal pb = PocketBase('${baseUrl}');\n\n...\n\n${op.dart}`,
+      code: `import 'package:pocketbase/pocketbase.dart';\n\nfinal pb = PocketBase('${baseUrl}');\n\n...\n\n${dart}`,
     },
     { label: "curl", code: curl },
     { label: "Python", code: py },
