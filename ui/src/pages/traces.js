@@ -14,14 +14,13 @@ import {
   loading,
   loadInto,
   page,
-  pager,
   pbDate,
   searchBar,
   table,
   toast,
   toggleChip,
 } from "../ui.js";
-import { showLog, statsChart } from "./logs.js";
+import { chartHead, resultsBox, showLog, statsChart } from "./logs.js";
 
 export const KINDS = ["internal", "server", "client", "producer", "consumer"];
 // OTel's UNSET is "no error recorded": shown as ok, like an explicit OK; only errors stand out.
@@ -52,11 +51,6 @@ function httpStatus(attrs) {
   const code = attrs?.["http.response.status_code"];
   if (!code) return null;
   return badge(String(code), code >= 500 ? "danger" : code >= 400 ? "warning" : "success");
-}
-
-/** Hourly stats rows -> the bar chart rows logs.js draws ({ date, total, errors }). */
-function chartRows(stats) {
-  return stats.map((r) => ({ date: r.date, total: r.total, errors: r.errors }));
 }
 
 /** Root filters: the chips speak of the trace (its root), not of any span inside it. */
@@ -178,40 +172,23 @@ function listPage(route) {
   }
 
   const chartBox = t.div({ className: "card" });
-  const tableBox = t.div({ className: "stack" });
 
   watch(() => {
     const sum = s.sum;
     chartBox.replaceChildren(
-      t.div(
-        { className: "card-head" },
-        t.div({ className: "card-title", style: "margin:0", textContent: "Traces per hour" }),
-        t.div(
-          { className: "legend" },
-          t.span({}, t.i(), `${sum.total} traces`),
-          t.span({}, t.i({ className: "err" }), `${sum.errors} errors`),
-          sum.total
-            ? t.span({
-              className: "mono muted",
-              textContent: `p50 ${ms(sum.p50)} · p95 ${ms(sum.p95)} · p99 ${ms(sum.p99)}`,
-            })
-            : null,
-        ),
+      chartHead(
+        "Traces per hour",
+        "traces",
+        sum.total,
+        sum.errors,
+        sum.total
+          ? t.span({
+            className: "mono muted",
+            textContent: `p50 ${ms(sum.p50)} · p95 ${ms(sum.p95)} · p99 ${ms(sum.p99)}`,
+          })
+          : null,
       ),
-      s.stats.length ? statsChart(chartRows(s.stats)) : s.loading ? loading() : empty("No traces for this filter."),
-    );
-  });
-
-  watch(() => {
-    if (s.error) return tableBox.replaceChildren(errorState(s.error, load));
-    if (s.loading && !s.items.length) return tableBox.replaceChildren(loading());
-    if (!s.items.length) return tableBox.replaceChildren(empty("No traces match the filter."));
-    tableBox.replaceChildren(
-      tracesTable(s.items, (tr) => (globalThis.location.hash = `#/traces/${tr.traceId}`)),
-      pager(s, (p) => {
-        s.page = p;
-        load();
-      }),
+      s.stats.length ? statsChart(s.stats) : s.loading ? loading() : empty("No traces for this filter."),
     );
   });
 
@@ -259,7 +236,12 @@ function listPage(route) {
       ),
     ),
     chartBox,
-    tableBox,
+    resultsBox(
+      s,
+      load,
+      "No traces match the filter.",
+      (items) => tracesTable(items, (tr) => (globalThis.location.hash = `#/traces/${tr.traceId}`)),
+    ),
   );
 }
 

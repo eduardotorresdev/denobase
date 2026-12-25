@@ -48,10 +48,10 @@ export function withErrors(stats, errStats) {
 
 /**
  * Bar chart of /api/logs/stats rows ({ date, total, errors? }), one bar per hour: total in blue,
- * the error share (when `errors` is present) in black on top. `height` in px.
+ * the error share (when `errors` is present) in black on top.
  */
-export function statsChart(rows, height = 120) {
-  const box = t.div({ className: "bars", style: `height:${height}px` });
+export function statsChart(rows) {
+  const box = t.div({ className: "bars", style: "height:120px" });
   if (!rows.length) return box;
   const max = Math.max(...rows.map((r) => r.total), 1);
   for (const r of rows) {
@@ -68,6 +68,37 @@ export function statsChart(rows, height = 120) {
       ),
     );
   }
+  return box;
+}
+
+/** Head of the hourly chart card (shared with Traces): title and legend. */
+export function chartHead(title, unit, total, errors, extra = null) {
+  return t.div(
+    { className: "card-head" },
+    t.div({ className: "card-title", style: "margin:0", textContent: title }),
+    t.div(
+      { className: "legend" },
+      t.span({}, t.i(), `${total} ${unit}`),
+      t.span({}, t.i({ className: "err" }), `${errors} errors`),
+      extra,
+    ),
+  );
+}
+
+/** Results under the filters (shared with Traces): the error, `rows(items)` with their pager, the spinner or `none`. */
+export function resultsBox(s, load, none, rows) {
+  const box = t.div({ className: "stack" });
+  watch(() => {
+    if (s.error) return box.replaceChildren(errorState(s.error, load));
+    if (!s.items.length) return box.replaceChildren(s.loading ? loading() : empty(none));
+    box.replaceChildren(
+      rows(s.items),
+      pager(s, (p) => {
+        s.page = p;
+        load();
+      }),
+    );
+  });
   return box;
 }
 
@@ -165,54 +196,14 @@ export function render(route) {
   }
 
   const chartBox = t.div({ className: "card" });
-  const tableBox = t.div({ className: "stack" });
 
   watch(() => {
     const rows = s.stats;
     const total = rows.reduce((a, r) => a + r.total, 0);
     const errors = rows.reduce((a, r) => a + (r.errors || 0), 0);
     chartBox.replaceChildren(
-      t.div(
-        { className: "card-head" },
-        t.div({ className: "card-title", style: "margin:0", textContent: "Requests per hour" }),
-        t.div(
-          { className: "legend" },
-          t.span({}, t.i(), `${total} requests`),
-          t.span({}, t.i({ className: "err" }), `${errors} errors`),
-        ),
-      ),
+      chartHead("Requests per hour", "requests", total, errors),
       rows.length ? statsChart(rows) : empty("No data for this filter."),
-    );
-  });
-
-  watch(() => {
-    if (s.error) return tableBox.replaceChildren(errorState(s.error, load));
-    if (s.loading && !s.items.length) return tableBox.replaceChildren(loading());
-    if (!s.items.length) return tableBox.replaceChildren(empty("No logs match the filter."));
-    tableBox.replaceChildren(
-      table(
-        ["Level", "Method", "Status", "URL / message", "Time", "Created"],
-        s.items.map((log) => {
-          const d = log.data || {};
-          return t.tr(
-            { className: "clickable", onclick: () => showLog(log) },
-            t.td(null, levelBadge(log.level)),
-            t.td({ className: "mono", textContent: d.method || "" }),
-            t.td(null, d.status ? badge(String(d.status), statusKind(d.status)) : null),
-            t.td({ className: "mono ellipsis", title: d.url || log.message, textContent: d.url || log.message }),
-            t.td({
-              className: "muted mono",
-              textContent: d.execTime != null ? `${Number(d.execTime).toFixed(1)}ms` : "",
-            }),
-            t.td(null, formattedDate(log.created)),
-          );
-        }),
-        "table table-dense",
-      ),
-      pager(s, (p) => {
-        s.page = p;
-        load();
-      }),
     );
   });
 
@@ -236,6 +227,25 @@ export function render(route) {
       ),
     ),
     chartBox,
-    tableBox,
+    resultsBox(s, load, "No logs match the filter.", (items) =>
+      table(
+        ["Level", "Method", "Status", "URL / message", "Time", "Created"],
+        items.map((log) => {
+          const d = log.data || {};
+          return t.tr(
+            { className: "clickable", onclick: () => showLog(log) },
+            t.td(null, levelBadge(log.level)),
+            t.td({ className: "mono", textContent: d.method || "" }),
+            t.td(null, d.status ? badge(String(d.status), statusKind(d.status)) : null),
+            t.td({ className: "mono ellipsis", title: d.url || log.message, textContent: d.url || log.message }),
+            t.td({
+              className: "muted mono",
+              textContent: d.execTime != null ? `${Number(d.execTime).toFixed(1)}ms` : "",
+            }),
+            t.td(null, formattedDate(log.created)),
+          );
+        }),
+        "table table-dense",
+      )),
   );
 }
