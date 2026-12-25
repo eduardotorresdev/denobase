@@ -7,6 +7,7 @@ import { findOne } from "../store/sqlite.ts";
 import { signToken, verifyToken } from "../auth/jwt.ts";
 import { allFields } from "../engine/fields.ts";
 import { recordDir } from "../engine/files.ts";
+import { truthy } from "./form.ts";
 import { serveContent } from "./serve_content.ts";
 import { DEFAULT_THUMB_SIZES, THUMB_CONTENT_TYPES, thumbName, thumbsDir, thumbsFor } from "../files/thumbs.ts";
 
@@ -66,8 +67,6 @@ function contentType(name: string, uploaded: string): string {
   if (manual) return BY_EXT[ext];
   return uploaded || BY_EXT[ext] || "application/octet-stream";
 }
-
-const truthy = (v: string | undefined) => ["1", "t", "true"].includes((v ?? "").toLowerCase());
 
 export function fileRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
   app.post("/api/files/token", async (c) => {

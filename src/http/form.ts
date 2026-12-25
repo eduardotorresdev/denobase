@@ -17,6 +17,12 @@ export const notEmail: FieldError = { code: "validation_is_email", message: "Mus
 
 export const str = (v: unknown): string => (typeof v === "string" ? v : "");
 
+/** A query value that says yes, in any case. */
+export const truthy = (v = ""): boolean => ["1", "t", "true"].includes(v.toLowerCase());
+
+/** A query value made only of digits; anything else counts as not sent. */
+export const digits = (v = ""): number | undefined => (/^\d+$/.test(v) ? Number(v) : undefined);
+
 /** ozzo ValidateStruct: every failing field at once, under one message. */
 export function validate(
   fields: Record<string, FieldError | null | undefined>,
