@@ -2,8 +2,10 @@ import { backup, type DatabaseSync } from "node:sqlite";
 import { dbPath, runTask } from "../workers/mod.ts";
 import archiveTask, { type ArchiveInput } from "./tasks/archive.ts";
 import type { ExtractInput } from "./tasks/extract.ts";
-import { type BackupInfo, BackupStore, pruneBackups } from "./store.ts";
-import type { BlobInfo, BlobObject, BlobRange } from "../files/storage.ts";
+import { type BackupInfo, listBackups, pruneBackups, writeBackup } from "./store.ts";
+import { validKey } from "./name.ts";
+import { CurrentStorage } from "../files/current.ts";
+import { type BlobInfo, type BlobObject, type BlobRange, type BlobStore, FsStorage } from "../files/storage.ts";
 import type { S3Config } from "../settings/model.ts";
 import { swapDataDir, TRASH_DIR } from "./restore.ts";
 import { openDb } from "../core/db.ts";
@@ -22,7 +24,11 @@ export { autoBackups, BACKUP_JOB, backupJobs, BACKUPS_KEY, MANUAL_BACKUP, RESTOR
  * the dedupe key `backups` (§8); this class does the work where the job runs.
  */
 export class Backups {
-  readonly #store: BackupStore;
+  readonly dir: string;
+  /** Behind a CurrentStorage so a settings save swaps the backend; a run in flight finishes where it started. */
+  readonly #current: CurrentStorage;
+  /** The config a worker rebuilds the same backend from (null: the local dir). */
+  #s3: S3Config | null = null;
   /** PB carries pb_data/storage only while files are local; with settings.s3 on it is not the files. */
   #filesLocal = true;
   /** settings.backups.includeAuxiliary: logs and traces only, so off by default; a restore without it starts empty. */
@@ -35,11 +41,12 @@ export class Backups {
     /** Runs after a restore swapped pb_data; PB restarts the process (see serve). */
     readonly onRestored: () => void,
   ) {
-    this.#store = new BackupStore(`${dataDir}/backups`);
+    this.dir = `${dataDir}/backups`;
+    this.#current = new CurrentStorage(new FsStorage(this.dir));
   }
 
-  get dir(): string {
-    return this.#store.dir;
+  get #blobs(): BlobStore {
+    return this.#current.target;
   }
 
   /**
@@ -47,30 +54,32 @@ export class Backups {
    * settings.backups.includeAuxiliary whether auxiliary.db does.
    */
   use(backupsS3: S3Config, filesS3: S3Config, includeAuxiliary = false): void {
-    this.#store.use(backupsS3);
+    this.#s3 = backupsS3.enabled ? structuredClone(backupsS3) : null;
+    this.#current.use(backupsS3);
     this.#filesLocal = !filesS3.enabled;
     this.#withAux = includeAuxiliary;
   }
 
   list(): Promise<BackupInfo[]> {
-    return this.#store.list();
+    return listBackups(this.#blobs);
   }
   exists(key: string): Promise<boolean> {
-    return this.#store.exists(key);
+    return this.stat(key).then((s) => s !== null, () => false);
   }
   /** The zip as a stream; null when absent. */
   get(key: string, opts?: { range?: BlobRange }): Promise<BlobObject | null> {
-    return this.#store.get(key, opts);
+    return this.#blobs.get(key, opts);
   }
   /** Size and mod time, for Range and conditional downloads; null when absent. */
-  stat(key: string): Promise<BlobInfo | null> {
-    return this.#store.stat(key);
+  async stat(key: string): Promise<BlobInfo | null> {
+    return validKey(key) ? await this.#blobs.stat(key) : null;
   }
   delete(key: string): Promise<void> {
-    return this.#store.delete(key);
+    return this.#blobs.delete(key);
   }
+  /** Never overwrites: a taken key fails. */
   upload(key: string, data: Uint8Array | ReadableStream<Uint8Array>): Promise<void> {
-    return this.#store.write(key, data);
+    return writeBackup(this.#blobs, key, data);
   }
 
   /**
@@ -89,7 +98,7 @@ export class Backups {
     const input: ArchiveInput = {
       dataDir: this.dataDir,
       dbPaths: {},
-      store: { dir: this.#store.dir, s3: this.#store.s3 },
+      store: { dir: this.dir, s3: this.#s3 },
       key,
       includeStorage: this.#filesLocal,
       prune,
@@ -127,7 +136,7 @@ export class Backups {
       const extracted = `${trash}/pb_restore_${id}`;
       await Deno.mkdir(trash, { recursive: true });
       try {
-        const obj = await this.#store.get(key);
+        const obj = await this.get(key);
         if (!obj) throw new Error(`backup ${key} not found`);
         await Deno.writeFile(zip, obj.body, { createNew: true });
         const input: ExtractInput = { zip, dir: extracted };
@@ -155,6 +164,6 @@ export class Backups {
 
   /** PB autobackup pruning: keep the newest `maxKeep` keys with the given prefix. */
   async prune(prefix: string, maxKeep: number): Promise<void> {
-    await pruneBackups(this.#store.blobs, prefix, maxKeep);
+    await pruneBackups(this.#blobs, prefix, maxKeep);
   }
 }
