@@ -3,6 +3,7 @@ import { convertIndexedToRgb, decode as decodePng, encode as encodePng } from "f
 import jpeg from "jpeg-js";
 import { GifReader, GifWriter } from "omggif";
 import { Unzlib, zlibSync } from "fflate";
+import { ascii, concat, u16be, u16le, u24le, u32be, u32le } from "./bytes.ts";
 
 /**
  * The image half of PB's filesystem.CreateThumb (disintegration/imaging): decode by magic bytes (first frame of a
@@ -33,12 +34,6 @@ export function sniffFormat(b: Uint8Array): ImageFormat | null {
   return null;
 }
 
-const ascii = (b: Uint8Array, at: number, n: number) => String.fromCharCode(...b.subarray(at, at + n));
-const u16be = (b: Uint8Array, at: number) => (b[at] << 8) | b[at + 1];
-const u16le = (b: Uint8Array, at: number) => b[at] | (b[at + 1] << 8);
-const u24le = (b: Uint8Array, at: number) => b[at] | (b[at + 1] << 8) | (b[at + 2] << 16);
-const u32be = (b: Uint8Array, at: number) => ((b[at] << 24) | (b[at + 1] << 16) | (b[at + 2] << 8) | b[at + 3]) >>> 0;
-
 /** Dimensions from the header alone, so an oversized image is refused before anything is allocated for it. */
 export function imageSize(b: Uint8Array): { width: number; height: number } | null {
   switch (sniffFormat(b)) {
@@ -50,7 +45,7 @@ export function imageSize(b: Uint8Array): { width: number; height: number } | nu
       const chunk = ascii(b, 12, 4);
       if (chunk === "VP8X" && b.length >= 30) return { width: u24le(b, 24) + 1, height: u24le(b, 27) + 1 };
       if (chunk === "VP8L" && b.length >= 25) {
-        const v = b[21] | (b[22] << 8) | (b[23] << 16) | (b[24] << 24);
+        const v = u32le(b, 21);
         return { width: (v & 0x3fff) + 1, height: ((v >>> 14) & 0x3fff) + 1 };
       }
       if (chunk === "VP8 " && b.length >= 30) return { width: u16le(b, 26) & 0x3fff, height: u16le(b, 28) & 0x3fff };
@@ -188,13 +183,6 @@ export function sanitizePng(b: Uint8Array): { png: Uint8Array; key: number[] | n
   return { png: concat(parts), key };
 }
 
-function concat(parts: Uint8Array[]): Uint8Array {
-  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-  let o = 0;
-  for (const p of parts) out.set(p, (o += p.length) - p.length);
-  return out;
-}
-
 /** Rewrites the CRC of a whole chunk (length, type, data, crc) after its data changed. */
 function withCrc(c: Uint8Array): Uint8Array {
   new DataView(c.buffer, c.byteOffset).setUint32(c.length - 4, crc32(c.subarray(4, -4)));
@@ -328,7 +316,7 @@ export function exifOrientation(b: Uint8Array): number {
       const tiff = at + 10;
       const le = ascii(b, tiff, 2) === "II";
       const r16 = (p: number) => (le ? u16le(b, p) : u16be(b, p));
-      const r32 = (p: number) => (le ? (u16le(b, p) | (u16le(b, p + 2) << 16)) >>> 0 : u32be(b, p));
+      const r32 = (p: number) => (le ? u32le(b, p) : u32be(b, p));
       const ifd = tiff + r32(tiff + 4);
       if (ifd + 2 > b.length) return 1;
       const n = r16(ifd);

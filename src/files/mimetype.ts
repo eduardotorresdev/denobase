@@ -5,6 +5,7 @@
  * library's order: a parent matches first and its children refine it; nothing matching falls back to text/plain when
  * the bytes are text, else application/octet-stream.
  */
+import { ascii, concat, indexOf, u16le, u32be, u32le } from "./bytes.ts";
 
 /** mimetype's default read limit: only this many leading bytes are inspected. */
 export const READ_LIMIT = 3072;
@@ -34,7 +35,7 @@ interface Node {
   children?: Node[];
 }
 
-const ascii = (s: string) => Uint8Array.from(s, (c) => c.charCodeAt(0));
+const bytesOf = (s: string) => Uint8Array.from(s, (c) => c.charCodeAt(0));
 
 function startsWith(raw: Uint8Array, sig: Uint8Array, offset = 0): boolean {
   if (raw.length < offset + sig.length) return false;
@@ -43,41 +44,25 @@ function startsWith(raw: Uint8Array, sig: Uint8Array, offset = 0): boolean {
 }
 
 const prefix = (...sigs: (string | number[])[]): Matcher => {
-  const bytes = sigs.map((s) => (typeof s === "string" ? ascii(s) : Uint8Array.from(s)));
+  const bytes = sigs.map((s) => (typeof s === "string" ? bytesOf(s) : Uint8Array.from(s)));
   return (raw) => bytes.some((b) => startsWith(raw, b));
 };
 
 const offset = (sig: string | number[], at: number): Matcher => {
-  const b = typeof sig === "string" ? ascii(sig) : Uint8Array.from(sig);
+  const b = typeof sig === "string" ? bytesOf(sig) : Uint8Array.from(sig);
   return (raw) => startsWith(raw, b, at);
 };
-
-function indexOf(raw: Uint8Array, sig: Uint8Array, from = 0): number {
-  outer: for (let i = from; i <= raw.length - sig.length; i++) {
-    for (let j = 0; j < sig.length; j++) if (raw[i + j] !== sig[j]) continue outer;
-    return i;
-  }
-  return -1;
-}
-
-const u16le = (raw: Uint8Array, i: number) => raw[i] | (raw[i + 1] << 8);
-const u32le = (raw: Uint8Array, i: number) =>
-  (raw[i] | (raw[i + 1] << 8) | (raw[i + 2] << 16) | (raw[i + 3] << 24)) >>> 0;
-const u32be = (raw: Uint8Array, i: number) =>
-  ((raw[i] << 24) | (raw[i + 1] << 16) | (raw[i + 2] << 8) | raw[i + 3]) >>> 0;
 
 // --- zip and its children --------------------------------------------------------------------------------------
 
 /** Names of the local file headers within the read bytes, in order (mimetype's zip tokenizer). */
 function zipEntries(raw: Uint8Array): string[] {
   const names: string[] = [];
-  const sig = ascii("PK\x03\x04");
+  const sig = bytesOf("PK\x03\x04");
   let i = 0;
   while ((i = indexOf(raw, sig, i)) !== -1) {
     if (i + 30 > raw.length) break;
-    const len = u16le(raw, i + 26);
-    const end = Math.min(raw.length, i + 30 + len);
-    names.push(String.fromCharCode(...raw.subarray(i + 30, end)));
+    names.push(ascii(raw, i + 30, u16le(raw, i + 26)));
     i += 30;
   }
   return names;
@@ -117,11 +102,11 @@ const ole = (clsids: number[][], sigs: [number[], number][] = []): Matcher => (r
 
 const jpeg = prefix([0xff, 0xd8, 0xff]);
 const png = prefix([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-const apng: Matcher = (raw) => startsWith(raw, ascii("acTL"), 37);
+const apng: Matcher = (raw) => startsWith(raw, bytesOf("acTL"), 37);
 const gif = prefix("GIF87a", "GIF89a");
-const webp: Matcher = (raw) => startsWith(raw, ascii("RIFF")) && startsWith(raw, ascii("WEBP"), 8);
+const webp: Matcher = (raw) => startsWith(raw, bytesOf("RIFF")) && startsWith(raw, bytesOf("WEBP"), 8);
 const bmp: Matcher = (raw) => {
-  if (raw.length < 18 || !startsWith(raw, ascii("BM"))) return false;
+  if (raw.length < 18 || !startsWith(raw, bytesOf("BM"))) return false;
   // The DIB header size must be one of the known versions, as mimetype checks.
   const dib = u32le(raw, 14);
   return [12, 40, 52, 56, 64, 108, 124].includes(dib);
@@ -132,10 +117,10 @@ const psd = prefix("8BPS");
 
 /** ISO-BMFF: "ftyp" at 4, then the major brand and the compatible brands. */
 function ftypBrands(raw: Uint8Array): string[] {
-  if (raw.length < 12 || !startsWith(raw, ascii("ftyp"), 4)) return [];
+  if (raw.length < 12 || !startsWith(raw, bytesOf("ftyp"), 4)) return [];
   const size = Math.min(u32be(raw, 0), raw.length);
-  const brands = [String.fromCharCode(...raw.subarray(8, 12))];
-  for (let i = 16; i + 4 <= size; i += 4) brands.push(String.fromCharCode(...raw.subarray(i, i + 4)));
+  const brands = [ascii(raw, 8, 4)];
+  for (let i = 16; i + 4 <= size; i += 4) brands.push(ascii(raw, i, 4));
   return brands;
 }
 const ftyp = (...want: string[]): Matcher => (raw) => {
@@ -147,22 +132,22 @@ const anyFtyp: Matcher = (raw) => ftypBrands(raw).length > 0;
 // --- audio and video -------------------------------------------------------------------------------------------
 
 const mp3: Matcher = (raw) => {
-  if (startsWith(raw, ascii("ID3"))) return true;
+  if (startsWith(raw, bytesOf("ID3"))) return true;
   if (raw.length < 2) return false;
   const v = ((raw[0] << 8) | raw[1]) & 0xfffe;
   // MPEG-1, -2 and -2.5 layer III frame syncs.
   return v === 0xfffa || v === 0xfff2 || v === 0xffe2;
 };
 const aac = prefix([0xff, 0xf1], [0xff, 0xf9]);
-const riff = (form: string): Matcher => (raw) => startsWith(raw, ascii("RIFF")) && startsWith(raw, ascii(form), 8);
-const aiff: Matcher = (raw) => startsWith(raw, ascii("FORM")) && startsWith(raw, ascii("AIFF"), 8);
+const riff = (form: string): Matcher => (raw) => startsWith(raw, bytesOf("RIFF")) && startsWith(raw, bytesOf(form), 8);
+const aiff: Matcher = (raw) => startsWith(raw, bytesOf("FORM")) && startsWith(raw, bytesOf("AIFF"), 8);
 const ebml = (doctype: string): Matcher => (raw) => {
   if (!startsWith(raw, Uint8Array.from([0x1a, 0x45, 0xdf, 0xa3]))) return false;
   // DocType element (0x4282) followed by its size and value.
   const i = indexOf(raw.subarray(0, 4096), Uint8Array.from([0x42, 0x82]));
   if (i === -1 || i + 3 > raw.length) return false;
   const n = raw[i + 2] & 0x7f;
-  return String.fromCharCode(...raw.subarray(i + 3, i + 3 + n)) === doctype;
+  return ascii(raw, i + 3, n) === doctype;
 };
 const mpegPS = prefix([0x00, 0x00, 0x01, 0xba], [0x00, 0x00, 0x01, 0xb3]);
 const flv = prefix([0x46, 0x4c, 0x56, 0x01]);
@@ -170,7 +155,7 @@ const asf = prefix([0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 
 const quicktime: Matcher = (raw) => {
   if (ftypBrands(raw)[0] === "qt  ") return true;
   if (raw.length < 12) return false;
-  const atom = String.fromCharCode(...raw.subarray(4, 8));
+  const atom = ascii(raw, 4, 4);
   return ["moov", "mdat", "free", "wide", "skip", "pnot"].includes(atom);
 };
 
@@ -258,7 +243,7 @@ const html: Matcher = (raw) => {
   });
 };
 
-const xml: Matcher = (raw) => startsWith(trimStart(raw), ascii("<?xml"));
+const xml: Matcher = (raw) => startsWith(trimStart(raw), bytesOf("<?xml"));
 
 /** An <svg root, after an optional xml declaration, comments and a doctype. */
 const svg: Matcher = (raw) => {
@@ -535,15 +520,15 @@ const ROOT: Node[] = [
         mime: "audio/ogg",
         ext: ".oga",
         match: (raw) =>
-          startsWith(raw, ascii("\x7fFLAC"), 28) || startsWith(raw, ascii("\x01vorbis"), 28) ||
-          startsWith(raw, ascii("OpusHead"), 28) || startsWith(raw, ascii("Speex   "), 28),
+          startsWith(raw, bytesOf("\x7fFLAC"), 28) || startsWith(raw, bytesOf("\x01vorbis"), 28) ||
+          startsWith(raw, bytesOf("OpusHead"), 28) || startsWith(raw, bytesOf("Speex   "), 28),
       },
       {
         mime: "video/ogg",
         ext: ".ogv",
         match: (raw) =>
-          startsWith(raw, ascii("\x80theora"), 28) || startsWith(raw, ascii("fishead\0"), 28) ||
-          startsWith(raw, ascii("\x01video\0\0\0"), 28),
+          startsWith(raw, bytesOf("\x80theora"), 28) || startsWith(raw, bytesOf("fishead\0"), 28) ||
+          startsWith(raw, bytesOf("\x01video\0\0\0"), 28),
       },
     ],
   },
@@ -562,7 +547,7 @@ const ROOT: Node[] = [
   {
     mime: "image/jp2",
     ext: ".jp2",
-    match: (raw) => startsWith(raw, ascii("\0\0\0\x0cjP  \r\n\x87\n")) && startsWith(raw, ascii("jp2 "), 20),
+    match: (raw) => startsWith(raw, bytesOf("\0\0\0\x0cjP  \r\n\x87\n")) && startsWith(raw, bytesOf("jp2 "), 20),
   },
   { mime: "image/gif", ext: ".gif", match: gif },
   { mime: "image/webp", ext: ".webp", match: webp },
@@ -679,26 +664,11 @@ export function detectBytes(bytes: Uint8Array, limit = READ_LIMIT): MimeType {
 
 /** mimetype.DetectReader on a File: reads only the leading bytes (a SpooledFile reads them from disk). */
 export async function detectFile(file: Blob, limit = READ_LIMIT): Promise<MimeType> {
-  const reader = file.stream().getReader();
   const chunks: Uint8Array[] = [];
   let got = 0;
-  try {
-    while (got < limit) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      chunks.push(value);
-      got += value.length;
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
+  for await (const c of file.stream()) {
+    chunks.push(c);
+    if ((got += c.length) >= limit) break;
   }
-  const buf = new Uint8Array(Math.min(got, limit));
-  let at = 0;
-  for (const c of chunks) {
-    if (at >= buf.length) break;
-    const part = c.subarray(0, buf.length - at);
-    buf.set(part, at);
-    at += part.length;
-  }
-  return detectBytes(buf, limit);
+  return detectBytes(concat(chunks), limit);
 }

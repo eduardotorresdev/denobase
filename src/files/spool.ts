@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { concat, indexOf } from "./bytes.ts";
 
 /**
  * Multipart uploads spooled to disk instead of `Request.formData()`, which holds every part in memory. A file part
@@ -86,24 +87,6 @@ const MAX_TEXT = (32 << 20) + (10 << 20);
 /** Go's default multipartmaxparts: every part costs headers and bookkeeping, file or not. */
 const MAX_PARTS = 1000;
 
-function indexOf(hay: Uint8Array, needle: Uint8Array, from = 0): number {
-  const first = needle[0];
-  outer: for (let i = from; i <= hay.length - needle.length; i++) {
-    if (hay[i] !== first) continue;
-    for (let j = 1; j < needle.length; j++) if (hay[i + j] !== needle[j]) continue outer;
-    return i;
-  }
-  return -1;
-}
-
-function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
-  if (!a.length) return b;
-  const out = new Uint8Array(a.length + b.length);
-  out.set(a);
-  out.set(b, a.length);
-  return out;
-}
-
 /** A Content-Disposition parameter; quoted values unescape \" and \\ like Go's mime.ParseMediaType. */
 function param(header: string, key: string): string | undefined {
   const re = new RegExp(`(?:^|;)\\s*${key}\\s*=\\s*(?:"((?:[^"\\\\]|\\\\.)*)"|([^;]*))`, "i");
@@ -147,7 +130,6 @@ export async function spoolMultipart(
     key: string;
     file?: { fh: Deno.FsFile; path: string; name: string; type: string; size: number; max: number };
     text?: Uint8Array[];
-    textLen: number;
   } | null = null;
   let dir: string | undefined;
   let seq = 0;
@@ -166,7 +148,6 @@ export async function spoolMultipart(
       f.size += chunk.length;
       return;
     }
-    part.textLen += chunk.length;
     textTotal += chunk.length;
     if (textTotal > MAX_TEXT) throw new Error("multipart: form text too large");
     part.text!.push(chunk.slice());
@@ -179,10 +160,7 @@ export async function spoolMultipart(
       f.fh.close();
       form.append(part.key, new SpooledFile(f.path, f.size, f.name, f.type));
     } else {
-      const all = new Uint8Array(part.textLen);
-      let off = 0;
-      for (const c of part.text!) all.set(c, off), off += c.length;
-      form.append(part.key, dec.decode(all));
+      form.append(part.key, dec.decode(concat(part.text!)));
     }
     part = null;
   };
@@ -237,8 +215,8 @@ export async function spoolMultipart(
             const path = `${dir}/${seq++}`;
             const fh = await Deno.open(path, { write: true, createNew: true });
             const type = h.get("content-type") || "application/octet-stream";
-            part = { key, textLen: 0, file: { fh, path, name: filename, type, size: 0, max: Math.max(0, limit(key)) } };
-          } else part = { key, text: [], textLen: 0 };
+            part = { key, file: { fh, path, name: filename, type, size: 0, max: Math.max(0, limit(key)) } };
+          } else part = { key, text: [] };
           state = "body";
           progressed = true;
         }
@@ -247,7 +225,7 @@ export async function spoolMultipart(
       if (eof) throw new Error("multipart: unexpected end of body");
       const r = await reader.read();
       if (r.done) eof = true;
-      else buf = concat(buf, r.value);
+      else buf = buf.length ? concat([buf, r.value]) : r.value;
     }
   } catch (e) {
     (part as { file?: { fh: Deno.FsFile } } | null)?.file?.fh.close();
