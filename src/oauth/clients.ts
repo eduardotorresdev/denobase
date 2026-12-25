@@ -7,7 +7,7 @@ import { type OAuthClient, OAuthError } from "./types.ts";
 import { insert } from "./tables.ts";
 import { resolveCimdClient } from "./cimd.ts";
 
-const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
+export const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const AUTH_METHODS = ["none", "client_secret_post", "client_secret_basic"] as const;
 const GRANT_TYPES = ["authorization_code", "refresh_token"];
 const MAX_REDIRECTS = 10;

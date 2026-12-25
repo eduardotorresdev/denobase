@@ -4,11 +4,10 @@ import { tokenClaims } from "../auth/jwt.ts";
 import { MCP_PATH, mcpResource } from "./host.ts";
 import type { McpHost } from "./host.ts";
 import type { OAuthCtx } from "../oauth/context.ts";
-import { METADATA_PATH, protectedResourceRoutes } from "../oauth/metadata.ts";
+import { baseOf, METADATA_PATH, protectedResourceRoutes } from "../oauth/metadata.ts";
 import { liveGrant } from "../oauth/tables.ts";
+import { LOOPBACK } from "../oauth/clients.ts";
 import { splitScope, toolAllowed } from "../oauth/scopes.ts";
-const SUPERUSERS = "_superusers";
-const LOCAL = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 /**
  * POST /api/mcp (Streamable HTTP, 2026-07-28 and the 2025-11-25 stateless fallback; GET/DELETE answer 405 once
@@ -22,42 +21,36 @@ const LOCAL = new Set(["localhost", "127.0.0.1", "[::1]"]);
 export function mcpRoutes(app: Hono<AppEnv>, ctx: Ctx, oauth: OAuthCtx | null = null): void {
   const host = ctx.mcp;
   if (!host.options.enabled) return;
-  const base = (c: Context<AppEnv>) => (ctx.settings.meta.appURL || new URL(c.req.url).origin).replace(/\/+$/, "");
 
   protectedResourceRoutes(app, ctx, oauth);
 
   const handler = async (c: Context<AppEnv>) => {
-    const resource = mcpResource(base(c));
-    const metadata = `${base(c)}${METADATA_PATH}`;
-    if (!originAllowed(c, ctx, host.options.allowedOrigins)) {
-      return c.json({ jsonrpc: "2.0", id: null, error: { code: -32000, message: "Origin not allowed." } }, 403);
-    }
+    const base = baseOf(c, ctx);
+    const metadata = `${base}${METADATA_PATH}`;
+    const error = (status: 401 | 403, code: number, message: string) =>
+      c.json({ jsonrpc: "2.0", id: null, error: { code, message } }, status);
+    if (!originAllowed(c, ctx, host.options.allowedOrigins)) return error(403, -32000, "Origin not allowed.");
     const user = c.get("user");
     const token = tokenFromHeader(c.req.header("Authorization"));
     // Every method, not only POST: a GET stream the SDK may serve one day opens behind the same checks.
     const challenge = `Bearer resource_metadata="${metadata}"`;
     const refuse = (message: string) => {
       c.header("WWW-Authenticate", `${challenge}, error="invalid_token"`);
-      return c.json({ jsonrpc: "2.0", id: null, error: { code: -32001, message } }, 401);
+      return error(401, -32001, message);
     };
     if (!user) {
       // A token that did not verify (expired, revoked tokenKey) says so, so the client refreshes instead of asking.
       if (token) return refuse("Invalid or expired token.");
       c.header("WWW-Authenticate", challenge);
-      return c.json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Authentication required." } }, 401);
+      return error(401, -32001, "Authentication required.");
     }
     const claims = tokenClaims(token ?? "");
-    if (host.options.requireAudience && claims.aud !== resource) {
+    if (host.options.requireAudience && claims.aud !== mcpResource(base)) {
       return refuse("Token not issued for this MCP server.");
     }
     if (claims.gid && !liveGrant(ctx.db, claims.gid)) return refuse("The authorization was revoked.");
     // After the token checks, so a wrong or revoked token still says 401 and the client refreshes.
-    if (user.collection !== SUPERUSERS) {
-      return c.json(
-        { jsonrpc: "2.0", id: null, error: { code: -32003, message: "Only superusers can use the MCP." } },
-        403,
-      );
-    }
+    if (user.collection !== "_superusers") return error(403, -32003, "Only superusers can use the MCP.");
     // Only OAuth tokens carry scopes; a manual app.mcp.token keeps today's full access.
     const scopes = claims.gid ? splitScope(claims.scope) : undefined;
     if (scopes) {
@@ -67,10 +60,7 @@ export function mcpRoutes(app: Hono<AppEnv>, ctx: Ctx, oauth: OAuthCtx | null = 
           "WWW-Authenticate",
           `Bearer error="insufficient_scope", scope="${missing}", resource_metadata="${metadata}"`,
         );
-        return c.json(
-          { jsonrpc: "2.0", id: null, error: { code: -32001, message: "The token's scope does not allow this tool." } },
-          403,
-        );
+        return error(403, -32001, "The token's scope does not allow this tool.");
       }
     }
     return await host.handler.fetch(c.req.raw, {
@@ -124,7 +114,7 @@ function originAllowed(c: Context<AppEnv>, ctx: Ctx, extra: string[]): boolean {
   } catch {
     return false;
   }
-  if (LOCAL.has(u.hostname)) return true;
+  if (LOOPBACK.has(u.hostname)) return true;
   if (u.origin === new URL(c.req.url).origin) return true;
   const appURL = ctx.settings.meta.appURL;
   if (appURL && URL.canParse(appURL) && new URL(appURL).origin === u.origin) return true;

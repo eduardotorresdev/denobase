@@ -4,6 +4,7 @@ import type { AppEnv, Ctx } from "../http/app.ts";
 import type { CollectionConfig } from "../core/types.ts";
 import type { OAuthSettings } from "../settings/mod.ts";
 import { mcpResource } from "../mcp/host.ts";
+import { baseOf } from "./metadata.ts";
 import { sha256 } from "./pkce.ts";
 import { RateLimiter } from "./ratelimit.ts";
 import type { OAuthClient, OAuthScope, ResolvedOAuthOptions, StaticClient } from "./types.ts";
@@ -36,9 +37,8 @@ export class OAuthCtx {
     return this.opts.enabled && this.settings.enabled;
   }
 
-  /** issuer = base: settings.meta.appURL, else the request's origin. No trailing slash. */
   issuer(c: Context<AppEnv>): string {
-    return (this.http.settings.meta.appURL || new URL(c.req.url).origin).replace(/\/+$/, "");
+    return baseOf(c, this.http);
   }
 
   resource(c: Context<AppEnv>): string {

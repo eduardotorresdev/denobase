@@ -10,12 +10,10 @@ const OIDC_PATH = "/.well-known/openid-configuration";
 
 export const NO_STORE = { "Cache-Control": "no-store" };
 
+/** This server's URL, the issuer too: settings.meta.appURL, else the request's origin. No trailing slash. */
 export function baseOf(c: Context<AppEnv>, ctx: Ctx): string {
   return (ctx.settings.meta.appURL || new URL(c.req.url).origin).replace(/\/+$/, "");
 }
-
-/** Whether this app answers as an authorization server right now (code and settings both on). */
-export const asActive = (o: OAuthCtx | null): o is OAuthCtx => !!o?.enabled;
 
 /** The resource metadata: authorization_servers names this same origin when the embedded server is on. */
 export function protectedResourceRoutes(app: Hono<AppEnv>, ctx: Ctx, o: OAuthCtx | null): void {
@@ -23,8 +21,8 @@ export function protectedResourceRoutes(app: Hono<AppEnv>, ctx: Ctx, o: OAuthCtx
     const base = baseOf(c, ctx);
     return c.json({
       resource: mcpResource(base),
-      authorization_servers: asActive(o) ? [base] : [],
-      ...(asActive(o) ? { scopes_supported: [...o.scopes.keys()] } : {}),
+      authorization_servers: o?.enabled ? [base] : [],
+      ...(o?.enabled ? { scopes_supported: [...o.scopes.keys()] } : {}),
       bearer_methods_supported: ["header"],
       resource_name: ctx.settings.meta.appName || "denobase",
     });
