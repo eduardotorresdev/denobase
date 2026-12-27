@@ -973,3 +973,24 @@ Deno.test("canceled, then its node stops or dies: it never runs again", opts, as
     }
   }
 });
+
+Deno.test("canceled, then it throws before it sees the signal: canceled, never run again", opts, async () => {
+  const e = await env();
+  try {
+    worker(e, "w1");
+    await until("w1 up", live(e, "w1"));
+    const j = await e.app.queue.enqueue("t_cancel_throw");
+    await until("started", () => noted(e, `${j.id}:start`));
+    await e.app.queue.cancel(j.id);
+    await until("ended", done(e, j.id));
+    assert(noted(e, `${j.id}:aborted=false`), "the signal got there first: this run proves nothing");
+    // Long past the backoff of a retry.
+    await new Promise((r) => setTimeout(r, 1_000));
+    const row = e.app.queue.get(j.id)!;
+    assertEquals([row.status, row.errorCode, row.attempts], ["canceled", "canceled_running", 1]);
+    assert(row.error.includes("broke on its own"), row.error);
+    assertEquals(runs(e).filter((x) => x.job === `${j.id}:start`).length, 1);
+  } finally {
+    await e.close();
+  }
+});
