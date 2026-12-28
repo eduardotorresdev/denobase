@@ -103,6 +103,7 @@ export {
   type TraceStats,
   type TraceSummary,
 } from "./src/telemetry/mod.ts";
+export type { SlowQueryGroup } from "./src/telemetry/store.ts";
 export { type BackupInfo, Backups } from "./src/backups/mod.ts";
 export { type AppEnv, tokenFromHeader } from "./src/http/app.ts";
 export { authed, type AuthedCtx, type AuthedOptions } from "./src/http/guard.ts";

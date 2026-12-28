@@ -126,6 +126,20 @@ function toSummary(r: Record<string, unknown>): TraceSummary {
   };
 }
 
+/** One statement over SLOW_QUERY_MS, by its normalized text (Spans.slowQueries). */
+export interface SlowQueryGroup {
+  sql: string;
+  /** The collection the store ran it for; "" for SQL of the app's own (selectRows). */
+  collection: string;
+  count: number;
+  avgMs: number;
+  maxMs: number;
+  totalMs: number;
+  lastSeen: string;
+  /** The trace that holds its slowest run. */
+  traceId: string;
+}
+
 /** Count, failures and nearest-rank p50/p95 of a set of root durations. */
 export interface TraceFigures {
   total: number;
@@ -455,6 +469,23 @@ export class Spans {
     const rows = this.db.prepare(summarySql(where, `ORDER BY "_spans".created DESC`))
       .all(stamp(since), slowMs > 0 ? slowMs : 1e15, limit, 0) as Record<string, unknown>[];
     return rows.map(toSummary);
+  }
+
+  /**
+   * The statements that got a `db.query` span for being slow (a failed one is an error, not a slow query), grouped by
+   * text, the most total time first. None without settings.traces.recordDbText: there is no text to group by.
+   */
+  slowQueries(q: { since?: string; limit?: number } = {}): SlowQueryGroup[] {
+    const text = `json_extract(attributes, '$."db.query.text"')`;
+    return this.db.prepare(
+      `WITH q AS (SELECT ${text} AS sql, IFNULL(json_extract(attributes, '$."db.collection.name"'), '') AS collection,
+         duration, created, "traceId" FROM "_spans" WHERE name = 'db.query' AND created >= ? AND +status <> 2),
+       r AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY sql, collection ORDER BY duration DESC) AS n FROM q
+         WHERE sql IS NOT NULL)
+       SELECT sql, collection, COUNT(*) AS count, AVG(duration) AS "avgMs", MAX(duration) AS "maxMs",
+         SUM(duration) AS "totalMs", MAX(created) AS "lastSeen", MAX(CASE WHEN n = 1 THEN "traceId" END) AS "traceId"
+       FROM r GROUP BY sql, collection ORDER BY "totalMs" DESC LIMIT ?`,
+    ).all(q.since ?? "", Math.min(q.limit || 50, 200)).map((r) => ({ ...r })) as unknown as SlowQueryGroup[];
   }
 
   truncate(): void {
