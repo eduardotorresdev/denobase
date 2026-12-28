@@ -75,6 +75,11 @@ export interface FieldHooks {
   afterRead?: FieldHook[];
 }
 
+/** Opt-in text search index, kept by the migrations: `~` and `like` with 3+ letters stop reading the whole table. */
+interface Searchable {
+  searchable?: boolean;
+}
+
 interface BaseField {
   name: string;
   required?: boolean;
@@ -93,8 +98,8 @@ interface BaseField {
   schema?: ZodType;
 }
 export type Field =
-  | (BaseField & { type: "text"; minLength?: number; maxLength?: number })
-  | (BaseField & { type: "email" })
+  | (BaseField & Searchable & { type: "text"; minLength?: number; maxLength?: number })
+  | (BaseField & Searchable & { type: "email" })
   | (BaseField & { type: "number"; min?: number; max?: number; integer?: boolean })
   | (BaseField & { type: "checkbox" })
   | (BaseField & { type: "date" })

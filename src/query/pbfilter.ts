@@ -1,6 +1,7 @@
 import { type CollectionConfig, type Field, LOCKED } from "../core/types.ts";
 import { ApiError, badRequest } from "../core/errors.ts";
 import { isMany, quoteIdent } from "../schema/mod.ts";
+import { type SearchNarrowing, searchSql } from "./search.ts";
 import { type Expr, type ExprGroup, FexprError, parse, type SignOp, type Token } from "./fexpr.ts";
 
 /**
@@ -40,6 +41,8 @@ export interface FilterContext {
    * OTel-style dotted names at the top level (_spans). Off, each dot steps into a nested object, as in PB.
    */
   flatJsonKeys?: boolean;
+  /** Search indexes of the db the filter will run on; none without it. */
+  search?: SearchNarrowing;
 }
 
 /** A joined collection whose read rule the caller must AND in (PB listRuleJoins), keyed by its join alias. */
@@ -117,7 +120,7 @@ interface Resolved {
    * The bare stored column behind a COALESCEd base column of TEXT affinity, for the comparisons where the COALESCE
    * cannot change the answer: they then reach the column's index, which COALESCE(col, '') hides from SQLite.
    */
-  bare?: { column: string; sortable: boolean; zero: "" | 0; nullable: boolean };
+  bare?: { column: string; sortable: boolean; zero: "" | 0; nullable: boolean; field: Field };
   /**
    * The bare column of a row one relation away. For a back relation, `pointing` is the base rows that some row of the
    * other table whose column equals value points at.
@@ -513,6 +516,7 @@ export class PbCompiler {
         } else {
           for (const p of right.params) this.values.set(p, likePattern(this.values.get(p)));
           sql = `fold(${left.id}) ${not}LIKE fold(${right.id}) ESCAPE '\\'`;
+          if (!not) sql = this.searchable(sql, left, right);
         }
         break;
       }
@@ -534,6 +538,15 @@ export class PbCompiler {
     if (left.afterBuild) sql = left.afterBuild(sql);
     if (right.afterBuild) sql = right.afterBuild(sql);
     return sql;
+  }
+
+  /** sql (`column ~ pattern`) with the rows its search index names, when it has one, checked first. */
+  private searchable(sql: string, column: Resolved, pattern: Resolved): string {
+    const [name] = pattern.params;
+    if (!column.bare || pattern.id !== `{:${name}}`) return sql;
+    const found = this.ctx.search?.(this.base, column.bare.field, String(this.values.get(name)));
+    if (!found) return sql;
+    return `(${searchSql(q(this.baseAlias), found.table, this.param(found.match).id)} AND ${sql})`;
   }
 
   private hasEmptyParam(r: Resolved): boolean {
@@ -1052,6 +1065,7 @@ export class PbCompiler {
         zero,
         nullable: !system,
         sortable: zero === "" && neverEmpty(c, field),
+        field,
       };
     }
 

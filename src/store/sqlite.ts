@@ -1,6 +1,6 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { CollectionConfig, Doc, Field, Where } from "../core/types.ts";
-import { andWhere, type CompiledQuery, type SqlFragment } from "../query/mod.ts";
+import { andWhere, type CompiledQuery, searchOf, type SqlFragment } from "../query/mod.ts";
 import { decoderFor, fromDb, isMany, quoteIdent } from "../schema/mod.ts";
 import { deps } from "../engine/deps.ts";
 import { perSchema, storedFields } from "../engine/fields.ts";
@@ -21,8 +21,10 @@ function isEmpty(w?: Where): boolean {
   return keys.length === 0 || (keys.length === 1 && Array.isArray(w.and) && w.and.length === 0);
 }
 
-function fragment(c: CollectionConfig, where?: Where): SqlFragment {
-  return isEmpty(where) ? { sql: "", params: [], joins: [] } : deps.whereToSql(c, where!, deps.collections());
+function fragment(db: DatabaseSync, c: CollectionConfig, where?: Where): SqlFragment {
+  return isEmpty(where)
+    ? { sql: "", params: [], joins: [] }
+    : deps.whereToSql(c, where!, deps.collections(), searchOf(db));
 }
 
 function table({ slug }: { slug: string }): string {
@@ -64,6 +66,7 @@ export function decode(c: CollectionConfig, row: Row): Doc {
  * joins go first because their ON clauses may bind params; the Where's joins never do.
  */
 function body(
+  db: DatabaseSync,
   c: CollectionConfig,
   where?: Where,
   pb?: CompiledQuery,
@@ -72,7 +75,7 @@ function body(
   params: SQLInputValue[];
   distinct: boolean;
 } {
-  const f = fragment(c, where);
+  const f = fragment(db, c, where);
   const joins = [...new Set([...(pb?.joins ?? []), ...f.joins])].join(" ");
   const conds = [f.sql, pb?.where].filter(Boolean);
   const cond = conds.length === 0 ? "" : conds.length === 1 ? conds[0]! : conds.map((x) => `(${x})`).join(" AND ");
@@ -88,7 +91,7 @@ function body(
 /** Rows matching the query. pb carries a compiled PB filter and/or sort (its ORDER BY replaces q.orderBy). */
 export function findMany(db: DatabaseSync, c: CollectionConfig, q: Query = {}, pb?: CompiledQuery): Doc[] {
   const t = table(c);
-  const b = body(c, q.where, pb);
+  const b = body(db, c, q.where, pb);
   const order = pb?.orderBy || deps.orderByToSql(c, q.orderBy);
   // A whole-number LIMIT goes in the SQL text: bound as a parameter it costs SQLite ~25 us more per statement (a
   // findOne by id went from 10 to 37 us), and the distinct limits a program uses are few (1, the page sizes), so the
@@ -159,7 +162,7 @@ function forCount(pb: CompiledQuery | undefined, where?: Where): CompiledQuery |
 }
 
 export function count(db: DatabaseSync, c: CollectionConfig, where?: Where, pb?: CompiledQuery): number {
-  const b = body(c, where, forCount(pb, where));
+  const b = body(db, c, where, forCount(pb, where));
   // A view may repeat an id (a SELECT the database cannot hold to a key): the total counts ids, as PB's
   // COUNT(DISTINCT id), while the page lists every row it selects.
   const n = b.distinct || (c.view && !uniqueId(c)) ? `COUNT(DISTINCT ${table(c)}."id")` : "COUNT(*)";

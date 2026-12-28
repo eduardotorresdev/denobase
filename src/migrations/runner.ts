@@ -5,6 +5,7 @@ import { applyOps, normalizeOp } from "./ops.ts";
 import { heads, replay, topoSort } from "./graph.ts";
 import { createViews, ensureAuthColumns, ensureRelationIndexes, opToSql, rebuild, viewStatements } from "./ddl.ts";
 import { quoteIdent } from "../schema/mod.ts";
+import { ensureSearchIndexes } from "./search.ts";
 
 /** Applying migrations to a db: what is applied, what is pending, and up in one transaction. */
 
@@ -47,6 +48,7 @@ export async function up(db: DatabaseSync, ms: Migration[]): Promise<string[]> {
   if (!pending.length) {
     ensureAuthColumns(db, snap);
     ensureRelationIndexes(db, snap);
+    ensureSearchIndexes(db, snap);
     return [];
   }
   if (toggle) db.exec("PRAGMA foreign_keys = OFF");
@@ -87,6 +89,7 @@ function apply(db: DatabaseSync, pending: Migration[], start: Snapshot): Promise
       ins.run(m.id, new Date().toISOString());
     }
     createViews(d, snap);
+    ensureSearchIndexes(d, snap);
     if (d.prepare("PRAGMA foreign_key_check").all().length) throw new Error("migration left foreign key violations");
     return snap;
   });
