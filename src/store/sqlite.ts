@@ -231,6 +231,12 @@ export function remove(db: DatabaseSync, c: CollectionConfig, id: string): void 
   query(db, c.slug, sql, [id]);
 }
 
+/** Deletes the rows with these ids in one statement. */
+export function removeMany(db: DatabaseSync, c: CollectionConfig, ids: readonly string[]): void {
+  const sql = `DELETE FROM ${table(c)} WHERE "id" IN (SELECT value FROM json_each(?))`;
+  query(db, c.slug, sql, [JSON.stringify(ids)]);
+}
+
 /** Whether a row has this id, reading only the primary key's index. */
 export function exists(db: DatabaseSync, c: CollectionConfig, id: string): boolean {
   const sql = `SELECT 1 FROM ${table(c)} WHERE "id" = ?`;

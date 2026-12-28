@@ -1,7 +1,8 @@
 import { fieldErrors } from "../pb.js";
 import { confirmDelete, copyButton, field, jsonView, modal, page, toast, toastError } from "../ui.js";
 import { pad } from "../time.js";
-import { groupFields, resolveCollection, typeBadge } from "./records/shared.js";
+import { groupFields, openSchema, resolveCollection, typeBadge } from "./records/shared.js";
+import { openApiDocs } from "./apiDocs.js";
 
 /** Create/edit/delete a record: route.params.collection, route.params.id ("new" creates). */
 export async function render(route) {
@@ -12,6 +13,8 @@ export async function render(route) {
   const fileToken = isNew ? "" : await app.pb.files.getToken().catch(() => "");
   const isAuth = col.type === "auth";
   const readOnly = col.type === "view";
+  /** The one record of its collection: nothing to go back to, and it cannot be deleted. */
+  const only = !!col.singleton;
 
   const fields = (col.fields || []).filter((f) =>
     f.type !== "autodate" && f.name !== "tokenKey" && !(f.name === "id" && !isNew) && f.type !== "password"
@@ -66,7 +69,10 @@ export async function render(route) {
       }
       const rec = isNew ? await coll.create(body) : await coll.update(original.id, body);
       toast(isNew ? "Record created" : "Record saved", "success");
-      globalThis.location.hash = isNew ? `#/records/${col.name}/${rec.id}` : back;
+      const next = isNew ? `#/records/${col.name}/${rec.id}` : back;
+      // A singleton's form is already at `back`: the same hash changes nothing, so the router is told to render again.
+      if (globalThis.location.hash === next) globalThis.dispatchEvent(new Event("hashchange"));
+      else globalThis.location.hash = next;
     } catch (err) {
       state.errors = fieldErrors(err);
       toastError(err);
@@ -277,11 +283,17 @@ export async function render(route) {
   }
 
   return page(
-    isNew ? `New ${col.name} record` : `${col.name} / ${original.id}`,
+    only ? col.name : isNew ? `New ${col.name} record` : `${col.name} / ${original.id}`,
     [
       typeBadge(col.type),
       isNew ? null : copyButton(original.id, "Copy id"),
-      t.a({ className: "btn btn-sm btn-ghost", href: back, textContent: "← Back" }),
+      only
+        ? t.button({ className: "btn btn-sm btn-ghost", textContent: "Schema", onclick: () => openSchema(col) })
+        : null,
+      only
+        ? t.button({ className: "btn btn-sm btn-ghost", textContent: "API", onclick: () => openApiDocs(col) })
+        : null,
+      only ? null : t.a({ className: "btn btn-sm btn-ghost", href: back, textContent: "← Back" }),
     ],
     t.form(
       { className: "stack", onsubmit: save },
@@ -313,9 +325,9 @@ export async function render(route) {
           disabled: () => state.busy,
           textContent: () => state.busy ? "Saving..." : isNew ? "Create" : "Save",
         }),
-        t.a({ className: "btn btn-ghost", href: back, textContent: "Cancel" }),
+        only ? null : t.a({ className: "btn btn-ghost", href: back, textContent: "Cancel" }),
         t.span({ className: "spacer" }),
-        isNew
+        isNew || only
           ? null
           : t.button({ className: "btn btn-danger", type: "button", textContent: "Delete", onclick: remove }),
       ),

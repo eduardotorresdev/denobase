@@ -8,7 +8,8 @@ export const CLEANUP_BATCH = 500;
  * The pause between batches. In an executor it lasts longer than SQLite's busy-handler naps, so a writer on another
  * thread waiting for the lock gets it instead of the next batch; inline it only yields the loop.
  */
-const yieldLoop = () => new Promise<void>((r) => setTimeout(r, inExecutor() ? GAP_IN_WORKER_MS : 0));
+export const yieldLoop = (): Promise<void> =>
+  new Promise<void>((r) => setTimeout(r, inExecutor() ? GAP_IN_WORKER_MS : 0));
 
 /** Longer than the busy handler's 25 ms naps. */
 export const GAP_IN_WORKER_MS = 30;

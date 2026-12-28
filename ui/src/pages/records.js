@@ -21,6 +21,11 @@ const FLASH_MS = 4000;
 /** Records list of route.params.collection: filter/sort, skipTotal paging, live realtime updates, export. */
 export async function render(route) {
   const col = await resolveCollection(route.params.collection);
+  // One record only: no list to go through, the form is the page.
+  if (col.singleton) {
+    const form = await import("./recordForm.js");
+    return form.render({ ...route, params: { collection: col.name, id: col.singleton } });
+  }
   const fields = listFields(col);
   const hasCreated = fields.some((f) => f.name === "created");
   const state = store({

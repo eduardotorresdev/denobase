@@ -15,6 +15,8 @@ import { guardLoop, runAfterChange, runCollHooks, runFieldHooks, traceHook } fro
 import { traced } from "../telemetry/instrument/child.ts";
 import { checkDb, forgetFoundRelations, known, recordId, withDefaults } from "./input.ts";
 import { present } from "./present.ts";
+import { ensureSingleton, refuseSingletonDelete } from "./singleton.ts";
+import { uniqueAsPb } from "./unique.ts";
 
 /** `record.<op> <collection>` span around a write pipeline. */
 function traceRecord<T>(op: string, collection: string, id: string | undefined, fn: () => Promise<T>): Promise<T> {
@@ -111,7 +113,11 @@ async function save(
   await before("beforeChange");
   // PB's FileField uploads before the row is written and deletes the new files if the save or commit fails.
   await storeFiles(req, c, id, files);
-  let doc = originalDoc ? sql.update(req.db, c, id, data)! : sql.insert(req.db, c, id, data);
+  let doc = uniqueAsPb(
+    c,
+    operation,
+    () => originalDoc ? sql.update(req.db, c, id, data)! : sql.insert(req.db, c, id, data),
+  );
   doc = await runAfterChange(c, { req, collection: c, operation, data, originalDoc, doc });
   await afterChangeMany(req, c, operation, [{ data, originalDoc, doc }]);
   notifyChanged({ db: req.db, collection: c, id, action: operation });
@@ -197,6 +203,7 @@ export function updateMany(
         for (const it of a.items) await updateRecord({ ...a, id: it.id, data: it.data });
         return;
       }
+      await ensureSingleton(req, c);
       const ids = [...new Set(a.items.map((it) => it.id))];
       const originals = new Map<string, Doc>();
       for (let i = 0; i < ids.length; i += ORIGINALS_PER_READ) {
@@ -222,6 +229,7 @@ export function remove(a: Omit<WriteArgs, "data"> & { id: string }): Promise<voi
 async function removeRecord(a: Omit<WriteArgs, "data"> & { id: string }): Promise<void> {
   const c = coll(a.collection);
   writable(c);
+  refuseSingletonDelete(c, a.id);
   const req = a.req;
   return await writeTx(req.db, async () => {
     const doc = await guarded(req, c, "delete", a.id, a.overrideAccess);

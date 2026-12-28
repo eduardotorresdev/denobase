@@ -5,6 +5,7 @@ import { cleanupOAuth } from "../oauth/tables.ts";
 import { cleanupNodes } from "../queue/nodes.ts";
 import type { Queue } from "../queue/queue.ts";
 import type { JobCtx } from "../queue/types.ts";
+import { expireRecords } from "./tasks/expire.ts";
 import { traced } from "../telemetry/instrument/child.ts";
 import { RequestStats } from "../telemetry/requests.ts";
 import { MAX_SPAN_ROWS, Spans } from "../telemetry/store.ts";
@@ -58,6 +59,7 @@ const JOBS: [id: string, cron: string, task: Task][] = [
         ctx.record({ "queue.removed": await ctx.app.queue.cleanup() });
         cleanupNodes(dbs.aux, Date.now());
       },
+      expire: async () => ctx.record({ "expire.removed": await expireRecords(ctx.store, ctx.signal) }),
     })],
 ];
 

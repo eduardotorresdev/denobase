@@ -4,6 +4,8 @@ import { superusers } from "./superusers.ts";
 import { notFound } from "./errors.ts";
 import { deriveViewFields } from "../view/mod.ts";
 import { assertCollectionOptions } from "./field_options.ts";
+import { assertExpire } from "./expire.ts";
+import { assertSingleton } from "./singleton.ts";
 
 /**
  * Source of truth for migrate create (diff), the HTTP router and auth. Starts with the system collections; the
@@ -20,6 +22,8 @@ export function registerCollections(...cs: CollectionConfig[]): void {
     if (collections.some((x) => x.slug === c.slug)) continue;
     // Configs need not come through defineCollection, so the settings are checked again here.
     assertCollectionOptions(c);
+    assertExpire(c);
+    assertSingleton(c);
     collections.push(c);
     if (c.view) c.fields = deriveViewFields(c.view, collections);
   }
