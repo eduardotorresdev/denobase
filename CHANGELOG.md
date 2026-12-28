@@ -14,6 +14,8 @@ features are in [docs/beyond-pocketbase.md](./docs/beyond-pocketbase.md).
 
 ### May change what your app does
 
+- **Traces are sampled by default.** `traces.sampleRatio` went from 1 (every trace) to 0.1 (one in ten), and
+  `minDurationMs` from 0 to 1; failed and slow traces are still kept.
 - **Rate limits now apply.** `settings.rateLimits` was stored and ignored; one saved with `enabled: true` starts to
   count. Behind a proxy set `settings.trustedProxy` first, or everyone shares one IP.
 - **Delete treats relations as PocketBase does.** Records pointing at the deleted one lose the reference; a required
