@@ -24,7 +24,7 @@ function setup(compress?: boolean) {
   h.get("/t/encoded", () => new Response(TEXT, { headers: { ...JSON_HEADERS, "Content-Encoding": "br" } }));
   h.get("/t/ranged", () => new Response(TEXT, { headers: { ...JSON_HEADERS, "Accept-Ranges": "bytes" } }));
   h.get("/t/as-is", (c) => c.json(BIG, 200, { "Cache-Control": "no-cache, no-transform" }));
-  h.get("/api/files/x/y/z.json", (c) => c.json(BIG));
+  h.get("/api/files/custom", (c) => c.json(BIG));
   h.get("/api/collections/users/auth-with-custom", (c) => c.json(BIG));
   h.get("/oauth/custom", (c) => c.json(BIG));
   return {
@@ -97,7 +97,7 @@ Deno.test("small, non-JSON, encoded, file and token answers go out as they are",
     "/t/token",
     "/t/ranged",
     "/t/as-is",
-    "/api/files/x/y/z.json",
+    "/api/files/custom",
     "/api/collections/users/auth-with-custom",
     "/oauth/custom",
   ];
