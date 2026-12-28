@@ -16,6 +16,7 @@ import type { WriteArgs } from "./args.ts";
 import { guardLoop, insideWrite, runAfterChange, runCollHooks, runFieldHooks, traceHook } from "./hooks.ts";
 import { traced } from "../telemetry/instrument/child.ts";
 import { checkDb, forgetFoundRelations, known, recordId, withDefaults } from "./input.ts";
+import { childFailed, childPaths, childrenOf } from "./nested.ts";
 import { present } from "./present.ts";
 import { dropFiles, type Plan, slowKeys, type Staged, stagedTx } from "./stage.ts";
 import { asList } from "./values.ts";
@@ -41,14 +42,20 @@ async function createRecord(a: WriteArgs): Promise<Doc> {
   const c = coll(a.collection);
   writable(c);
   const plan = slowKeys(c, a.data).length ? (s: Staged) => planCreate(c, a, s) : undefined;
-  return await stagedTx(a.req, plan, async (s) => present(c, await insert(c, a, s), a));
+  return await stagedTx(a.req, plan, (s) => insertAndPresent(c, a, s));
+}
+
+export async function insertAndPresent(c: CollectionConfig, a: WriteArgs, s: Staged): Promise<Doc> {
+  const doc = await insert(c, a, s);
+  const children = childPaths(c, a.data);
+  return await present(c, doc, children.length ? { ...a, expand: [a.expand || [], children].flat().join(",") } : a);
 }
 
 /** What a create sends to the hooks, once its rule allowed it. */
-async function createInput(c: CollectionConfig, a: WriteArgs, s: Staged): Promise<Record<string, unknown>> {
+async function createInput(c: CollectionConfig, a: WriteArgs, s?: Staged): Promise<Record<string, unknown>> {
   const { req } = a;
   const manage = !!c.auth && await canManage(c, { req, user: req.user, data: a.data }, a.overrideAccess);
-  const auth = await authInput(c, a.data, "create", !!a.overrideAccess, undefined, manage, s.secrets);
+  const auth = await authInput(c, a.data, "create", !!a.overrideAccess, undefined, manage, s?.secrets);
   const data = withDefaults(c, known(c, applyModifiers(c, auth)));
   if (!bypass(req, a.overrideAccess)) {
     // A Where makes no sense for a row that does not exist yet, so only true allows.
@@ -65,15 +72,33 @@ async function planCreate(c: CollectionConfig, a: WriteArgs, s: Staged): Promise
   return await planFiles(a.req, c, data, () => recordId(a.req, c, a.data.id, a.overrideAccess));
 }
 
-/** The create pipeline inside its transaction. */
-async function insert(c: CollectionConfig, a: WriteArgs, s: Staged): Promise<Doc> {
+/** The create pipeline inside its transaction, its nested records included. */
+async function insert(c: CollectionConfig, a: WriteArgs, s?: Staged): Promise<Doc> {
   const { req } = a;
   const data = await createInput(c, a, s);
+  const children = childrenOf(c, a.data);
   const given = a.data.id !== undefined && a.data.id !== null && a.data.id !== "";
   // The id comes after the first hooks, which may still refuse the record.
   const id = () =>
-    !given && s.id !== undefined && !sql.exists(req.db, c, s.id) ? s.id : recordId(req, c, a.data.id, a.overrideAccess);
-  return await save(req, c, data, id, { staged: s });
+    !given && s?.id !== undefined && !sql.exists(req.db, c, s.id)
+      ? s.id
+      : recordId(req, c, a.data.id, a.overrideAccess);
+  const doc = await save(req, c, data, id, { staged: s });
+  if (!children.length) return doc;
+  for (const { key, from, items, link } of children) {
+    for (const [i, item] of items.entries()) {
+      const child = { ...a, collection: from.slug, data: link(item, doc.id), req: { ...req, context: {} } };
+      // No savepoint of its own: one child that fails fails them all.
+      const run = async () => (writable(from), await insert(from, child));
+      try {
+        await traceRecord("create", from.slug, undefined, () => guardLoop(`${from.slug}.create`, false, run));
+      } catch (e) {
+        throw childFailed(key, i, e);
+      }
+    }
+  }
+  // The children's hooks may have written the parent (a total): answer it as they left it.
+  return { ...doc, ...sql.findOne(req.db, c, doc.id) };
 }
 
 /** PATCH semantics: only sent keys change; validation runs on the merged record. */

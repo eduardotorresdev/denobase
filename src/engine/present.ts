@@ -252,7 +252,7 @@ async function expandDoc(doc: Doc, plan: readonly ExpandStep[]): Promise<void> {
 type RelationField = Extract<Field, { type: "relationship" }>;
 
 /** PB back-relation `<collection>_via_<field>`: null for an unknown collection or a field that does not point at c. */
-function backRelation(
+export function backRelation(
   c: CollectionConfig,
   name: string,
 ): { from: CollectionConfig; field: RelationField; unique: boolean } | null {
