@@ -4,6 +4,7 @@ export { queryableField, type SqlFragment, whereToSql, whereToSqlAt } from "./wh
 export {
   type CompiledQuery,
   compilePb,
+  type CountWhere,
   type FilterContext,
   likePattern,
   type Param,

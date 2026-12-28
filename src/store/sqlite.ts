@@ -149,8 +149,17 @@ export function uniqueId(c: CollectionConfig): boolean {
   return q.groupBy?.length ? q.groupBy.length === 1 && q.groupBy[0] === q.select.id : q.select.id === "id";
 }
 
+/** The filter as a count reads it: the same rows, with SQLite free to start from a relation's side. */
+function forCount(pb: CompiledQuery | undefined, where?: Where): CompiledQuery | undefined {
+  if (!pb?.count) return pb;
+  const { alone } = pb.count;
+  return alone && isEmpty(where)
+    ? { ...pb, where: alone, joins: [], joinParams: [], fansOut: false }
+    : { ...pb, where: pb.count.where };
+}
+
 export function count(db: DatabaseSync, c: CollectionConfig, where?: Where, pb?: CompiledQuery): number {
-  const b = body(c, where, pb);
+  const b = body(c, where, forCount(pb, where));
   // A view may repeat an id (a SELECT the database cannot hold to a key): the total counts ids, as PB's
   // COUNT(DISTINCT id), while the page lists every row it selects.
   const n = b.distinct || (c.view && !uniqueId(c)) ? `COUNT(DISTINCT ${table(c)}."id")` : "COUNT(*)";

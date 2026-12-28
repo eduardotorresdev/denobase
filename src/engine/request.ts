@@ -76,7 +76,9 @@ export async function compileRead(
       pb.params.push(...f.params);
     }
     const id = `${quoteIdent(rj.alias)}."id"`;
-    pb.where = `${pb.where ? `${pb.where} AND ` : ""}(${id} = '' OR ${id} IS NULL OR (${cond}))`;
+    const and = (w: string) => `${w ? `${w} AND ` : ""}(${id} = '' OR ${id} IS NULL OR (${cond}))`;
+    pb.where = and(pb.where);
+    if (pb.count) pb.count = { where: and(pb.count.where) };
   }
   return pb;
 }
