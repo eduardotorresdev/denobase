@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { AuthUser, CollectionConfig, Doc } from "../core/types.ts";
+import type { AuthUser, CollectionConfig, Doc, Where } from "../core/types.ts";
 import type { InferInput, InferRecord } from "../core/infer.ts";
 import { notFound } from "../core/errors.ts";
 import { ensureMathFunctions } from "../core/db.ts";
@@ -28,11 +28,23 @@ export interface CollectionStore<R, I = Partial<R>> {
   create(data: I): Promise<R>;
   update(id: string, data: Partial<I>): Promise<R>;
   /**
+   * Updates the record whose `by` holds data's value, or creates it, in one transaction. by is "id" or a field with a
+   * unique index of its own; the value is compared as sent, before any hook.
+   */
+  upsert(by: (keyof I & string) | "id", data: I): Promise<R>;
+  /**
    * Many updates in one transaction, each through the full pipeline (hooks, validation, realtime) in order, with the
    * reads batched; resolves with nothing. Under store.as(user) it runs one update per item with that user's rules.
    */
   updateMany(items: readonly { id: string; data: Partial<I> }[]): Promise<void>;
   delete(id: string): Promise<void>;
+  /**
+   * One update for every record matching where, up to limit (1000, also the most), in one transaction and each through
+   * the full pipeline. While hasMore, call it again: where should not match what the update leaves.
+   */
+  updateWhere(where: Where, data: Partial<I>, opts?: { limit?: number }): Promise<engine.UpdatedMany>;
+  /** Deletes every record matching where, up to limit (1000, also the most), like updateWhere. */
+  deleteWhere(where: Where, opts?: { limit?: number }): Promise<engine.DeletedMany>;
 }
 
 /** The one record of a defineSingleton collection, without its id. */
@@ -90,8 +102,13 @@ function bind(root: Store, db: DatabaseSync, storage: BlobStore, user: AuthUser 
       aggregate: (q) => engine.aggregate({ ...q, collection: slug, req: req(), overrideAccess: system }),
       create: (data) => engine.create({ collection: slug, req: req(), data, ...opts }),
       update: (id, data) => engine.update({ collection: slug, req: req(), id, data, ...opts }),
+      upsert: (by, data) => engine.upsert({ collection: slug, req: req(), by, data, ...opts }),
       updateMany: (items) => engine.updateMany({ collection: slug, req: req(), items, ...opts }),
       delete: (id) => engine.remove({ collection: slug, req: req(), id, overrideAccess: system }),
+      updateWhere: (where, data, { limit } = {}) =>
+        engine.updateWhere({ collection: slug, req: req(), where, data, limit, overrideAccess: system }),
+      deleteWhere: (where, { limit } = {}) =>
+        engine.removeWhere({ collection: slug, req: req(), where, limit, overrideAccess: system }),
     };
   };
   const singleton = (c: CollectionConfig): SingletonStore<Doc, Record<string, unknown>> => {

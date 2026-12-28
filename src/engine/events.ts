@@ -62,8 +62,12 @@ export function notifyChanged(e: RecordEvent): void {
   });
 }
 
-export async function notifyDeleting(e: RecordEvent): Promise<void> {
-  if (!listeners.size) return;
+/**
+ * Builds a delete's messages while the record and what points at it are still whole; the returned function, called once
+ * the row is gone, sends them after the commit (so after the messages of the records the delete changed on its way).
+ */
+export async function notifyDeleting(e: RecordEvent): Promise<() => void> {
+  if (!listeners.size) return () => {};
   const sends: (() => void)[] = [];
   for (const l of listeners) {
     try {
@@ -73,7 +77,9 @@ export async function notifyDeleting(e: RecordEvent): Promise<void> {
       report(err);
     }
   }
-  if (sends.length) afterCommit(e.db, () => sends.forEach((s) => s()));
+  return () => {
+    if (sends.length) afterCommit(e.db, () => sends.forEach((s) => s()));
+  };
 }
 
 /** A write another thread committed, to the listeners that hear remote writes. */

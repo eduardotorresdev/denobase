@@ -77,7 +77,9 @@ Deno.test("thumbFormats: a field without them ignores Accept and sends no Vary",
     const chrome = await t.get(rec, rec.comum, CHROME);
     assertEquals([chrome.type, chrome.res.headers.get("vary")], ["image/png", null]);
     assertEquals(chrome.bytes, plain.bytes);
-    assertEquals([...chrome.res.headers], [...plain.res.headers]);
+    // Each answer names its own trace.
+    const headers = (r: Response) => [...r.headers].filter(([k]) => !/^trace|^x-trace/.test(k));
+    assertEquals(headers(chrome.res), headers(plain.res));
   } finally {
     await t.app.terminate();
   }

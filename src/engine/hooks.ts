@@ -21,19 +21,41 @@ export function traceHook<T>(
   }, fn);
 }
 
-/** The writes the caller runs inside, outermost first: "<collection>.<op>:<id>". */
-const chain = new AsyncLocalStorage<readonly string[]>();
+/** A write the caller runs inside, "<collection>.<op>:<id>", linked to the one around it. */
+interface Step {
+  name: string;
+  outer?: Step;
+  /** Nested writes up to this one that some hook asked for. */
+  depth: number;
+}
+const chain = new AsyncLocalStorage<Step>();
 /** Past this many nested writes, or this many of the same record, a hook is writing what makes it run again. */
 const MAX_DEPTH = 100;
 const MAX_SAME = 10;
 
-/** Runs one write; hooks that write in a circle fail (and roll back) instead of freezing the process. */
-export function guardLoop<T>(step: string, sameRecord: boolean, fn: () => Promise<T>): Promise<T> {
-  const path = [...(chain.getStore() ?? []), step];
-  if (path.length > MAX_DEPTH || (sameRecord && path.filter((s) => s === step).length > MAX_SAME)) {
-    return Promise.reject(new Error(`hooks in a loop: ${path.slice(-4).join(" -> ")}`));
+function countInside(name: string): number {
+  let n = 0;
+  for (let s = chain.getStore(); s; s = s.outer) if (s.name === name) n++;
+  return n;
+}
+
+/** Whether the caller runs inside this write, however deep. */
+export const insideWrite = (name: string): boolean => countInside(name) > 0;
+
+/**
+ * Runs one write; hooks that write in a circle fail (and roll back) instead of freezing the process. A write the engine
+ * makes to follow a delete (`cascade`) does not count as nesting: it ends by itself, each record goes once, and a long
+ * chain of records pointing at one another is as deep as the data.
+ */
+export function guardLoop<T>(name: string, sameRecord: boolean, fn: () => Promise<T>, cascade = false): Promise<T> {
+  const outer = chain.getStore();
+  const step: Step = { name, outer, depth: (outer?.depth ?? 0) + (cascade ? 0 : 1) };
+  if (step.depth > MAX_DEPTH || (sameRecord && countInside(name) >= MAX_SAME)) {
+    const last: string[] = [];
+    for (let s: Step | undefined = step; s && last.length < 4; s = s.outer) last.unshift(s.name);
+    return Promise.reject(new Error(`hooks in a loop: ${last.join(" -> ")}`));
   }
-  return chain.run(path, fn);
+  return chain.run(step, fn);
 }
 
 interface Plan {

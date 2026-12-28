@@ -182,3 +182,17 @@ Deno.test("threads using it for the first time together end with one record", as
     await Deno.remove(dir, { recursive: true });
   }
 });
+
+Deno.test("the writes by filter and an upsert keep a singleton one record", async () => {
+  const t = await setup();
+  const settings = t.app.store.collection(sg_settings);
+  // Created on the way: nothing had read it yet.
+  assertEquals(await settings.updateWhere({ deliveryFee: { equals: 0 } }, { deliveryFee: 5 }), {
+    updated: 1,
+    hasMore: false,
+  });
+  const e = await assertRejects(() => settings.deleteWhere({ deliveryFee: { equals: 5 } }), ApiError);
+  assertEquals(e.status, 400);
+  await settings.upsert("id", { id: SINGLETON_ID, color: "red" } as never);
+  assertEquals([t.rows("sg_settings"), (await t.app.store.singleton(sg_settings).get()).color], [1, "red"]);
+});

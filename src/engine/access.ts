@@ -55,24 +55,30 @@ export async function readWhere(req: Req, c: CollectionConfig, override?: boolea
   return r === true ? undefined : r;
 }
 
-/** Loads the target honoring a Where access result; 403 only when locked, else 404 hides rows, like PB. */
-export async function guarded(
+/** The target as the caller's rule lets it be reached: null when missing or filtered out, LOCKED for a nil rule. */
+export async function reach(
   req: Req,
   c: CollectionConfig,
   op: "read" | "update" | "delete",
   id: string,
   override: boolean | undefined,
   data?: Record<string, unknown>,
-): Promise<Doc> {
+): Promise<Doc | null | typeof LOCKED> {
   let where: Where = {};
   if (!bypass(req, override)) {
     const r = await access(c, op, { req, user: req.user, id, data });
-    if (r === LOCKED) throw locked();
-    if (r === false) throw notFound();
+    if (r === LOCKED) return LOCKED;
+    if (r === false) return null;
     if (r !== true) where = r;
   }
   await ensureSingleton(req, c, id);
-  const doc = sql.findOne(req.db, c, id, where);
+  return sql.findOne(req.db, c, id, where);
+}
+
+/** Loads the target honoring a Where access result; 403 only when locked, else 404 hides rows, like PB. */
+export async function guarded(...a: Parameters<typeof reach>): Promise<Doc> {
+  const doc = await reach(...a);
+  if (doc === LOCKED) throw locked();
   if (!doc) throw notFound();
   return doc;
 }

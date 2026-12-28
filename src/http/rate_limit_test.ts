@@ -136,3 +136,10 @@ Deno.test("rate limits: the reads of a POST /api/query and an aggregate count as
   const totals = () => t.call("GET", "/api/collections/rl_posts/aggregate").then((x) => x.status);
   assertEquals(await t.statuses(3, totals), [200, 200, 429]);
 });
+
+Deno.test("rate limits: an upsert and the writes by filter fall under the rules of what they do", async () => {
+  const t = await setup([rule("rl_posts:create", 1), rule("rl_posts:update", 1), rule("rl_posts:delete", 1)]);
+  const at = (method: string) => async () =>
+    (await t.call(method, "/api/collections/rl_posts/records", { body: {} })).status === 429 ? 429 : 0;
+  for (const m of ["PUT", "PATCH", "DELETE"]) assertEquals(await t.statuses(2, at(m)), [0, 429], m);
+});

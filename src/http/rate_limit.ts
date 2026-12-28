@@ -25,7 +25,14 @@ const AUTH_TAGS: Record<string, readonly string[]> = {
   "POST auth-as-guest": ["authAsGuest", "auth"],
   "POST upgrade-guest": ["upgradeGuest"],
 };
-const LIST_TAGS: Record<string, string> = { GET: "list", POST: "create" };
+/** PUT, PATCH and DELETE on the collection are Denobase only: an upsert is whichever of the two has a rule. */
+const LIST_TAGS: Record<string, readonly string[]> = {
+  GET: ["list"],
+  POST: ["create"],
+  PUT: ["create", "update"],
+  PATCH: ["update"],
+  DELETE: ["delete"],
+};
 const RECORD_TAGS: Record<string, string> = { GET: "view", PATCH: "update", DELETE: "delete" };
 
 /** The collection a path names and what the request does to it; null when only the general labels apply. */
@@ -37,7 +44,7 @@ function actionOf(method: string, path: string): { collection: string; route: st
   const of = (route: string, tags: readonly (string | undefined)[]) =>
     tags[0] ? { collection: decoded(m[2]), route: `${verb} ${route}`, tags: tags as string[] } : null;
   if (m[1] === "files") return of("file", [verb === "GET" && /^[^/]+\/[^/]+$/.test(rest) ? "file" : undefined]);
-  if (rest === "records") return of("records", [LIST_TAGS[verb]]);
+  if (rest === "records") return of("records", LIST_TAGS[verb] ?? []);
   // Denobase only: totals read the rows a list reads.
   if (rest === "aggregate") return of("aggregate", [verb === "GET" ? "list" : undefined]);
   if (/^records\/[^/]+$/.test(rest)) return of("records/:id", [RECORD_TAGS[verb]]);

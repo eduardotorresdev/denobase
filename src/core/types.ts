@@ -100,7 +100,13 @@ export type Field =
   | (BaseField & { type: "date" })
   | (BaseField & { type: "json" })
   | (BaseField & { type: "select"; options: string[]; hasMany?: boolean })
-  | (BaseField & { type: "relationship"; relationTo: string; hasMany?: boolean })
+  | (BaseField & {
+    type: "relationship";
+    relationTo: string;
+    hasMany?: boolean;
+    /** PB's cascadeDelete: deleting the last record this field points at deletes this record too. */
+    cascadeDelete?: boolean;
+  })
   | (BaseField & {
     type: "file";
     /** More than 1 stores a list of names; PB's default is a single file. */
@@ -207,6 +213,12 @@ export interface CollectionConfig {
   access?: { read?: CollectionAccess; create?: CollectionAccess; update?: CollectionAccess; delete?: CollectionAccess };
   hooks?: Hooks;
   indexes?: IndexConfig[];
+  /**
+   * Accepts children in a create body under their back relation's name, `items_via_order: [{...}]`, as many as `max`
+   * (100 when true) counting every depth: one transaction, each child created under its own collection's rules, hooks
+   * and validation, and answered under `expand`. Off, PB's behaviour: an unknown key is ignored.
+   */
+  nestedCreate?: boolean | { max: number };
   /** Zod schema over the whole candidate record (after field checks), for rules spanning fields. */
   schema?: ZodType;
   /** View collection: rows come from this query (a SQL VIEW); fields are derived from it and writes refused. */

@@ -72,8 +72,10 @@ async function expireInBatches(store: Store, c: CollectionConfig, signal?: Abort
     const found = await tx(db, async () => {
       const docs = page(kept, CLEANUP_BATCH);
       const ids = docs.filter(due).map((d) => d.id);
-      for (const id of ids) await notifyDeleting({ db, collection: c, id, action: "delete" });
+      const announce: (() => void)[] = [];
+      for (const id of ids) announce.push(await notifyDeleting({ db, collection: c, id, action: "delete" }));
       if (ids.length) sql.removeMany(db, c, ids);
+      for (const send of announce) send();
       return { total: docs.length, removed: ids.length };
     });
     removed += found.removed;

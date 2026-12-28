@@ -112,6 +112,19 @@ export function findMany(db: DatabaseSync, c: CollectionConfig, q: Query = {}, p
   return out;
 }
 
+/** The ids of up to limit rows matching the query. */
+export function matchingIds(
+  db: DatabaseSync,
+  c: CollectionConfig,
+  where: Where | undefined,
+  pb: CompiledQuery | undefined,
+  limit: number,
+): string[] {
+  const b = body(c, where, pb);
+  const sql = `SELECT ${b.distinct ? "DISTINCT " : ""}${table(c)}."id" AS id ${b.sql} LIMIT ?`;
+  return query(db, c.slug, sql, [...b.params, limit]).map((r) => String(r.id));
+}
+
 /** PB's cap on the records one back-relation expand brings. */
 const MAX_POINTING = 1000;
 
@@ -298,6 +311,18 @@ export function updateMany(
   return out;
 }
 
+/** Ids of the records of c whose relation field holds id, in no promised order. */
+export function idsHolding(db: DatabaseSync, c: CollectionConfig, field: Field, id: string): string[] {
+  const f = `x.${quoteIdent(field.name)}`;
+  // A list has no index: instr drops the rows without the id's text before json_each has to parse the others.
+  const holds = isMany(field)
+    ? `instr(${f}, ?) > 0 AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(${f}) THEN ${f} ELSE '[]' END) e ` +
+      `WHERE e.value = ?)`
+    : `${f} = ?`;
+  const params = isMany(field) ? [JSON.stringify(id), id] : [id];
+  return query(db, c.slug, `SELECT x."id" FROM ${table(c)} x WHERE ${holds}`, params).map((r) => String(r.id));
+}
+
 export function remove(db: DatabaseSync, c: CollectionConfig, id: string): void {
   const sql = `DELETE FROM ${table(c)} WHERE "id" = ?`;
   query(db, c.slug, sql, [id]);
@@ -319,6 +344,12 @@ export function exists(db: DatabaseSync, c: CollectionConfig, id: string): boole
 export function taken(db: DatabaseSync, c: CollectionConfig, f: Field, value: unknown, exceptId: string): boolean {
   const sql = `SELECT 1 FROM ${table(c)} WHERE ${quoteIdent(f.name)} = ? AND "id" != ? LIMIT 1`;
   return query(db, c.slug, sql, [deps.toDb(f, value) as SQLInputValue, exceptId]).length > 0;
+}
+
+/** The id of a row holding value in the column, for a column with a unique index. */
+export function idBy(db: DatabaseSync, c: CollectionConfig, f: Field, value: unknown): string | undefined {
+  const sql = `SELECT "id" FROM ${table(c)} WHERE ${quoteIdent(f.name)} = ? LIMIT 1`;
+  return query(db, c.slug, sql, [deps.toDb(f, value) as SQLInputValue])[0]?.id as string | undefined;
 }
 
 /**

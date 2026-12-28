@@ -5,7 +5,7 @@ import type { CollectionConfig, Doc } from "../core/types.ts";
 import { badRequest, forbidden, notFound, unauthorized } from "../core/errors.ts";
 import { isSameAuth } from "../realtime/mod.ts";
 import { getCollection } from "../core/registry.ts";
-import { readBody, required, str, truthy, validate } from "./form.ts";
+import { digits, readBody, required, str, truthy, validate } from "./form.ts";
 import { withDirectUploads } from "./direct_upload.ts";
 import { authAlert } from "../auth/alert.ts";
 import { dummyHash } from "../auth/password.ts";
@@ -124,6 +124,22 @@ export function recordRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     await s.remove({ collection: slug(c), req: req(c), id: c.req.param("id") });
     return c.body(null, 204);
   });
+  // Not PocketBase's: on the collection it answers these methods with a 404.
+  app.put(`${BASE}/records`, async (c) => {
+    const by = c.req.query("by") ?? "";
+    return c.json(await s.upsert({ collection: slug(c), req: req(c), by, data: await body(c), ...shape(c) }));
+  });
+  const many = (c: Context<AppEnv>) => {
+    const query = c.req.query();
+    // A limit that is not a number must not fall back to "as many as allowed": NaN is refused further in.
+    const limit = query.limit === undefined ? undefined : digits(query.limit) ?? NaN;
+    const requestInfo = { method: c.req.method, query, headers: requestHeaders(c) };
+    return { collection: slug(c), req: req(c), filter: query.filter, limit, requestInfo };
+  };
+  app.patch(`${BASE}/records`, async (c) => {
+    return c.json(await s.updateWhere({ ...many(c), data: await body(c) }));
+  });
+  app.delete(`${BASE}/records`, async (c) => c.json(await s.removeWhere(many(c))));
 }
 
 /**

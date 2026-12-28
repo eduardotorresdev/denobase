@@ -59,7 +59,7 @@ function field(f: Field, all: CollectionConfig[]): PbField {
       } catch { /* unregistered target: keep the slug */ }
       return {
         ...base(f, "relation"),
-        cascadeDelete: false,
+        cascadeDelete: !!f.cascadeDelete,
         collectionId: target,
         maxSelect: f.hasMany ? 999 : 1,
         minSelect: 0,

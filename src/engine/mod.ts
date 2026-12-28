@@ -6,10 +6,22 @@ import { coll } from "./access.ts";
  * The record engine: every read and write of every surface (REST, store, realtime, factories) goes through here.
  * read.ts and write.ts are the pipelines; access, request, present, input, hooks and files are their steps.
  */
-export type { ByIdArgs, FindArgs, ListResult, QueryArgs, WriteArgs } from "./args.ts";
+export type {
+  ByIdArgs,
+  DeletedMany,
+  FindArgs,
+  ListResult,
+  ManyArgs,
+  QueryArgs,
+  UpdatedMany,
+  UpsertArgs,
+  WriteArgs,
+} from "./args.ts";
 export { count, find, findById, query } from "./read.ts";
 export { aggregate, type AggregateArgs } from "./aggregate.ts";
 export { create, remove, update, updateMany } from "./write.ts";
+export { removeWhere, updateWhere } from "./many.ts";
+export { upsert } from "./upsert.ts";
 export { validate } from "./validate.ts";
 export { overrideDeps } from "./deps.ts";
 
