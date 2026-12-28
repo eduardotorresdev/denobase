@@ -226,6 +226,18 @@ export function updateMany(
   return out;
 }
 
+/** Ids of the records of c whose relation field holds id, in no promised order. */
+export function idsHolding(db: DatabaseSync, c: CollectionConfig, field: Field, id: string): string[] {
+  const f = `x.${quoteIdent(field.name)}`;
+  // A list has no index: instr drops the rows without the id's text before json_each has to parse the others.
+  const holds = isMany(field)
+    ? `instr(${f}, ?) > 0 AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(${f}) THEN ${f} ELSE '[]' END) e ` +
+      `WHERE e.value = ?)`
+    : `${f} = ?`;
+  const params = isMany(field) ? [JSON.stringify(id), id] : [id];
+  return query(db, c.slug, `SELECT x."id" FROM ${table(c)} x WHERE ${holds}`, params).map((r) => String(r.id));
+}
+
 export function remove(db: DatabaseSync, c: CollectionConfig, id: string): void {
   const sql = `DELETE FROM ${table(c)} WHERE "id" = ?`;
   query(db, c.slug, sql, [id]);

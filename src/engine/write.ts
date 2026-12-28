@@ -1,8 +1,10 @@
 import { thumbsDir, thumbsFor } from "../files/thumbs.ts";
-import { type ChangedItem, type CollectionConfig, type Doc, LOCKED, type Req } from "../core/types.ts";
+import { type ChangedItem, type CollectionConfig, type Doc, type Field, LOCKED, type Req } from "../core/types.ts";
 import { badRequest, notFound } from "../core/errors.ts";
 import { afterCommit, afterRollback, writeTx } from "../core/db.ts";
 import * as sql from "../store/sqlite.ts";
+import { isMany } from "../schema/mod.ts";
+import { deps } from "./deps.ts";
 import { allFields } from "./fields.ts";
 import { validate } from "./validate.ts";
 import { authInput } from "./auth.ts";
@@ -11,10 +13,11 @@ import { type FileChanges, fileNames, prepareFiles, recordDir } from "./files.ts
 import { applyModifiers } from "./modifiers.ts";
 import { access, bypass, canManage, coll, guarded, locked, writable } from "./access.ts";
 import type { WriteArgs } from "./args.ts";
-import { guardLoop, runAfterChange, runCollHooks, runFieldHooks, traceHook } from "./hooks.ts";
+import { guardLoop, insideWrite, runAfterChange, runCollHooks, runFieldHooks, traceHook } from "./hooks.ts";
 import { traced } from "../telemetry/instrument/child.ts";
 import { checkDb, forgetFoundRelations, known, recordId, withDefaults } from "./input.ts";
 import { present } from "./present.ts";
+import { asList } from "./values.ts";
 
 /** `record.<op> <collection>` span around a write pipeline. */
 function traceRecord<T>(op: string, collection: string, id: string | undefined, fn: () => Promise<T>): Promise<T> {
@@ -88,7 +91,7 @@ async function applyUpdate(c: CollectionConfig, req: Req, a: WriteArgs & { id: s
 
 /**
  * What create and update share once data is known and allowed: before hooks, validation, files, the write (an update
- * when there is an original), after hooks and realtime.
+ * when there is an original), after hooks and realtime. Unchecked skips validation (PB's SaveNoValidate), not hooks.
  */
 async function save(
   req: Req,
@@ -96,6 +99,7 @@ async function save(
   data: Record<string, unknown>,
   idOf: () => string,
   originalDoc?: Doc,
+  checked = true,
 ): Promise<Doc> {
   const operation = originalDoc ? "update" : "create";
   const before = async (phase: "beforeValidate" | "beforeChange") => {
@@ -106,8 +110,10 @@ async function save(
   const id = idOf();
   const errs = {};
   const files = await prepareFiles(c, data, originalDoc, errs);
-  validate(c, { ...originalDoc, ...data }, operation, errs);
-  checkDb(req, c, data, operation, id, originalDoc);
+  if (checked) {
+    validate(c, { ...originalDoc, ...data }, operation, errs);
+    checkDb(req, c, data, operation, id, originalDoc);
+  }
   await before("beforeChange");
   // PB's FileField uploads before the row is written and deletes the new files if the save or commit fails.
   await storeFiles(req, c, id, files);
@@ -215,7 +221,11 @@ export function updateMany(
 }
 
 export function remove(a: Omit<WriteArgs, "data"> & { id: string }): Promise<void> {
-  const run = () => guardLoop(`${a.collection}.delete:${a.id}`, true, () => removeRecord(a));
+  const run = () => {
+    // By slug, whatever the caller called it: a cascade looks its records up in the chain.
+    const { slug } = coll(a.collection);
+    return guardLoop(`${slug}.delete:${a.id}`, true, () => removeRecord(a));
+  };
   return traceRecord("delete", a.collection, a.id, run);
 }
 
@@ -229,8 +239,16 @@ async function removeRecord(a: Omit<WriteArgs, "data"> & { id: string }): Promis
     await traceHook(c, "beforeDelete", before.length, async () => {
       for (const h of before) await h({ req, collection: c, id: a.id, doc });
     });
-    await notifyDeleting({ db: req.db, collection: c, id: a.id, action: "delete" });
-    sql.remove(req.db, c, a.id);
+    const announce = await notifyDeleting({ db: req.db, collection: c, id: a.id, action: "delete" });
+    await cascade(req, c, a.id);
+    try {
+      sql.remove(req.db, c, a.id);
+    } catch (e) {
+      // Something the collections do not declare still points here: a table of the consumer's own, a hook's new row.
+      if (e instanceof Error && e.message.includes("FOREIGN KEY")) throw stillReferenced();
+      throw e;
+    }
+    announce();
     forgetFoundRelations(req);
     // PB deletes a record's files only once the delete is committed.
     if (fileNames(c, doc).length) {
@@ -250,6 +268,58 @@ async function removeRecord(a: Omit<WriteArgs, "data"> & { id: string }): Promis
       for (const h of after) await h({ req, collection: c, id: a.id, doc });
     });
   });
+}
+
+/** PB's 400 for a delete a required relation refuses. */
+const stillReferenced = () =>
+  badRequest("Failed to delete record. Make sure that the record is not part of a required relation reference.");
+
+type RelationField = Extract<Field, { type: "relationship" }>;
+
+/** Every stored relation pointing at c, in PB's order: by collection name, then as declared. */
+function relationsTo(c: CollectionConfig): { from: CollectionConfig; field: RelationField }[] {
+  return deps.collections().filter((x) => !x.view).sort((a, b) => a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0)
+    .flatMap((from) =>
+      from.fields.filter((f): f is RelationField => f.type === "relationship" && f.relationTo === c.slug && !f.virtual)
+        .map((field) => ({ from, field }))
+    );
+}
+
+/**
+ * PB cascadeRecordDelete: takes the id out of every relation that holds it, as the system and without validation
+ * (another relation of that record may point at something already deleted), with hooks and realtime. A relation left
+ * empty deletes its record under cascadeDelete, and refuses the delete when required. PB drops the row first; here it
+ * goes last, because its foreign keys are checked at once.
+ */
+async function cascade(req: Req, c: CollectionConfig, id: string): Promise<void> {
+  // A write of its own to those records' hooks, as one made through the store.
+  const system = (): Req => ({ ...req, user: null, isSuperuser: false, context: {} });
+  for (const { from, field } of relationsTo(c)) {
+    for (const holder of sql.idsHolding(req.db, from, field, id)) {
+      if (from.slug === c.slug && holder === id) continue;
+      if (insideWrite(`${from.slug}.delete:${holder}`)) {
+        // Going away too, further out in this delete (A <-> B): only its foreign key has to let go.
+        if (!isMany(field)) sql.update(req.db, from, holder, { [field.name]: "" });
+        continue;
+      }
+      // Read now, not with the list: a hook of an earlier one may have changed or deleted it.
+      const doc = sql.findOne(req.db, from, holder);
+      const held = asList(field, doc?.[field.name]);
+      const left = held.filter((x) => x !== id);
+      if (!doc || left.length === held.length) continue;
+      if (field.cascadeDelete && !left.length) {
+        const gone = { collection: from.slug, req: system(), id: holder, overrideAccess: true };
+        const run = () => guardLoop(`${from.slug}.delete:${holder}`, true, () => removeRecord(gone), true);
+        await traceRecord("delete", from.slug, holder, run);
+        continue;
+      }
+      if (field.required && !left.length) throw stillReferenced();
+      const data = { [field.name]: isMany(field) ? left : "" };
+      const clear = () => writeTx(req.db, () => save(system(), from, data, () => holder, doc, false));
+      const run = () => guardLoop(`${from.slug}.update:${holder}`, true, clear, true);
+      await traceRecord("update", from.slug, holder, run);
+    }
+  }
 }
 
 /**

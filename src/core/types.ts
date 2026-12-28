@@ -100,7 +100,13 @@ export type Field =
   | (BaseField & { type: "date" })
   | (BaseField & { type: "json" })
   | (BaseField & { type: "select"; options: string[]; hasMany?: boolean })
-  | (BaseField & { type: "relationship"; relationTo: string; hasMany?: boolean })
+  | (BaseField & {
+    type: "relationship";
+    relationTo: string;
+    hasMany?: boolean;
+    /** PB's cascadeDelete: deleting the last record this field points at deletes this record too. */
+    cascadeDelete?: boolean;
+  })
   | (BaseField & {
     type: "file";
     /** More than 1 stores a list of names; PB's default is a single file. */
