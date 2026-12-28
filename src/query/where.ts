@@ -1,12 +1,17 @@
 import type { CollectionConfig, Field, Where, WhereOp } from "../core/types.ts";
+import { AUTH_FIELDS } from "../core/auth_fields.ts";
 import { badRequest } from "../core/errors.ts";
+import { likePattern } from "./pbfilter.ts";
 import { isMany, quoteIdent } from "../schema/mod.ts";
+import { type SearchNarrowing, searchSql } from "./search.ts";
 
 /** Parameterized SQL fragment; joins carry LEFT JOINs needed by dotted relation paths. */
 export interface SqlFragment {
   sql: string;
   params: (string | number | null)[];
   joins: string[];
+  /** A join to a view may repeat a row (nothing holds its id to a key). */
+  fansOut?: boolean;
 }
 
 type Param = string | number | null;
@@ -17,23 +22,20 @@ interface Ctx {
   joins: string[];
   /** Same relation path reuses one join so `cargo.a && cargo.b` stays one row. */
   joinAliases: Map<string, string>;
-  counter: { n: number };
+  counter: { n: number; fansOut?: boolean };
   /** Values become SQL literals instead of params: a CREATE VIEW cannot bind parameters. */
   inline?: boolean;
   /** Alias prefix, so a Where compiled next to another fragment (a PB rule join) cannot reuse its aliases. */
   prefix?: string;
+  /** Search indexes of the db the fragment will run on. */
+  search?: SearchNarrowing;
 }
 
-/** Implicit columns every table has, plus auth columns; hidden auth columns are deliberately absent. */
+/** Implicit columns every table has. */
 const SYSTEM_FIELDS: Field[] = [
   { name: "id", type: "text" },
   { name: "created", type: "date" },
   { name: "updated", type: "date" },
-];
-const AUTH_FIELDS: Field[] = [
-  { name: "email", type: "email" },
-  { name: "emailVisibility", type: "checkbox" },
-  { name: "verified", type: "checkbox" },
 ];
 
 const COMPARE: Record<string, string> = {
@@ -50,7 +52,7 @@ export function queryableField(c: CollectionConfig, name: string): Field | undef
   return f && !f.hidden && !f.virtual ? f : undefined;
 }
 
-const newCtx = (all: CollectionConfig[], opts: Pick<Ctx, "inline" | "prefix"> = {}): Ctx => ({
+const newCtx = (all: CollectionConfig[], opts: Pick<Ctx, "inline" | "prefix" | "search"> = {}): Ctx => ({
   all,
   params: [],
   joins: [],
@@ -60,8 +62,13 @@ const newCtx = (all: CollectionConfig[], opts: Pick<Ctx, "inline" | "prefix"> = 
 });
 
 /** Compiles a Payload Where against a collection (resolving dotted relation paths) to SQL. */
-export function whereToSql(c: CollectionConfig, w: Where, all: CollectionConfig[]): SqlFragment {
-  return whereToSqlAt(c, c.slug, w, all);
+export function whereToSql(
+  c: CollectionConfig,
+  w: Where,
+  all: CollectionConfig[],
+  search?: SearchNarrowing,
+): SqlFragment {
+  return whereToSqlAt(c, c.slug, w, all, undefined, search);
 }
 
 /** Like whereToSql, but rooted at a join alias (a joined collection's read rule, PB's listRuleJoins). */
@@ -71,10 +78,11 @@ export function whereToSqlAt(
   w: Where,
   all: CollectionConfig[],
   prefix?: string,
+  search?: SearchNarrowing,
 ): SqlFragment {
-  const ctx = newCtx(all, { prefix });
+  const ctx = newCtx(all, { prefix, search });
   const sql = compileWhere(ctx, quoteIdent(alias), c, w, 0);
-  return { sql, params: ctx.params, joins: ctx.joins };
+  return { sql, params: ctx.params, joins: ctx.joins, fansOut: ctx.counter.fansOut };
 }
 
 function compileWhere(ctx: Ctx, alias: string, c: CollectionConfig, w: Where, depth: number): string {
@@ -112,13 +120,17 @@ function targetOf(ctx: Ctx, f: Extract<Field, { type: "relationship" }>): Collec
   return target;
 }
 
-/** The alias a single relation's row is joined under; the same path from the same row reuses its join. */
+/**
+ * The alias a single relation's row is joined under; the same path from the same row reuses its join. Named and written
+ * as the PB compiler does it, so a Where and a filter or sort on one relation are the same join.
+ */
 function joinOne(ctx: Ctx, alias: string, f: Field, target: CollectionConfig): string {
   const col = `${alias}.${quoteIdent(f.name)}`;
   let ja = ctx.joinAliases.get(col);
   if (!ja) {
-    ctx.joinAliases.set(col, ja = nextAlias(ctx, "j"));
-    ctx.joins.push(`LEFT JOIN ${quoteIdent(target.slug)} AS ${ja} ON ${ja}."id" = ${col}`);
+    ctx.joinAliases.set(col, ja = quoteIdent(`${ctx.prefix ?? ""}${alias.slice(1, -1)}_${f.name}`));
+    if (target.view) ctx.counter.fansOut = true;
+    ctx.joins.push(`LEFT JOIN ${quoteIdent(target.slug)} ${ja} ON ${ja}."id" = ${col}`);
   }
   return ja;
 }
@@ -128,7 +140,13 @@ function compilePath(ctx: Ctx, alias: string, c: CollectionConfig, segs: string[
   const f = queryableField(c, name);
   if (!f) throw badRequest(`Invalid filter field "${segs.join(".")}" on "${c.slug}".`);
   const col = `${alias}.${quoteIdent(f.name)}`;
-  if (rest.length === 0) return isMany(f) ? arrayCond(ctx, col, f, op, v) : scalarCond(ctx, col, f, op, v);
+  if (rest.length === 0) {
+    if (isMany(f)) return arrayCond(ctx, col, f, op, v);
+    // Only the base row's own fields: PB's filters narrow no other either.
+    const found = op === "like" && alias === quoteIdent(c.slug) ? ctx.search?.(c, f, likePattern(v)) : undefined;
+    if (!found) return scalarCond(ctx, col, f, op, v);
+    return `(${searchSql(alias, found.table, push(ctx, found.match))} AND ${scalarCond(ctx, col, f, op, v)})`;
+  }
   if (f.type !== "relationship") throw badRequest(`"${name}" is not a relation.`);
   const target = targetOf(ctx, f);
   if (!f.hasMany) return compilePath(ctx, joinOne(ctx, alias, f, target), target, rest, op, v);
@@ -156,12 +174,6 @@ function toParam(f: Field, v: unknown): Param {
   return JSON.stringify(v);
 }
 
-function likePattern(v: unknown): string {
-  const s = String(v ?? "");
-  // PB rule: a value with % is a caller-supplied pattern; otherwise match as substring with wildcards escaped.
-  return s.includes("%") ? s : `%${s.replace(/[\\%_]/g, (m) => "\\" + m)}%`;
-}
-
 function push(ctx: Ctx, p: Param): string {
   if (ctx.inline) return literal(p);
   ctx.params.push(p);
@@ -175,9 +187,16 @@ function literal(p: Param): string {
   return `'${p.replaceAll("'", "''")}'`;
 }
 
-function list(ctx: Ctx, f: Field, v: unknown, op: string): string[] {
+/** The body of IN (...), "" for an empty list. */
+function list(ctx: Ctx, f: Field, v: unknown, op: string): string {
   if (!Array.isArray(v)) throw badRequest(`"${op}" expects an array.`);
-  return v.map((x) => push(ctx, toParam(f, x)));
+  const params = v.map((x) => toParam(f, x));
+  // One JSON parameter for lists of one kind: a single statement for every size, and no cap on how many values.
+  const kind = typeof params[0];
+  if (!ctx.inline && params.length > 1 && params.every((p) => p !== null && typeof p === kind)) {
+    return `SELECT value FROM json_each(${push(ctx, JSON.stringify(params))})`;
+  }
+  return params.map((p) => push(ctx, p)).join(", ");
 }
 
 /** An empty single relation is stored NULL (its foreign key) but may be '' in data migrated from PB. */
@@ -197,11 +216,11 @@ function scalarCond(ctx: Ctx, e: string, f: Field, op: string, v: unknown): stri
     }
     case "in": {
       const ph = list(ctx, f, v, op);
-      return ph.length ? `${e} IN (${ph.join(", ")})` : "0=1";
+      return ph ? `${e} IN (${ph})` : "0=1";
     }
     case "not_in": {
       const ph = list(ctx, f, v, op);
-      return ph.length ? `(${e} IS NULL OR ${e} NOT IN (${ph.join(", ")}))` : "1=1";
+      return ph ? `(${e} IS NULL OR ${e} NOT IN (${ph}))` : "1=1";
     }
     case "like":
       return `fold(${e}) LIKE fold(${push(ctx, likePattern(v))}) ESCAPE '\\'`;

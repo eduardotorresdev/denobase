@@ -4,6 +4,9 @@ import { openDb } from "../core/db.ts";
 /** PB's pb_data: where the db lives by default (env DB_PATH overrides). */
 export const DEFAULT_DB = "pb_data/data.db";
 
+/** PocketBase core.DefaultInstallerEmail. */
+export const INSTALLER_EMAIL = "__pbinstaller@example.com";
+
 /** The dir holding the db file, or null for a bare file name (then there is no pb_data dir to own). */
 export function dataDirOf(path: string): string | null {
   return path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : null;

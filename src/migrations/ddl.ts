@@ -9,18 +9,25 @@ import {
   fieldToColumn,
   indexName,
   quoteIdent,
+  relationIndex,
   tableName,
 } from "../schema/mod.ts";
 import type { MigrationOp, Snapshot } from "./types.ts";
 import { createViewSql } from "../view/mod.ts";
 import { applyOps, need } from "./ops.ts";
+import { canon } from "./snapshot.ts";
 
 /** Ops as SQLite DDL: table rebuilds, implicit auth columns and the views recreated around every batch. */
 
-/** Rebuilds a table to the `after` shape, copying shared columns; SQLite cannot drop/alter columns in place. */
-function rebuild(slug: string, after: Snapshot, before: Snapshot): string[] {
+/**
+ * Rebuilds a table to the `after` shape, copying shared columns; SQLite cannot drop/alter columns in place. Nothing
+ * when the table is the same: a field's required, max length or options live in the engine, not in the DDL.
+ */
+export function rebuild(slug: string, after: Snapshot, before: Snapshot): string[] {
   const t = collectionToTable(need(after, slug));
-  const old = new Set(collectionToTable(need(before, slug)).columns.map((c) => c.name));
+  const from = collectionToTable(need(before, slug));
+  if (canon(t) === canon(from)) return [];
+  const old = new Set(from.columns.map((c) => c.name));
   const tmp = `_new_${t.name}`;
   const cols = t.columns.filter((c) => old.has(c.name)).map((c) => quoteIdent(c.name)).join(", ");
   // Needs foreign_keys OFF (see up): with FKs on, DROP of a referenced table fails or rewrites child REFERENCES.
@@ -55,19 +62,12 @@ export function opToSql(op: MigrationOp, before: Snapshot): string[] {
       const out = [`ALTER TABLE ${quoteIdent(t)} ADD COLUMN ${columnSql(col)}`];
       if (col.unique) {
         out.push(createIndexSql(t, { name: indexName(op.slug, [col.name]), columns: [col.name], unique: true }));
-      }
+      } else if (col.references) out.push(createIndexSql(t, relationIndex(op.slug, col.name)));
       return out;
     }
-    case "removeField": {
-      const f = need(before, op.slug).fields.find((x) => x.name === op.name);
-      if (f?.virtual) return [];
+    case "removeField":
+    case "alterField":
       return rebuild(op.slug, applyOps(before, [op]), before);
-    }
-    case "alterField": {
-      const old = need(before, op.slug).fields.find((x) => x.name === op.field.name);
-      if (old?.virtual && op.field.virtual) return [];
-      return rebuild(op.slug, applyOps(before, [op]), before);
-    }
     case "addIndex": {
       const name = indexName(op.slug, op.index.fields, op.index.name);
       const { fields: columns, unique, desc, where } = op.index;
@@ -100,6 +100,18 @@ export function ensureAuthColumns(db: DatabaseSync, s: Snapshot): void {
     for (const col of authColumns()) {
       if (!have.has(col.name)) db.exec(`ALTER TABLE ${quoteIdent(t)} ADD COLUMN ${columnSql(col)}`);
     }
+  }
+}
+
+/** Like the auth columns, the index of each single relation lives in code: add those an older database lacks. */
+export function ensureRelationIndexes(db: DatabaseSync, s: Snapshot): void {
+  const have = new Set(
+    (db.prepare(`SELECT name FROM sqlite_master WHERE type = 'index'`).all() as { name: string }[]).map((r) => r.name),
+  );
+  for (const c of Object.values(s)) {
+    if (c.view) continue;
+    const t = collectionToTable(c);
+    for (const i of t.indexes) if (i.name.startsWith("fk_") && !have.has(i.name)) db.exec(createIndexSql(t.name, i));
   }
 }
 

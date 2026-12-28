@@ -1,14 +1,34 @@
-/** In-memory fixed-window limiter per key (PB's rate limiter is per process too). */
+/**
+ * In-memory fixed-window limiter per key (PB's rate limiter is per process too). It holds at most `maxKeys`: once
+ * full, windows that ended go first (looked for at most once a second), then the ones that started first.
+ */
 export class RateLimiter {
   readonly #hits = new Map<string, { n: number; reset: number }>();
+  #nextSweep = 0;
+
+  constructor(readonly maxKeys = 50_000) {}
+
+  /** Keys held now. */
+  get size(): number {
+    return this.#hits.size;
+  }
+
+  #makeRoom(now: number): void {
+    if (this.#hits.size < this.maxKeys) return;
+    if (now >= this.#nextSweep) {
+      this.#nextSweep = now + 1000;
+      for (const [k, v] of this.#hits) if (v.reset <= now) this.#hits.delete(k);
+    }
+    if (this.#hits.size >= this.maxKeys) this.#hits.delete(this.#hits.keys().next().value!);
+  }
 
   /** true when this hit is within max per windowMs for key. */
   hit(key: string, max: number, windowMs: number, now: number = Date.now()): boolean {
-    if (this.#hits.size > 10_000) {
-      for (const [k, v] of this.#hits) if (v.reset <= now) this.#hits.delete(k);
-    }
     const cur = this.#hits.get(key);
     if (!cur || cur.reset <= now) {
+      // Deleted first, so the map stays ordered by when each window started.
+      if (cur) this.#hits.delete(key);
+      this.#makeRoom(now);
       this.#hits.set(key, { n: 1, reset: now + windowMs });
       return true;
     }

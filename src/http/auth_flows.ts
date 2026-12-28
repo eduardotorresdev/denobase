@@ -5,6 +5,7 @@ import type { CollectionConfig } from "../core/types.ts";
 import { badRequest, type FieldError, forbidden, notFound, unauthorized } from "../core/errors.ts";
 import { quoteIdent, tableName } from "../schema/mod.ts";
 import { MIN_PASSWORD } from "../engine/auth.ts";
+import { isGuest } from "../engine/fields.ts";
 import { signToken, tokenClaims, type TokenType, type VerifiedToken, verifyToken } from "../auth/jwt.ts";
 import { renderTemplate, TEMPLATES } from "../auth/templates.ts";
 import { sendInBackground } from "../auth/mailer.ts";
@@ -34,7 +35,7 @@ const collectionMismatch: FieldError = {
 };
 
 /** PB BindBody: an empty body binds nothing; anything but a JSON object is a load error. */
-async function form(c: Context<AppEnv>): Promise<Record<string, unknown>> {
+export async function form(c: Context<AppEnv>): Promise<Record<string, unknown>> {
   const text = await c.req.text();
   if (!text.trim()) return {};
   try {
@@ -44,13 +45,13 @@ async function form(c: Context<AppEnv>): Promise<Record<string, unknown>> {
   throw badRequest("An error occurred while loading the submitted data.");
 }
 
-function length(v: string, min: number, max: number): FieldError | null {
+export function length(v: string, min: number, max: number): FieldError | null {
   return v.length < min || v.length > max
     ? { code: "validation_length_out_of_range", message: `The length must be between ${min} and ${max}.` }
     : null;
 }
 
-function emailError(v: string): FieldError | null {
+export function emailError(v: string): FieldError | null {
   if (!v) return required;
   return length(v, 1, 255) ?? (z.email().safeParse(v).success ? null : notEmail);
 }
@@ -192,6 +193,8 @@ export function authFlowRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     if (col.slug === SUPERUSERS) throw badRequest("All superusers can change their emails directly.");
     const newEmail = str((await form(c)).newEmail);
     const row = byId(col, user.id)!;
+    // Confirming the change takes the password a guest does not have.
+    if (isGuest(col, row)) throw badRequest("Guest accounts set their email with upgrade-guest.");
     let error = emailError(newEmail);
     if (!error && newEmail === row.email) {
       error = { code: "validation_not_in_invalid", message: "Must not be in list." };

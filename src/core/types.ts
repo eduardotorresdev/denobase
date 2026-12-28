@@ -75,6 +75,11 @@ export interface FieldHooks {
   afterRead?: FieldHook[];
 }
 
+/** Opt-in text search index, kept by the migrations: `~` and `like` with 3+ letters stop reading the whole table. */
+interface Searchable {
+  searchable?: boolean;
+}
+
 interface BaseField {
   name: string;
   required?: boolean;
@@ -93,14 +98,20 @@ interface BaseField {
   schema?: ZodType;
 }
 export type Field =
-  | (BaseField & { type: "text"; minLength?: number; maxLength?: number })
-  | (BaseField & { type: "email" })
+  | (BaseField & Searchable & { type: "text"; minLength?: number; maxLength?: number })
+  | (BaseField & Searchable & { type: "email" })
   | (BaseField & { type: "number"; min?: number; max?: number; integer?: boolean })
   | (BaseField & { type: "checkbox" })
   | (BaseField & { type: "date" })
   | (BaseField & { type: "json" })
   | (BaseField & { type: "select"; options: string[]; hasMany?: boolean })
-  | (BaseField & { type: "relationship"; relationTo: string; hasMany?: boolean })
+  | (BaseField & {
+    type: "relationship";
+    relationTo: string;
+    hasMany?: boolean;
+    /** PB's cascadeDelete: deleting the last record this field points at deletes this record too. */
+    cascadeDelete?: boolean;
+  })
   | (BaseField & {
     type: "file";
     /** More than 1 stores a list of names; PB's default is a single file. */
@@ -110,6 +121,13 @@ export type Field =
     mimeTypes?: string[];
     /** Extra thumb sizes ("WxH") clients may ask for, besides PB's 100x100. */
     thumbs?: string[];
+    /** Formats the field's thumbs may also be served in, by the request's Accept; on a tie the first listed wins. */
+    thumbFormats?: ("webp" | "avif")[];
+    /**
+     * Lets clients send the file straight to S3 (POST /api/collections/:c/records/upload-url) and give the write a
+     * ticket in its place. Needs settings.s3, and CORS for PUT on the bucket.
+     */
+    directUpload?: boolean;
     /** Downloads need a file token and pass the collection's read access. */
     protected?: boolean;
   });
@@ -138,10 +156,17 @@ export interface ChangeManyArgs {
   items: readonly ChangedItem[];
 }
 
+export type AfterChangeHook = (a: HookArgs & { doc: Doc }) => Doc | void | Promise<Doc | void>;
+/** An afterChange hook for some fields: runs on create, and on an update that changed the stored value of one. */
+export interface FieldsChangedHook {
+  fields: readonly string[];
+  run: AfterChangeHook;
+}
+
 export type Hooks = {
   beforeValidate?: ((a: HookArgs) => Record<string, unknown> | void | Promise<Record<string, unknown> | void>)[];
   beforeChange?: ((a: HookArgs) => Record<string, unknown> | void | Promise<Record<string, unknown> | void>)[];
-  afterChange?: ((a: HookArgs & { doc: Doc }) => Doc | void | Promise<Doc | void>)[];
+  afterChange?: (AfterChangeHook | FieldsChangedHook)[];
   /**
    * After every create or update, once per write call with the records it wrote: one item for create and update, all
    * of them for updateMany. It cannot replace the records. A collection whose only after-write work is here (no
@@ -150,7 +175,8 @@ export type Hooks = {
   afterChangeMany?: ((a: ChangeManyArgs) => void | Promise<void>)[];
   beforeRead?: ((a: { req: Req; collection: CollectionConfig; doc: Doc }) => Doc | void | Promise<Doc | void>)[];
   afterRead?: ((a: { req: Req; collection: CollectionConfig; doc: Doc }) => Doc | void | Promise<Doc | void>)[];
-  beforeDelete?: ((a: { req: Req; collection: CollectionConfig; id: string }) => void | Promise<void>)[];
+  /** doc is the record as the delete read it, before any of these hooks ran. */
+  beforeDelete?: ((a: { req: Req; collection: CollectionConfig; id: string; doc: Doc }) => void | Promise<void>)[];
   afterDelete?: ((a: { req: Req; collection: CollectionConfig; id: string; doc: Doc }) => void | Promise<void>)[];
 };
 
@@ -167,11 +193,25 @@ export interface IndexConfig {
 export interface AuthConfig {
   /** Seconds; PB default 7 days is mirrored. */
   tokenExpiration?: number;
-  otp?: { enabled: boolean; duration?: number; length?: number };
+  otp?: {
+    enabled: boolean;
+    duration?: number;
+    length?: number;
+    /**
+     * Opt-in (not PB): request-otp also takes `{ phone }`, looked up in this field, a text under a unique index. The
+     * code goes by the notifications' `login` route. Whoever holds the phone signs in: write only checked numbers.
+     */
+    phoneField?: string;
+  };
   /** PB authAlert: mail the record when it logs in from a new origin (ip + user agent). */
   authAlert?: { enabled: boolean };
   /** PB manageRule: who may set email/verified directly and change a password without oldPassword. */
   manage?: AccessFn;
+  /**
+   * Accounts without email or password (POST auth-as-guest), which become normal ones in place, same id
+   * (POST upgrade-guest). Off by default. `maxPerHour`: how many one IP may create, 60 when unset.
+   */
+  guest?: boolean | { maxPerHour?: number };
 }
 
 export interface CollectionConfig {
@@ -187,6 +227,12 @@ export interface CollectionConfig {
   access?: { read?: CollectionAccess; create?: CollectionAccess; update?: CollectionAccess; delete?: CollectionAccess };
   hooks?: Hooks;
   indexes?: IndexConfig[];
+  /**
+   * Accepts children in a create body under their back relation's name, `items_via_order: [{...}]`, as many as `max`
+   * (100 when true) counting every depth: one transaction, each child created under its own collection's rules, hooks
+   * and validation, and answered under `expand`. Off, PB's behaviour: an unknown key is ignored.
+   */
+  nestedCreate?: boolean | { max: number };
   /** Zod schema over the whole candidate record (after field checks), for rules spanning fields. */
   schema?: ZodType;
   /** View collection: rows come from this query (a SQL VIEW); fields are derived from it and writes refused. */
@@ -197,6 +243,25 @@ export interface CollectionConfig {
    * create (PB's empty autogeneratePattern).
    */
   id?: IdConfig;
+  /** One record only, with a fixed id, made from the defaults on first use: set by defineSingleton. */
+  singleton?: true;
+  /** Records older than this are deleted by the hourly cleanup job. */
+  expire?: ExpireConfig;
+}
+
+/** A whole number of minutes, hours, days or weeks: "30m", "12h", "30d", "2w". */
+export type ExpireAfter = `${number}${"m" | "h" | "d" | "w"}`;
+
+/**
+ * A record goes at the first hourly cleanup once `field` is more than `after` in the past ("0h" on a field that holds
+ * the deadline itself). An empty date never expires.
+ */
+export interface ExpireConfig {
+  /** A date field of the collection, or `created`/`updated`. */
+  field: string;
+  after: ExpireAfter;
+  /** Only the records matching this expire. */
+  where?: Where;
 }
 
 export interface IdConfig {

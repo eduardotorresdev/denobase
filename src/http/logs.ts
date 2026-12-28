@@ -4,7 +4,7 @@ import { ApiError, notFound } from "../core/errors.ts";
 import { LEVEL } from "../logs/mod.ts";
 import { digits, truthy } from "./form.ts";
 import { superuser } from "./guards.ts";
-import { parseFields, pickFields } from "../query/helpers.ts";
+import { parsePick, pickFields } from "../query/pick.ts";
 import { clientIp } from "./routes.ts";
 import { redactQuery } from "../telemetry/instrument/http.ts";
 
@@ -88,14 +88,16 @@ export function logsRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
       perPage: digits(q.perPage),
       skipTotal: truthy(q.skipTotal),
     });
-    const tree = q.fields ? parseFields(q.fields) : null;
-    return c.json(tree ? { ...out, items: out.items.map((l) => pickFields(l as never, tree)) } : out);
+    const tree = q.fields ? parsePick(q.fields) : null;
+    return c.json(tree ? { ...out, items: out.items.map((l) => pickFields(l, tree)) } : out);
   });
   app.delete("/api/logs", (c) => {
     ctx.logs.truncate();
     return c.body(null, 204);
   });
   app.get("/api/logs/stats", (c) => c.json(ctx.logs.stats(c.req.query("filter"))));
+  // Ours: PB's stats has no errors, and asking it twice reads every log twice.
+  app.get("/api/logs/stats/hourly", (c) => c.json(ctx.logs.hourly(c.req.query("filter"))));
   app.get("/api/logs/:id", (c) => {
     const log = ctx.logs.get(c.req.param("id"));
     if (!log) throw notFound();

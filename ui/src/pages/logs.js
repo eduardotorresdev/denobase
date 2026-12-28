@@ -26,6 +26,7 @@ export const LEVELS = [
   { value: 8, label: "ERROR", kind: "danger" },
 ];
 
+/** The server counts `errors` by the same filter (LOG_ERRORS in src/logs/mod.ts). */
 const ERRORS_FILTER = "level>=8||data.status>=400";
 
 function levelBadge(level) {
@@ -38,14 +39,8 @@ export function httpBadge(code) {
   return code ? badge(String(code), code >= 500 ? "danger" : code >= 400 ? "warning" : "success") : null;
 }
 
-/** Merges the errors-only /api/logs/stats into the full stats: rows gain `errors` (0 when none). */
-function withErrors(stats, errStats) {
-  const errByDate = new Map(errStats.map((r) => [r.date, r.total]));
-  return stats.map((r) => ({ ...r, errors: errByDate.get(r.date) || 0 }));
-}
-
 /**
- * Bar chart of /api/logs/stats rows ({ date, total, errors? }), one bar per hour: total in blue,
+ * Bar chart of /api/logs/stats/hourly rows ({ date, total, errors? }), one bar per hour: total in blue,
  * the error share (when `errors` is present) in black on top.
  */
 export function statsChart(rows) {
@@ -165,17 +160,15 @@ export function render(route) {
   const load = () =>
     loadInto(s, async () => {
       const filter = fullFilter();
-      const errFilter = [filter, `(${ERRORS_FILTER})`].filter(Boolean).join("&&");
-      const [list, stats, errStats] = await Promise.all([
+      const [list, stats] = await Promise.all([
         app.pb.logs.getList(s.page, s.perPage, { filter, sort: "-created", requestKey: "logs-list" }),
-        app.pb.logs.getStats({ filter, requestKey: "logs-stats" }),
-        app.pb.logs.getStats({ filter: errFilter, requestKey: "logs-stats-err" }).catch(() => []),
+        app.pb.send("/api/logs/stats/hourly", { query: { filter }, requestKey: "logs-stats" }),
       ]);
       Object.assign(s, {
         items: list.items,
         totalItems: list.totalItems,
         totalPages: list.totalPages,
-        stats: withErrors(stats, errStats),
+        stats,
       });
     });
 

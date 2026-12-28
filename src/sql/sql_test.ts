@@ -1,7 +1,7 @@
 import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { ReadOnlySqlError, selectRows } from "./read.ts";
-import { guardedQuery, SqlRejected } from "./guard.ts";
+import { guardedQuery, guardWorkersSpawned, SqlRejected } from "./guard.ts";
 
 const SCHEMA = `
   CREATE TABLE pedidos (id TEXT PRIMARY KEY, cliente TEXT, valor REAL, tags TEXT);
@@ -122,4 +122,50 @@ Deno.test("guardedQuery terminates a runaway query at the timeout", async () => 
     SqlRejected,
   );
   assertEquals(e.layer, "limites");
+});
+
+Deno.test("guardedQuery keeps one worker between queries, with nothing left of the query before", async () => {
+  const a = await fileDb(), b = await fileDb();
+  const other = new DatabaseSync(b);
+  other.exec("DELETE FROM pedidos WHERE id != 'p3'");
+  other.close();
+  const ids = async (path: string) => (await guardedQuery(path, "SELECT id FROM pedidos ORDER BY id")).rows.flat();
+  assertEquals(await ids(a), ["p1", "p2", "p3"]);
+  const spawned = guardWorkersSpawned();
+  assertEquals(await ids(b), ["p3"]);
+  // The allowlist and the refusals of one query say nothing about the next.
+  await assertRejects(() => guardedQuery(a, "SELECT * FROM clientes", [], { tables: ["pedidos"] }), SqlRejected);
+  assertEquals((await guardedQuery(a, "SELECT id FROM clientes ORDER BY id")).rows, [["c1"], ["c2"]]);
+  assertEquals(await ids(a), ["p1", "p2", "p3"]);
+  assertEquals(guardWorkersSpawned(), spawned);
+  // No connection stays open: the file can be replaced under the idle worker.
+  await Deno.copyFile(b, a);
+  for (const suffix of ["-wal", "-shm"]) await Deno.remove(a + suffix).catch(() => {});
+  assertEquals(await ids(a), ["p3"]);
+});
+
+Deno.test("guardedQuery: two at once each get a worker; one that timed out is not reused", async () => {
+  const path = await fileDb();
+  const one = () => guardedQuery(path, "SELECT count(*) FROM pedidos");
+  assertEquals((await Promise.all([one(), one()])).map((r) => r.rows), [[[3]], [[3]]]);
+  const spawned = guardWorkersSpawned();
+  // Bounded, so its thread ends soon after the timeout gave up on it.
+  const slow = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT 20000000) SELECT count(*) FROM n";
+  await assertRejects(() => guardedQuery(path, slow, [], { timeoutMs: 50 }), SqlRejected);
+  assertEquals((await one()).rows, [[3]]);
+  assertEquals(guardWorkersSpawned(), spawned + 1);
+});
+
+Deno.test("guardedQuery's idle worker does not keep the process alive", async () => {
+  const path = await fileDb();
+  const guard = new URL("./guard.ts", import.meta.url).href;
+  const code = `import { guardedQuery } from ${JSON.stringify(guard)};
+    console.log((await guardedQuery(${JSON.stringify(path)}, "SELECT count(*) FROM pedidos")).rows[0][0]);`;
+  const config = new URL("../../deno.json", import.meta.url).pathname;
+  const out = await new Deno.Command(Deno.execPath(), {
+    args: ["eval", "--config", config, code],
+    env: { NO_COLOR: "1" },
+    signal: AbortSignal.timeout(30_000),
+  }).output();
+  assertEquals([out.success, new TextDecoder().decode(out.stdout).trim()], [true, "3"]);
 });

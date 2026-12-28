@@ -52,6 +52,13 @@ with `createCli()`, adding or replacing commands with `cli.add`.
   external effect deduplicates by `currentCall().idem` (the same on a job's retry). No `setTimeout` or thread of its own
   for background work: give it a job. In memory or a bare `createApp`, jobs run inline; tests `await app.queue.drain()`;
   process tests are in `src/queue/process_test.ts`.
+- Declared on the collection, all opt-in: `expire`, `defineSingleton` (`store.singleton`), `searchable`, `nestedCreate`,
+  `cascadeDelete`, `thumbFormats`, `directUpload`, `auth.guest`, `auth.otp.phoneField`; writes by condition and totals
+  are `upsert`, `updateWhere`, `deleteWhere`, `aggregate`. Users' guide: `docs/beyond-pocketbase.md`.
+- Heavy dependencies and CLI commands load on first use, by `import()` of a literal (`src/cli/lazy_test.ts`).
+- The db is memory mapped: never truncate or overwrite an open file, swap it by rename (`swapDataDir`).
+- 500s and failed jobs are grouped in `app.issues` (`src/issues/`); `app.issues.alert` in the setup module tells
+  someone.
 - Tracing is native (`src/telemetry/`): `app.tracer.span(name, attrs, fn)` for consumer work; requests, job runs
   (`cron
   <id>` / `job <name>`), SQL (counted on the span around it; a `db.query` span only when over 50 ms or failed),

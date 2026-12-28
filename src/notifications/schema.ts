@@ -55,6 +55,8 @@ export const notificationsCollection = defineCollection({
   indexes: [
     { fields: ["provider", "externalId"] },
     { fields: ["status"] },
+    // The admin's list, newest first, and the cleanup by age.
+    { fields: ["created"] },
     { fields: ["idem"], unique: true, where: "idem != ''" },
   ],
   access: denyAll,

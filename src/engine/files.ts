@@ -2,8 +2,10 @@ import type { CollectionConfig, Doc, Field } from "../core/types.ts";
 import type { ApiError } from "../core/errors.ts";
 import { collectionId } from "../core/registry.ts";
 import { isMany } from "../schema/mod.ts";
+import type { BlobStore } from "../files/storage.ts";
 import { normalizeName } from "../files/name.ts";
-import { detectFile, mimeIs, type MimeType } from "../files/mimetype.ts";
+import { detectBytes, detectFile, mimeIs, type MimeType, READ_LIMIT } from "../files/mimetype.ts";
+import { DirectUpload, INVALID_TICKET, isTicket } from "../files/direct.ts";
 import { allFields } from "./fields.ts";
 import { fileList, fromList } from "./values.ts";
 
@@ -18,10 +20,19 @@ const maxSelect = (f: FileField) => Math.max(1, f.maxSelect ?? 1);
 export const recordDir = (c: CollectionConfig, id: string) => `${collectionId(c)}/${id}/`;
 
 export interface Upload {
+  field: string;
   name: string;
   file: File;
   /** Sniffed from the content (PB's mimetype.DetectReader), the stored Content-Type; the client's type is ignored. */
   type: string;
+  /** Already in storage (engine/stage.ts), so the write has nothing left to upload. */
+  stored?: boolean;
+}
+
+/** Puts an upload at key; a direct one (src/files/direct.ts) is in the bucket already, and is copied there. */
+export async function putUpload(storage: BlobStore, key: string, u: Upload): Promise<void> {
+  if (u.file instanceof DirectUpload) await u.file.storeAs(storage, key, u.type);
+  else await storage.put(key, u.file.stream(), { type: u.type });
 }
 
 export interface FileChanges {
@@ -34,13 +45,15 @@ type Errs = ApiError["data"];
 
 /**
  * PB FileField.ValidateValue plus the upload naming: new names must come as uploads (a client cannot point a record
- * at a file it did not upload), then count, size and type. Uploads are replaced in data by their stored names.
+ * at a file it did not upload), then count, size and type. Uploads are replaced in data by their stored names; ready
+ * answers the ones checked and stored before the transaction.
  */
 export async function prepareFiles(
   c: CollectionConfig,
   data: Record<string, unknown>,
   original: Doc | undefined,
   errs: Errs,
+  ready?: (field: string, file: File) => Upload | undefined,
 ): Promise<FileChanges> {
   const changes: FileChanges = { uploads: [], removed: [] };
   for (const f of allFields(c)) {
@@ -50,7 +63,7 @@ export async function prepareFiles(
     const kept = isMany(f) ? items : items.slice(-1);
     const added = kept.filter((x): x is string => typeof x === "string" && !before.includes(x));
     if (added.length) {
-      errs[f.name] = {
+      errs[f.name] = f.directUpload && added.some(isTicket) ? INVALID_TICKET : {
         code: "validation_invalid_file",
         message: `Invalid new files: [${added.map((x) => x.slice(0, 250)).join(" ")}].`,
       };
@@ -66,14 +79,26 @@ export async function prepareFiles(
         names.push(item);
         continue;
       }
-      const mt = await detectFile(item);
+      const done = ready?.(f.name, item);
+      if (done) {
+        changes.uploads.push(done);
+        names.push(done.name);
+        continue;
+      }
+      // Direct upload hook (src/files/direct.ts): its first bytes come from the bucket, where it must already be.
+      const direct = item instanceof DirectUpload ? await item.open(READ_LIMIT) : null;
+      if (direct && "code" in direct) {
+        errs[f.name] = direct;
+        break;
+      }
+      const mt = direct ? detectBytes(direct) : await detectFile(item);
       const error = checkUpload(f, item, mt);
       if (error) {
         errs[f.name] = error;
         break;
       }
       const name = normalizeName(item.name);
-      changes.uploads.push({ name, file: item, type: mt.mime });
+      changes.uploads.push({ field: f.name, name, file: item, type: mt.mime });
       names.push(name);
     }
     if (errs[f.name]) continue;
@@ -83,7 +108,12 @@ export async function prepareFiles(
   return changes;
 }
 
-function checkUpload(f: FileField, file: File, mt: MimeType): { code: string; message: string } | null {
+/** A file field's size and type limits. */
+export function checkUpload(
+  f: FileField,
+  file: Pick<File, "name" | "size">,
+  mt: MimeType,
+): { code: string; message: string } | null {
   const original = file.name.slice(0, 300);
   const max = f.maxSize && f.maxSize > 0 ? f.maxSize : DEFAULT_MAX_SIZE;
   if (file.size > max) {

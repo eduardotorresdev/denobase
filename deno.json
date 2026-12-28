@@ -1,6 +1,6 @@
 {
   "name": "@denobase/denobase",
-  "version": "0.9.2",
+  "version": "0.10.0",
   "exports": {
     ".": "./mod.ts",
     "./testing": "./src/testing/mod.ts"
@@ -29,7 +29,8 @@
     "fast-png": "npm:fast-png@^8.0.0",
     "jpeg-js": "npm:jpeg-js@^0.4.4",
     "omggif": "npm:omggif@^1.0.10",
-    "@jsquash/webp": "npm:@jsquash/webp@^1.5.0"
+    "@jsquash/webp": "npm:@jsquash/webp@^1.5.0",
+    "@jsquash/avif": "npm:@jsquash/avif@^2"
   },
   "fmt": {
     "lineWidth": 120,
@@ -59,6 +60,8 @@
       "mod.ts",
       "src/",
       "README.md",
+      "CHANGELOG.md",
+      "docs/beyond-pocketbase.md",
       "LICENSE",
       "THIRD_PARTY_NOTICES.md",
       "AGENTS.md",

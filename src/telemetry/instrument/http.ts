@@ -41,7 +41,7 @@ export function redactQuery(search: string): string | undefined {
 }
 
 /** The pattern of the route that answered (`/api/collections/:collection/records`), not the url: names group. */
-function routeOf(c: Context): string | undefined {
+export function routeOf(c: Context): string | undefined {
   const routes = c.req.matchedRoutes ?? [];
   for (let i = routes.length - 1; i >= 0; i--) {
     const r = routes[i];

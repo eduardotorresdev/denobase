@@ -15,14 +15,19 @@ export interface Credentials {
 export interface Services {
   find: typeof engine.find;
   findById: typeof engine.findById;
+  aggregate: typeof engine.aggregate;
   create: typeof engine.create;
   update: typeof engine.update;
   remove: typeof engine.remove;
+  upsert: typeof engine.upsert;
+  updateWhere: typeof engine.updateWhere;
+  removeWhere: typeof engine.removeWhere;
   makeReq: typeof engine.makeReq;
   verifyAuthToken: (db: DatabaseSync, token: string) => Promise<AuthUser | null>;
   signAuthToken: typeof auth.signAuthToken;
   verifyPassword: typeof auth.verifyPassword;
   requestOtp: typeof auth.requestOtp;
+  requestPhoneOtp: typeof auth.requestPhoneOtp;
   verifyOtp: typeof auth.verifyOtp;
   credentials: (db: DatabaseSync, slug: string, by: { email?: string; id?: string }) => Credentials | null;
 }
@@ -38,14 +43,19 @@ function credentials(db: DatabaseSync, slug: string, by: { email?: string; id?: 
 export const defaultServices: Services = {
   find: engine.find,
   findById: engine.findById,
+  aggregate: engine.aggregate,
   create: engine.create,
   update: engine.update,
   remove: engine.remove,
+  upsert: engine.upsert,
+  updateWhere: engine.updateWhere,
+  removeWhere: engine.removeWhere,
   makeReq: engine.makeReq,
   verifyAuthToken: auth.verifyAuthToken,
   signAuthToken: auth.signAuthToken,
   verifyPassword: auth.verifyPassword,
   requestOtp: auth.requestOtp,
+  requestPhoneOtp: auth.requestPhoneOtp,
   verifyOtp: auth.verifyOtp,
   credentials,
 };

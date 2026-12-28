@@ -6,7 +6,17 @@ import { MemoryMailer } from "../auth/mailer.ts";
 import { superusers } from "../core/superusers.ts";
 import { dbWith, tokenFor } from "../testing/mod.ts";
 import { enqueueDue } from "./scheduler.ts";
-import { ack, cancelById, claimJob, ensureJobsTable, goodSlot, insertJob, nack, type NewJob } from "./table.ts";
+import {
+  ack,
+  cancelById,
+  claimJob,
+  DROP_DONE_SQL,
+  ensureJobsTable,
+  goodSlot,
+  insertJob,
+  nack,
+  type NewJob,
+} from "./table.ts";
 import { lastRun } from "../../ui/src/cron.js";
 
 Deno.env.set("BCRYPT_COST", "4");
@@ -87,11 +97,8 @@ Deno.test("a backlog goes 500 at a time", () => {
 
 Deno.test("the delete walks _jobs_finished, with no sort of its own", () => {
   const d = db();
-  const plan = d.prepare(
-    `EXPLAIN QUERY PLAN DELETE FROM _jobs WHERE id IN (
-       SELECT id FROM _jobs WHERE status = 'done' AND idem IS NULL ORDER BY finished DESC LIMIT 500 OFFSET ?)
-     AND finished < ?`,
-  ).all(20, T).map((r) => String(r.detail)).join("\n");
+  const plan = d.prepare(`EXPLAIN QUERY PLAN ${DROP_DONE_SQL}`).all(20).map((r) => String(r.detail))
+    .join("\n");
   assert(plan.includes("_jobs_finished (status=?)"), plan);
   assert(!plan.includes("TEMP B-TREE"), plan);
 });

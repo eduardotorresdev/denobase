@@ -31,4 +31,6 @@ Deno.test("sampler: a failed or slow trace is kept even when the head decision d
   assertEquals(keepTrace({ ...base, rootStatus: 2 }, cfg), true);
   assertEquals(keepTrace({ ...base, rootDuration: 1000 }, cfg), true);
   assertEquals(keepTrace({ ...base, rootDuration: 5000 }, { slowMs: 0 }), false);
+  // A slow statement is kept even in a fast request the ratio dropped.
+  assertEquals(keepTrace({ ...base, hasSlowQuery: true }, cfg), true);
 });

@@ -4,7 +4,7 @@ import { FsStorage } from "../../files/storage.ts";
 import { BUSY_TIMEOUT_MS, offRequestCheckpoints, openDb } from "../../core/db.ts";
 import * as migrations from "../../migrations/mod.ts";
 import { ensureAuthOriginsTable, ensureOtpTable } from "../../auth/mod.ts";
-import { type Command } from "../engine.ts";
+import type { CommandContext } from "../engine.ts";
 import { type App, createApp, loadSetup } from "../../app.ts";
 import { startServeQueue } from "../../queue/runtime.ts";
 import { freeOrphanRestore } from "../../backups/ops.ts";
@@ -32,22 +32,18 @@ export interface ServeOptions {
   mcp?: McpOptions;
   /** The queue's options (retention), for every process that opens the app: the executors run most jobs. */
   queue?: QueueOptions;
+  /** Gzips JSON answers (AppOptions.compress); on by default. */
+  compress?: boolean;
 }
 
-/** `serve [--port --db]`; the consumer registers its own instance to plug beforeServe. */
-export function serveCommand(opts: ServeOptions = {}): Command {
-  return {
-    name: "serve",
-    usage: "[--port N] [--db path] [--no-worker] [--queues normal,heavy] [--concurrency N] [--heavy-concurrency N]",
-    description: "apply pending migrations and serve HTTP (with an embedded queue worker)",
-    run: (c) =>
-      serve({
-        port: c.str("port") ? Number(c.str("port")) : undefined,
-        dbPath: c.str("db"),
-        concurrency: queueFlags(c, c.flags["no-worker"] === true),
-        ...opts,
-      }),
-  };
+/** The `serve` command (src/cli/commands.ts). */
+export function runServe(c: CommandContext, opts: ServeOptions): Promise<void> {
+  return serve({
+    port: c.str("port") ? Number(c.str("port")) : undefined,
+    dbPath: c.str("db"),
+    concurrency: queueFlags(c, c.flags["no-worker"] === true),
+    ...opts,
+  });
 }
 
 /** Applies pending migrations first, like PB automigrate, so a dev db is never served behind the code. */
@@ -78,6 +74,7 @@ export async function serve(
       settings: opts.settings,
       mcp: opts.mcp,
       queue: opts.queue,
+      compress: opts.compress,
       storage: new FsStorage(`${dataDir}/storage`),
       auxDb,
       // Backups zip the whole data dir, so only a real pb_data-style dir enables them (never the cwd).
@@ -107,13 +104,16 @@ export async function serve(
   const stop = async () => {
     await queueUp.promise;
     await app.terminate();
+    // Whatever still holds the process after this (a request that never ends) gets 1 s; unref'd, so a clean exit
+    // does not wait for it.
+    Deno.unrefTimer(setTimeout(() => Deno.exit(), 1_000));
     await server.shutdown();
   };
   onStop(stop);
   // The queue's supervisor thread, always (--no-worker only leaves normal/heavy to `worker` processes).
   // A restore that died with its serve left its row holding the backups key: freed at boot (B5).
   freeOrphanRestore(app.queue, app.backups?.dataDir);
-  const queue = await startServeQueue(app, {
+  await startServeQueue(app, {
     concurrency: opts.concurrency ?? workerEnvConcurrency(),
     storageDir: `${dataDir}/storage`,
     dataDir: own,
@@ -127,15 +127,15 @@ export async function serve(
       Deno.exitCode = 75;
       console.log(`queue: ${why}; exiting to restart on the restored data`);
       void (async () => {
-        await server.shutdown().catch(() => {});
+        Deno.unrefTimer(setTimeout(() => Deno.exit(75), 30_000)); // whatever hangs, it leaves
+        const idle = server.shutdown().catch(() => {}); // no new request from here on
+        app.realtime.close();
+        await Promise.race([idle, new Promise((r) => setTimeout(r, 1_000))]);
         await app.terminate().catch(() => {});
         Deno.exit(75);
       })();
     },
   });
-  app.onTerminate(() => queue.stop());
-  // Calls from workers and executors to this serve's services arrive on a socket in pb_data (§18).
-  if (own) app.services.listen(own);
   queueUp.resolve();
   await server.finished;
   // Leaving for a restore: the exit (75) is on its way; returning would let the caller exit 0 first.

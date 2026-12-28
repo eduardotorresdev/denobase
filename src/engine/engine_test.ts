@@ -1,44 +1,13 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { DatabaseSync, StatementSync } from "node:sqlite";
-import { type CollectionConfig, type Doc, type Field, LOCKED, type Where } from "../core/types.ts";
+import { type CollectionConfig, type Doc, LOCKED } from "../core/types.ts";
 import { ApiError } from "../core/errors.ts";
-import { quoteIdent } from "../schema/mod.ts";
-import { create, find, findById, makeReq, overrideDeps, remove, update } from "./mod.ts";
-import { orderByToSql } from "../store/query.ts";
+import { collections } from "../core/registry.ts";
+import { create, find, findById, makeReq, remove, update } from "./mod.ts";
 import { createStore } from "../store/mod.ts";
 
 Deno.env.set("BCRYPT_COST", "4");
 const PW = "secret123";
-
-// Fakes for schema/query so engine behaviour is pinned independently of sibling modules.
-function toDb(f: Field, v: unknown): unknown {
-  if (v === undefined || v === null) return null;
-  if (f.type === "json" || ("hasMany" in f && f.hasMany)) return JSON.stringify(v);
-  if (f.type === "checkbox") return v ? 1 : 0;
-  return v;
-}
-function fromDb(f: Field, v: unknown): unknown {
-  if (v === null || v === undefined) return f.type === "checkbox" ? false : null;
-  if (f.type === "json" || ("hasMany" in f && f.hasMany)) return JSON.parse(String(v));
-  if (f.type === "checkbox") return v === 1;
-  return v;
-}
-function whereToSql(_c: CollectionConfig, w: Where): { sql: string; params: (string | number | null)[]; joins: [] } {
-  const parts: string[] = [];
-  const params: (string | number | null)[] = [];
-  for (const [k, v] of Object.entries(w)) {
-    if (k === "and" || k === "or") {
-      const subs = (v as Where[]).map((x) => whereToSql(_c, x));
-      parts.push(`(${subs.map((s) => s.sql).join(k === "and" ? " AND " : " OR ")})`);
-      subs.forEach((s) => params.push(...s.params));
-    } else {
-      const op = v as { equals?: string };
-      parts.push(`${quoteIdent(k)} = ?`);
-      params.push(op.equals as string);
-    }
-  }
-  return { sql: parts.join(" AND ") || "1=1", params, joins: [] };
-}
 
 const log: string[] = [];
 const cargos: CollectionConfig = {
@@ -119,14 +88,8 @@ function setup() {
     CREATE TABLE negado (id TEXT PRIMARY KEY, created TEXT, updated TEXT, titulo TEXT);
     CREATE TABLE catalogo (id TEXT PRIMARY KEY, created TEXT, updated TEXT, titulo TEXT);`);
   const store = createStore(db);
-  const restore = overrideDeps({
-    toDb,
-    fromDb,
-    whereToSql,
-    tableName: (s) => s,
-    orderByToSql,
-    collections: () => [cargos, users, cofre, negado, catalogo],
-  });
+  const registered = collections.splice(0, collections.length, cargos, users, cofre, negado, catalogo);
+  const restore = () => void collections.splice(0, collections.length, ...registered);
   log.length = 0;
   const u1 = { id: "u1", collection: "users", record: { id: "u1" } };
   return {

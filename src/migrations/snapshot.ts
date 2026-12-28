@@ -1,4 +1,5 @@
 import type { CollectionConfig, Field } from "../core/types.ts";
+import { expireIndex } from "../core/expire.ts";
 import { indexName } from "../schema/mod.ts";
 import type { CollectionSnapshot, Snapshot } from "./types.ts";
 
@@ -30,7 +31,7 @@ export function configToSnapshot(cs: CollectionConfig[]): Snapshot {
       slug: c.slug,
       auth: !!c.auth,
       fields: c.fields.map(stripField),
-      indexes: (c.indexes ?? []).map((i) => ({
+      indexes: [...(c.indexes ?? []), ...expireIndex(c)].map((i) => ({
         name: indexName(c.slug, i.fields, i.name),
         fields: [...i.fields],
         unique: !!i.unique,

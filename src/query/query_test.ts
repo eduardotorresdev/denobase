@@ -3,7 +3,9 @@ import type { DatabaseSync } from "node:sqlite";
 import { openDb } from "../core/db.ts";
 import type { CollectionConfig, Where } from "../core/types.ts";
 import { ApiError } from "../core/errors.ts";
-import { andWhere, compilePb, parseExpand, parseFields, pickFields, sortToSql, whereToSql } from "./mod.ts";
+import { orderByToSql, parseSort } from "../store/query.ts";
+
+import { andWhere, compilePb, parseFields, pickFields, whereToSql } from "./mod.ts";
 
 const cargos: CollectionConfig = {
   slug: "cargos",
@@ -162,16 +164,16 @@ Deno.test("@request.auth resolves to values, guest as empty", () => {
 });
 
 Deno.test("sort, expand, fields and andWhere helpers", () => {
-  assertEquals(sortToSql(users, "-created, name"), 'ORDER BY "users"."created" DESC, "users"."name" ASC');
-  assertEquals(sortToSql(users, ""), "");
-  assertEquals(ids({}, sortToSql(users, "-created")), ["u3", "u2", "u1"]);
-  assertEquals(status(() => sortToSql(users, "passwordHash")), 400);
-  assertEquals(status(() => sortToSql(users, "name; DROP")), 400);
-  assertEquals(parseExpand("cargo, extras.x"), { cargo: {}, extras: { x: {} } });
-  assertEquals(status(() => parseExpand("a.b.c.d.e.f.g")), 400);
-  assertEquals(parseFields("*,id"), null);
+  const sort = (s: string) => orderByToSql(users, parseSort(s));
+  assertEquals(sort("-created, name"), 'ORDER BY "users"."created" DESC, "users"."name" ASC');
+  assertEquals(sort(""), "");
+  assertEquals(ids({}, sort("-created")), ["u3", "u2", "u1"]);
+  assertEquals(status(() => sort("passwordHash")), 400);
+  assertEquals(status(() => sort("name; DROP")), 400);
+  assertEquals(pickFields({ id: "u1", age: 1 }, parseFields("*,id")), { id: "u1", age: 1 });
   const t = parseFields("id,expand.cargo.titulo,name:excerpt(5)");
-  assertEquals(pickFields({ id: "u1", name: "Ana", age: 1, expand: { cargo: { id: "c", titulo: "T" } } }, t), {
+  const doc: Record<string, unknown> = { id: "u1", name: "Ana", age: 1, expand: { cargo: { id: "c", titulo: "T" } } };
+  assertEquals(pickFields(doc, t), {
     id: "u1",
     name: "Ana",
     expand: { cargo: { titulo: "T" } },

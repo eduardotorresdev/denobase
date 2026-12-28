@@ -110,10 +110,10 @@ Deno.test("retention: the traces cleanup job drops spans older than settings.tra
   ]);
   app.tracer.startRoot("fresh").end();
   app.tracer.flush();
-  await app.queue.runNow("__denobaseTracesCleanup__");
+  await app.queue.runNow("__denobaseCleanup__");
   await app.queue.drain();
   app.tracer.flush();
-  assertEquals(app.traces.listTraces({ filter: "name!~'cron'" }).items.map((i) => i.name), ["fresh"]);
+  assertEquals(app.traces.listTraces({ filter: "root=1&&name!~'cron'" }).items.map((i) => i.name), ["fresh"]);
 });
 
 Deno.test("fetch: traceparent goes only to propagateHosts; a third party gets no trace ids", async () => {

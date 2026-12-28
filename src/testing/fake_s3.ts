@@ -1,8 +1,10 @@
 /**
- * An in-process S3 for tests: Deno.serve on a free port, SigV4 checked against the configured keys, objects in memory.
- * It speaks the calls S3Storage makes (PUT/GET with Range/HEAD/DELETE object, ListObjectsV2, DeleteObjects, multipart),
- * with S3's status codes and XML, so the client is exercised over real HTTP without Docker.
+ * An in-process S3 for tests: Deno.serve on a free port, SigV4 checked against the configured keys (in the header, or
+ * in the query of a presigned URL), objects in memory. It speaks the calls S3Storage makes (PUT/GET with Range/HEAD/
+ * DELETE object, CopyObject, ListObjectsV2, DeleteObjects, multipart), with S3's status codes and XML, so the client is
+ * exercised over real HTTP without Docker.
  */
+import { createHash } from "node:crypto";
 import type { S3Config } from "../settings/model.ts";
 import { signature } from "../files/s3/sigv4.ts";
 import { xmlAll, xmlEscape } from "../files/s3/client.ts";
@@ -61,8 +63,13 @@ function xml(body: string, status = 200): Response {
   });
 }
 
-function etag(): string {
-  return `"${crypto.randomUUID().replaceAll("-", "")}"`;
+/** S3's ETag of an object sent in one PUT. */
+const etagOf = (data: Uint8Array) => `"${createHash("md5").update(data).digest("hex")}"`;
+
+/** When a presigned URL signed at `amzDate` for `seconds` ends, in epoch ms. */
+function expiry(amzDate: string, seconds: number): number {
+  const m = amzDate.match(/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/);
+  return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) + seconds * 1000 : 0;
 }
 
 export function startFakeS3(opts: FakeS3Options = {}): FakeS3 {
@@ -76,7 +83,35 @@ export function startFakeS3(opts: FakeS3Options = {}): FakeS3 {
   const uploads = new Map<string, { key: string; parts: Map<number, Uint8Array> }>();
   const requests: FakeS3Request[] = [];
 
+  /** A presigned URL: the signature and what it covers are in the query, the body goes unsigned. */
+  function presigned(req: Request, url: URL): Response | null {
+    const q = Object.fromEntries(url.searchParams);
+    const [key, , reg] = (q["X-Amz-Credential"] ?? "").split("/");
+    if (key !== accessKey) return xmlError(403, "InvalidAccessKeyId", "unknown access key");
+    const headers: Record<string, string> = {};
+    for (const h of (q["X-Amz-SignedHeaders"] ?? "").split(";")) headers[h] = req.headers.get(h) ?? "";
+    const expected = signature({
+      method: req.method,
+      path: url.pathname,
+      query: [...url.searchParams].filter(([k]) => k !== "X-Amz-Signature"),
+      headers,
+      payloadHash: "UNSIGNED-PAYLOAD",
+      amzDate: q["X-Amz-Date"] ?? "",
+      region,
+      accessKey,
+      secret,
+    });
+    if (reg !== region || expected.signature !== q["X-Amz-Signature"]) {
+      return xmlError(403, "SignatureDoesNotMatch", "The request signature we calculated does not match");
+    }
+    if (Date.now() > expiry(q["X-Amz-Date"], Number(q["X-Amz-Expires"]))) {
+      return xmlError(403, "AccessDenied", "Request has expired");
+    }
+    return null;
+  }
+
   async function authorized(req: Request, url: URL, body: Uint8Array): Promise<Response | null> {
+    if (url.searchParams.has("X-Amz-Signature")) return presigned(req, url);
     const auth = req.headers.get("authorization") ?? "";
     const m = auth.match(
       /^AWS4-HMAC-SHA256 Credential=([^/]+)\/(\d{8})\/([^/]+)\/s3\/aws4_request, ?SignedHeaders=([^,]+), ?Signature=([0-9a-f]{64})$/,
@@ -177,16 +212,18 @@ export function startFakeS3(opts: FakeS3Options = {}): FakeS3 {
         uploads.delete(q.uploadId);
         objectsType.delete(q.uploadId);
         return xml(
-          `<CompleteMultipartUploadResult><Bucket>${bucket}</Bucket><Key>${
-            xmlEscape(key)
-          }</Key><ETag>${etag()}</ETag></CompleteMultipartUploadResult>`,
+          `<CompleteMultipartUploadResult><Bucket>${bucket}</Bucket><Key>${xmlEscape(key)}</Key><ETag>${
+            xmlEscape(etagOf(data))
+          }</ETag></CompleteMultipartUploadResult>`,
         );
       }
     }
     switch (req.method) {
-      case "PUT":
+      case "PUT": {
+        if (req.headers.has("x-amz-copy-source")) return copy(req, key);
         objects.set(key, { data: body, type: req.headers.get("content-type") ?? "", modified: new Date() });
-        return new Response(null, { headers: { etag: etag() } });
+        return new Response(null, { headers: { etag: etagOf(body) } });
+      }
       case "DELETE":
         objects.delete(key);
         return new Response(null, { status: 204 });
@@ -198,7 +235,11 @@ export function startFakeS3(opts: FakeS3Options = {}): FakeS3 {
             ? new Response(null, { status: 404 })
             : xmlError(404, "NoSuchKey", "The specified key does not exist.");
         }
+        const etag = etagOf(o.data);
+        const want = req.headers.get("if-match");
+        if (want && want !== etag) return xmlError(412, "PreconditionFailed", "If-Match did not hold");
         const headers: Record<string, string> = {
+          etag,
           "last-modified": o.modified.toUTCString(),
           "accept-ranges": "bytes",
           ...(o.type ? { "content-type": o.type } : {}),
@@ -225,6 +266,21 @@ export function startFakeS3(opts: FakeS3Options = {}): FakeS3 {
     return xmlError(405, "MethodNotAllowed", "not implemented by the fake");
   }
 
+  /** CopyObject, inside the one bucket. */
+  function copy(req: Request, to: string): Response {
+    const [, from, ...rest] = req.headers.get("x-amz-copy-source")!.split("/").map(decodeURIComponent);
+    const src = from === bucket ? objects.get(rest.join("/")) : undefined;
+    if (!src) return xmlError(404, "NoSuchKey", "The specified key does not exist.");
+    const want = req.headers.get("x-amz-copy-source-if-match");
+    if (want && want !== etagOf(src.data)) {
+      return xmlError(412, "PreconditionFailed", "x-amz-copy-source-if-match did not hold");
+    }
+    const replace = req.headers.get("x-amz-metadata-directive") === "REPLACE";
+    const type = replace ? req.headers.get("content-type") ?? "" : src.type;
+    objects.set(to, { data: src.data, type, modified: new Date() });
+    return xml(`<CopyObjectResult><ETag>${xmlEscape(etagOf(src.data))}</ETag></CopyObjectResult>`);
+  }
+
   function list(q: Record<string, string>): Response {
     const prefix = q.prefix ?? "";
     const keys = [...objects.keys()].filter((k) => k.startsWith(prefix)).sort();
@@ -247,10 +303,9 @@ export function startFakeS3(opts: FakeS3Options = {}): FakeS3 {
     );
   }
 
-  async function deleteMany(req: Request, body: Uint8Array): Promise<Response> {
+  function deleteMany(req: Request, body: Uint8Array): Response {
     const md5 = req.headers.get("content-md5");
     if (!md5) return xmlError(400, "InvalidRequest", "Missing required header for this request: Content-MD5");
-    const { createHash } = await import("node:crypto");
     if (createHash("md5").update(body).digest("base64") !== md5) {
       return xmlError(400, "BadDigest", "The Content-MD5 you specified did not match what we received.");
     }

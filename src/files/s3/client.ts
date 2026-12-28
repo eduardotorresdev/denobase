@@ -4,7 +4,7 @@
  */
 import { createHash } from "node:crypto";
 import type { S3Config } from "../../settings/model.ts";
-import { amzDate, sha256Hex, signature, UNSIGNED, uriEncode } from "./sigv4.ts";
+import { amzDate, canonicalQuery, sha256Hex, signature, UNSIGNED, uriEncode } from "./sigv4.ts";
 
 export class S3Error extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
@@ -77,6 +77,39 @@ export class S3Client {
     }
     u.search = query.map(([a, b]) => (b === "" ? uriEncode(a) : `${uriEncode(a)}=${uriEncode(b)}`)).join("&");
     return u;
+  }
+
+  /**
+   * A URL that makes one request without credentials (SigV4 in the query). Every header given is signed: whoever uses
+   * the URL must send it with that value, content-length included.
+   */
+  presign(
+    req: { method: string; key: string; headers?: Record<string, string>; expires: number },
+    date: string = amzDate(),
+  ): string {
+    const url = this.#url(req.key, []);
+    const region = this.cfg.region || "us-east-1";
+    const headers: Record<string, string> = { ...req.headers, host: url.host };
+    const query: [string, string][] = [
+      ["X-Amz-Algorithm", "AWS4-HMAC-SHA256"],
+      ["X-Amz-Credential", `${this.cfg.accessKey}/${date.slice(0, 8)}/${region}/s3/aws4_request`],
+      ["X-Amz-Date", date],
+      ["X-Amz-Expires", String(req.expires)],
+      ["X-Amz-SignedHeaders", Object.keys(headers).sort().join(";")],
+    ];
+    const { signature: sig } = signature({
+      method: req.method,
+      path: url.pathname,
+      query,
+      headers,
+      payloadHash: UNSIGNED,
+      amzDate: date,
+      region,
+      accessKey: this.cfg.accessKey,
+      secret: this.cfg.secret,
+    });
+    url.search = `${canonicalQuery(query)}&X-Amz-Signature=${sig}`;
+    return url.href;
   }
 
   /** Sends a signed request; a non-2xx answer becomes an S3Error unless allowed lists it. */

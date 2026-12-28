@@ -63,7 +63,7 @@ export function mcpRoutes(app: Hono<AppEnv>, ctx: Ctx, oauth: OAuthCtx | null = 
         return error(403, -32001, "The token's scope does not allow this tool.");
       }
     }
-    return await host.handler.fetch(c.req.raw, {
+    return await (await host.handler()).fetch(c.req.raw, {
       authInfo: {
         token: token ?? "",
         clientId: claims.cid ?? user.collection,

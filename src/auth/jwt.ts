@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { prepared } from "../core/db.ts";
 import { collectionId, getCollection } from "../core/registry.ts";
 import { create, decode, getNumericDate, verify } from "jwt";
 import { traceQuery } from "../telemetry/instrument/store.ts";
@@ -66,6 +67,9 @@ function hmacKey(tokenKey: string, slug: string, type: TokenType): Promise<Crypt
   if (keyCache.size > KEY_CACHE_MAX) keyCache.delete(keyCache.keys().next().value!);
   return key;
 }
+
+/** The key each token was last verified with. */
+const verified = new Map<string, CryptoKey>();
 
 /** Test hook: how many keys the cache holds. */
 export const hmacKeyCacheSize = (): number => keyCache.size;
@@ -148,11 +152,18 @@ export async function verifyToken(db: DatabaseSync, token: string, type: TokenTy
     const id = c.id;
     const sql = `SELECT * FROM ${quoteIdent(col.slug)} WHERE id = ?`;
     // Outside the store, so it is timed here: an authenticated request shows its user lookup on auth.verify.
-    const row = traceQuery("SELECT", col.slug, sql, () => db.prepare(sql).get(id)) as
+    const row = traceQuery("SELECT", col.slug, sql, () => prepared(db, sql).get(id)) as
       | Record<string, unknown>
       | undefined;
     if (!row || typeof row.tokenKey !== "string") return null;
-    await verify(token, await hmacKey(row.tokenKey, col.slug, type));
+    const key = await hmacKey(row.tokenKey, col.slug, type);
+    // Same token, same key: the signature was already checked. The row is read every time, so a new tokenKey (another
+    // key) or a deleted user still ends the token at once; an expired one goes through verify, which refuses it.
+    if (verified.get(token) !== key || !(Number(c.exp) > Date.now() / 1000)) {
+      await verify(token, key);
+      if (verified.size >= KEY_CACHE_MAX) verified.clear();
+      verified.set(token, key);
+    }
     return { collection: col, row, claims: c as TokenClaims };
   } catch {
     return null;

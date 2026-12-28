@@ -15,13 +15,30 @@ export const LONG_HOLD_MS = 1000;
 const ms = (t: number) => Math.round(t * 1000) / 1000;
 
 /**
+ * How much of a db file a connection reads through the system's own page cache, shared by every connection and
+ * process, instead of copying it into a cache of its own. What is past it goes through cache_size.
+ *
+ * A file cut short under a mapping kills the process (SIGBUS), so nothing here may truncate or overwrite an open db:
+ * a restore extracts to new files and renames (swapDataDir), which leaves a mapped inode as it was, and SQLite itself
+ * (VACUUM, checkpoints) only shortens a file once no reader needs the pages it drops. Off on Windows, where a mapped
+ * file cannot be renamed or shortened at all.
+ */
+export const MMAP_BYTES = Deno.build.os === "windows" ? 0 : 256 * 1024 * 1024;
+
+/**
  * The pragmas every connection the app opens gets, so the HTTP thread, the job worker, the backup copy and the
- * maintenance connections behave alike. PB's tuning: a 32 MB page cache and temp tables in
- * memory; a writable file connection also gets WAL and synchronous=NORMAL, which drops the fsync per commit: a power
- * loss may undo the last commits but never corrupts the file. A read-only one only gets the cache and temp settings.
+ * maintenance connections behave alike. A file is read through a mapping (MMAP_BYTES), so its connections keep only a
+ * small page cache (SQLite's own default) for what they write and what is still in the WAL; without the mapping it is
+ * PB's 32 MB. Temp tables stay in memory. A writable file connection also gets WAL and synchronous=NORMAL, which drops
+ * the fsync per commit: a power loss may undo the last commits but never corrupts the file. A read-only one only gets
+ * the cache, mapping and temp settings.
  */
 export function tuneConnection(db: DatabaseSync, opts: { file: boolean; readOnly?: boolean }): void {
-  db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}; PRAGMA cache_size = -32000; PRAGMA temp_store = MEMORY;`);
+  const mapped = opts.file && MMAP_BYTES > 0;
+  db.exec(
+    `PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}; PRAGMA cache_size = ${mapped ? -2000 : -32000}; ` +
+      `PRAGMA temp_store = MEMORY;${mapped ? ` PRAGMA mmap_size = ${MMAP_BYTES};` : ""}`,
+  );
   if (opts.readOnly) return;
   db.exec("PRAGMA foreign_keys = ON;");
   if (opts.file) db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
@@ -54,7 +71,7 @@ const MATH_FUNCTIONS: Record<string, (x: number) => number> = {
 };
 
 /** Connections already given the functions: every store registers them, so the check must be cheap. */
-const comFuncoes = new WeakSet<DatabaseSync>();
+const withFunctions = new WeakSet<DatabaseSync>();
 
 /**
  * Registers the math functions the SQLite bundled with Deno lacks (built without SQLITE_ENABLE_MATH_FUNCTIONS), so
@@ -62,8 +79,8 @@ const comFuncoes = new WeakSet<DatabaseSync>();
  * Also registers fold(), which the text-match operators compile to.
  */
 export function ensureMathFunctions(db: DatabaseSync): void {
-  if (comFuncoes.has(db)) return;
-  comFuncoes.add(db);
+  if (withFunctions.has(db)) return;
+  withFunctions.add(db);
   for (const [name, fn] of Object.entries(MATH_FUNCTIONS)) {
     try {
       db.prepare(`SELECT ${name}(0)`).get();
@@ -77,7 +94,9 @@ export function ensureMathFunctions(db: DatabaseSync): void {
 }
 
 /** Lower case without accents ("Ação" -> "acao"): what `~`/like compare, since SQLite's LIKE folds ASCII only. */
-export const foldText = (s: string): string => s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+export const foldText = (s: string): string =>
+  // deno-lint-ignore no-control-regex
+  /^[\x00-\x7f]*$/.test(s) ? s.toLowerCase() : s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
 
 /** Prepared statements per connection, by SQL. A cap keeps the IN lists of every size from growing it forever. */
 const statements = new WeakMap<DatabaseSync, Map<string, StatementSync>>();

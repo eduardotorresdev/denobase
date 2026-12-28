@@ -40,10 +40,14 @@ export type InferRecord<C extends CollectionConfig> = Prettify<
 
 type RequiredKeys<Fs extends readonly Field[]> = Extract<Stored<Fs>, { required: true }>["name"];
 
+/** Children by back relation (`items_via_order`); one under a unique relation may come as an object. */
+type NestedInput = { [K in `${string}_via_${string}`]?: readonly Record<string, unknown>[] | Record<string, unknown> };
+
 /** What create accepts: required fields required, the rest optional; auth collections take password input. */
 export type InferInput<C extends CollectionConfig> = Prettify<
   & { [F in Stored<C["fields"]> as F["name"] extends RequiredKeys<C["fields"]> ? F["name"] : never]: InputValue<F> }
   & { [F in Stored<C["fields"]> as F["name"] extends RequiredKeys<C["fields"]> ? never : F["name"]]?: InputValue<F> }
   & (C["auth"] extends false | undefined ? object
     : { email?: string; verified?: boolean; password?: string; passwordConfirm?: string; oldPassword?: string })
+  & (C extends { nestedCreate: true | { max: number } } ? NestedInput : object)
 >;

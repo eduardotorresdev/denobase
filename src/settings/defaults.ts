@@ -50,9 +50,11 @@ export function defaultSettings(): Settings {
     logs: { maxDataSize: 0, maxDays: 5, minLevel: 0, logIP: true, logAuthId: false },
     traces: {
       enabled: true,
-      sampleRatio: 1,
+      // One request in ten, and only the spans that took time: failed and slow traces are kept whole whatever these say,
+      // and the hourly figures count every root.
+      sampleRatio: 0.1,
       maxDays: 7,
-      minDurationMs: 0,
+      minDurationMs: 1,
       slowMs: 1000,
       maxSpansPerTrace: 500,
       recordDbText: true,
@@ -73,6 +75,7 @@ export function defaultSettings(): Settings {
       allowedRedirectHosts: [],
       rememberConsent: true,
     },
+    notifications: { maxDays: 0 },
   };
 }
 

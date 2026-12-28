@@ -1,4 +1,4 @@
-import { txSync } from "../core/db.ts";
+import { prepared, txSync } from "../core/db.ts";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { CollectionConfig } from "../core/types.ts";
 import { stamp } from "../core/time.ts";
@@ -38,7 +38,7 @@ export type TraceQuery = string | { filter?: string; since?: string };
 const ATTR_KEY = /^[a-z0-9_]+(\.[a-z0-9_]+)*$/i;
 
 /** Row ceiling of _spans whatever maxDays says: the cleanup job trims the oldest beyond it. */
-export const MAX_SPAN_ROWS = 1_000_000;
+export const MAX_SPAN_ROWS = 200_000;
 
 /** attributes and events each keep at most this much JSON; past it only the marker stays. */
 export const MAX_JSON = 8 << 10;
@@ -126,6 +126,20 @@ function toSummary(r: Record<string, unknown>): TraceSummary {
   };
 }
 
+/** One statement over SLOW_QUERY_MS, by its normalized text (Spans.slowQueries). */
+export interface SlowQueryGroup {
+  sql: string;
+  /** The collection the store ran it for; "" for SQL of the app's own (selectRows). */
+  collection: string;
+  count: number;
+  avgMs: number;
+  maxMs: number;
+  totalMs: number;
+  lastSeen: string;
+  /** The trace that holds its slowest run. */
+  traceId: string;
+}
+
 /** Count, failures and nearest-rank p50/p95 of a set of root durations. */
 export interface TraceFigures {
   total: number;
@@ -167,6 +181,14 @@ function hfigures(b: HBucket): TraceFigures {
     p95: histQuantile(b.hist, b.total, 0.95) ?? 0,
   };
 }
+
+/** Nearest-rank percentiles of rows holding a duration d, its rank rn and their count n. */
+const PERCENTILES = [50, 95, 99].map((p) => `IFNULL(MIN(CASE WHEN rn >= 0.${p} * n THEN d END), 0) AS p${p}`).join(
+  ", ",
+);
+
+/** Hour of a root, as PB's logs stats write it. */
+const HOUR = `strftime('%Y-%m-%d %H:00:00', "_spans"."created")`;
 
 /**
  * The page's roots first, then each one's count and errors from its own spans: the counts run only for the rows
@@ -240,22 +262,27 @@ export class Spans {
   }
 
   /** Whole traces in one transaction: rootName is copied onto every span so a filter on it finds the children. */
-  insertMany(spans: SpanRecord[]): void {
-    if (!spans.length) return;
+  insertMany(spans: SpanRecord[], unsampled: SpanRecord[] = []): void {
+    if (!spans.length && !unsampled.length) return;
     const rootName = new Map<string, string>();
     for (const s of spans) if (s.root) rootName.set(s.traceId, s.name);
-    const stmt = this.db.prepare(
+    const stmt = prepared(
+      this.db,
       `INSERT OR REPLACE INTO _spans (id, "traceId", "parentId", name, kind, status, start, duration, root,
        "rootName", attributes, events, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const acc = new Map<string, Rollup>();
+    const at = (s: SpanRecord) => stamp(new Date(Math.floor(s.start / 1000)));
+    // Every root counts, sampled or not: failed and slow traces are always kept, so the figures of the kept ones alone
+    // would read worse than the app is. The admin UI's own requests stay out (ADMIN_UI_ATTR, set by the middleware).
+    for (const s of [...spans, ...unsampled]) {
+      if (s.root && !s.attributes?.[ADMIN_UI_ATTR]) {
+        roll(acc, at(s).slice(0, 13), s.name.slice(0, 500), s.status, s.duration);
+      }
+    }
     txSync(this.db, () => {
       for (const s of spans) {
-        const created = stamp(new Date(Math.floor(s.start / 1000)));
-        // The admin UI's own requests stay out of the home's figures (ADMIN_UI_ATTR, set by the HTTP middleware).
-        if (s.root && !s.attributes?.[ADMIN_UI_ATTR]) {
-          roll(acc, created.slice(0, 13), s.name.slice(0, 500), s.status, s.duration);
-        }
+        const created = at(s);
         stmt.run(
           s.id,
           s.traceId,
@@ -356,9 +383,7 @@ export class Spans {
          COUNT(*) OVER (${partition}) AS n
        FROM "_spans" WHERE ${where.sql})
        SELECT value, IFNULL(MAX(n), 0) AS total, IFNULL(SUM(st = 2), 0) AS errors,
-         IFNULL(MIN(CASE WHEN rn >= 0.50 * n THEN d END), 0) AS p50,
-         IFNULL(MIN(CASE WHEN rn >= 0.95 * n THEN d END), 0) AS p95,
-         IFNULL(MIN(CASE WHEN rn >= 0.99 * n THEN d END), 0) AS p99
+         ${PERCENTILES}
        FROM r ${by ? "GROUP BY value" : ""} ORDER BY ${order} LIMIT ?`,
     ).all(...where.params, limit) as unknown as ({ value: AttrValue } & TraceFigures & { p99: number })[];
     return rows.map(({ value, p99, ...figures }) => ({ value, p99, figures }));
@@ -366,7 +391,7 @@ export class Spans {
 
   /** Traces per hour. */
   stats(filter?: TraceQuery): TraceStats[] {
-    return this.#figures(`strftime('%Y-%m-%d %H:00:00', "_spans"."created")`, filter, "value")
+    return this.#figures(HOUR, filter, "value")
       .map(({ value, figures, p99 }) => ({ date: `${value}.000Z`, ...figures, p99 }));
   }
 
@@ -374,6 +399,30 @@ export class Spans {
   overall(filter?: TraceQuery): TraceFigures & { p99: number } {
     const [{ figures, p99 }] = this.#figures(null, filter, "value");
     return { ...figures, p99 };
+  }
+
+  /**
+   * stats() and overall() together: the filter (any span of the trace, the costly part) runs once for both. Not from
+   * _spans_hourly even without a filter: it leaves the admin UI's traces out and counts the unsampled ones, so its
+   * figures would not match the list shown beside these.
+   */
+  hourly(filter?: TraceQuery): { hours: TraceStats[]; total: TraceFigures & { p99: number } } {
+    const where = this.#roots(filter);
+    const rows = this.db.prepare(
+      `WITH r AS MATERIALIZED (SELECT ${HOUR} AS hour, "_spans".duration AS d, "_spans".status AS st
+         FROM "_spans" WHERE ${where.sql}),
+       ranked AS (
+         SELECT hour, d, st, ROW_NUMBER() OVER (PARTITION BY hour ORDER BY d) AS rn, COUNT(*) OVER (PARTITION BY hour) AS n
+         FROM r
+         UNION ALL
+         SELECT NULL, d, st, ROW_NUMBER() OVER (ORDER BY d), COUNT(*) OVER () FROM r)
+       SELECT hour, MAX(n) AS total, SUM(st = 2) AS errors, ${PERCENTILES}
+       FROM ranked GROUP BY hour ORDER BY hour`,
+    ).all(...where.params) as unknown as ({ hour: string | null } & TraceFigures & { p99: number })[];
+    // The whole period is the group with no hour, first in the order; missing when nothing matched.
+    const [all, ...hours] = rows;
+    const { hour: _, ...total } = all ?? { hour: null, total: 0, errors: 0, p50: 0, p95: 0, p99: 0 };
+    return { hours: hours.map(({ hour, ...f }) => ({ date: `${hour}.000Z`, ...f })), total };
   }
 
   /** The slowest root names by p95 (stats?groupBy=name). */
@@ -452,11 +501,28 @@ export class Spans {
     return rows.map(toSummary);
   }
 
+  /**
+   * The statements that got a `db.query` span for being slow (a failed one is an error, not a slow query), grouped by
+   * text, the most total time first. None without settings.traces.recordDbText: there is no text to group by.
+   */
+  slowQueries(q: { since?: string; limit?: number } = {}): SlowQueryGroup[] {
+    const text = `json_extract(attributes, '$."db.query.text"')`;
+    return this.db.prepare(
+      `WITH q AS (SELECT ${text} AS sql, IFNULL(json_extract(attributes, '$."db.collection.name"'), '') AS collection,
+         duration, created, "traceId" FROM "_spans" WHERE name = 'db.query' AND created >= ? AND +status <> 2),
+       r AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY sql, collection ORDER BY duration DESC) AS n FROM q
+         WHERE sql IS NOT NULL)
+       SELECT sql, collection, COUNT(*) AS count, AVG(duration) AS "avgMs", MAX(duration) AS "maxMs",
+         SUM(duration) AS "totalMs", MAX(created) AS "lastSeen", MAX(CASE WHEN n = 1 THEN "traceId" END) AS "traceId"
+       FROM r GROUP BY sql, collection ORDER BY "totalMs" DESC LIMIT ?`,
+    ).all(q.since ?? "", Math.min(q.limit || 50, 200)).map((r) => ({ ...r })) as unknown as SlowQueryGroup[];
+  }
+
   truncate(): void {
     this.db.exec(`DELETE FROM _spans; DELETE FROM _spans_hourly`);
   }
 
-  /** Run by the __denobaseTracesCleanup__ job, in batches that release the write lock between them. */
+  /** Run by the __denobaseCleanup__ job, in batches that release the write lock between them. */
   async deleteOlderThan(date: Date): Promise<void> {
     await deleteInBatches(this.db, "_spans", "created <= ?", [stamp(date)]);
     this.#dropHoursBefore(stamp(date).slice(0, 13));

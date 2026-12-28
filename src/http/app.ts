@@ -7,11 +7,15 @@ import type { AuthUser, CollectionConfig } from "../core/types.ts";
 import { ApiError } from "../core/errors.ts";
 import type { Services } from "./services.ts";
 import { authRoutes, healthRoutes, realtimeRoutes, recordRoutes } from "./routes.ts";
+import { readRoutes } from "./reads.ts";
 import type { Realtime } from "../realtime/mod.ts";
 import type { Settings } from "../settings/mod.ts";
 import { batchRoutes } from "./batch.ts";
+import { RateLimits } from "./rate_limit.ts";
+import { guestRoutes } from "./guests.ts";
 import { authFlowRoutes } from "./auth_flows.ts";
 import { fileRoutes } from "./files.ts";
+import { directUploadRoutes } from "./direct_upload.ts";
 import { settingsRoutes } from "./settings.ts";
 import { activityLogger, logsRoutes } from "./logs.ts";
 import type { Logs } from "../logs/mod.ts";
@@ -35,12 +39,15 @@ import type { McpHost } from "../mcp/host.ts";
 import { audienceAllows, mcpRoutes } from "../mcp/http.ts";
 import { oauthRoutes } from "../oauth/mod.ts";
 import type { Spans } from "../telemetry/store.ts";
+import type { Issues } from "../issues/mod.ts";
+import { issueRoutes } from "../issues/http.ts";
 import type { Tracer } from "../telemetry/tracer.ts";
-import { ADMIN_UI_HEADER, isTraced, tracingMiddleware } from "../telemetry/instrument/http.ts";
+import { ADMIN_UI_HEADER, isTraced, routeOf, tracingMiddleware } from "../telemetry/instrument/http.ts";
 import type { RequestStats } from "../telemetry/requests.ts";
 import { traced } from "../telemetry/instrument/child.ts";
 import { traceRoutes } from "./traces.ts";
 import type { PathRedactor } from "./redact_path.ts";
+import { compress } from "./compress.ts";
 
 export type AppEnv = { Variables: { user: AuthUser | null } };
 
@@ -58,6 +65,8 @@ export interface Ctx {
   logs: Logs;
   tracer: Tracer;
   traces: Spans;
+  /** Unexpected errors, grouped (_issues in the auxiliary db). */
+  issues: Issues;
   /** Request counts per hour for the admin home (_requests_hourly in the auxiliary db). */
   requests: RequestStats;
   queue: Queue;
@@ -72,6 +81,8 @@ export interface Ctx {
   mcp: McpHost;
   /** Paths with a credential in a segment, masked in the activity log and the request span (app.redactPath). */
   redactor: PathRedactor;
+  /** Gzips JSON answers (AppOptions.compress). */
+  compress?: boolean;
 }
 
 const SIGN_IN = /^\/api\/collections\/[^/]+\/auth-with-(password|otp)$/;
@@ -122,6 +133,7 @@ export function createHttp(ctx: Ctx): Hono<AppEnv> {
   // PB's CORS middleware: every origin by default (`--origins`), so a front on another port or host can call the
   // API; DENOBASE_ORIGINS narrows it to a comma-separated list. Preflights answer here, before auth and routes.
   app.use("*", cors({ origin: corsOrigins(), maxAge: 86400 }));
+  if (ctx.compress) app.use("*", compress());
   // A request is an entry point: what another thread committed since the last one invalidates this thread's caches.
   app.use("*", async (_c, next) => {
     syncExternalCommits(ctx.db);
@@ -143,19 +155,26 @@ export function createHttp(ctx: Ctx): Hono<AppEnv> {
     );
     await next();
   });
+  // After the token check: rules tell guests from signed-in users, and superusers are never limited.
+  const limits = new RateLimits(ctx);
+  app.use("*", limits.middleware);
   app.onError((err, c) => {
     const e = err instanceof ApiError ? err : new ApiError(500, "Something went wrong while processing your request.");
     if (!(err instanceof ApiError)) console.error(err);
+    if (e.status === 500) ctx.issues.record(err, `${c.req.method} ${routeOf(c) ?? ""}`.trim());
     return c.json(e.toJSON(), e.status as 400);
   });
   app.notFound((c) => c.json(new ApiError(404, "The requested resource wasn't found.").toJSON(), 404));
   recordRoutes(app, ctx);
+  readRoutes(app, ctx, limits);
   authRoutes(app, ctx);
   authFlowRoutes(app, ctx);
+  guestRoutes(app, ctx);
   realtimeRoutes(app, ctx);
   healthRoutes(app);
-  batchRoutes(app, ctx);
+  batchRoutes(app, ctx, limits);
   fileRoutes(app, ctx);
+  directUploadRoutes(app, ctx);
   settingsRoutes(app, ctx);
   logsRoutes(app, ctx);
   traceRoutes(app, ctx);
@@ -167,6 +186,7 @@ export function createHttp(ctx: Ctx): Hono<AppEnv> {
   s3CheckRoutes(app, ctx);
   collectionRoutes(app, ctx);
   dashboardRoutes(app, ctx);
+  issueRoutes(app, ctx);
   // /oauth/* lives outside /api: its endpoints authenticate clients and browsers themselves, never by Bearer.
   mcpRoutes(app, ctx, oauthRoutes(app, ctx));
   if (ctx.adminUi) adminUiRoutes(app, ctx.adminUi);

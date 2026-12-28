@@ -7,9 +7,9 @@ import { renderThumb } from "./thumbs.ts";
 import type { ThumbJob, ThumbResult } from "./thumb_pool.ts";
 
 self.onmessage = async (e: MessageEvent<ThumbJob>) => {
-  const { id, bytes, type, size } = e.data;
+  const { id, bytes, type, size, format } = e.data;
   try {
-    const out = await renderThumb(bytes, type, size);
+    const out = await renderThumb(bytes, type, size, format);
     // A fresh buffer per thumb: the transfer detaches it and leaves nothing else behind.
     const own = out.bytes.byteOffset === 0 && out.bytes.byteLength === out.bytes.buffer.byteLength
       ? out.bytes

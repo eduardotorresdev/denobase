@@ -2,12 +2,12 @@ import { type AccessArgs, type CollectionConfig, type Doc, LOCKED, type Req, typ
 import { badRequest, forbidden, notFound } from "../core/errors.ts";
 import { getCollection } from "../core/registry.ts";
 import * as sql from "../store/sqlite.ts";
-import { deps } from "./deps.ts";
+import { ensureSingleton } from "./singleton.ts";
 
 /** Collection rules (PB list/view/create/update/delete/manage rules as fns) and rule-guarded row loads. */
 
 export function coll(slug: string): CollectionConfig {
-  return getCollection(slug, deps.collections());
+  return getCollection(slug);
 }
 export const bypass = (req: Req, override?: boolean) => !!override || req.isSuperuser;
 
@@ -54,23 +54,30 @@ export async function readWhere(req: Req, c: CollectionConfig, override?: boolea
   return r === true ? undefined : r;
 }
 
-/** Loads the target honoring a Where access result; 403 only when locked, else 404 hides rows, like PB. */
-export async function guarded(
+/** The target as the caller's rule lets it be reached: null when missing or filtered out, LOCKED for a nil rule. */
+export async function reach(
   req: Req,
   c: CollectionConfig,
   op: "read" | "update" | "delete",
   id: string,
   override: boolean | undefined,
   data?: Record<string, unknown>,
-): Promise<Doc> {
+): Promise<Doc | null | typeof LOCKED> {
   let where: Where = {};
   if (!bypass(req, override)) {
     const r = await access(c, op, { req, user: req.user, id, data });
-    if (r === LOCKED) throw locked();
-    if (r === false) throw notFound();
+    if (r === LOCKED) return LOCKED;
+    if (r === false) return null;
     if (r !== true) where = r;
   }
-  const doc = sql.findOne(req.db, c, id, where);
+  await ensureSingleton(req, c, id);
+  return sql.findOne(req.db, c, id, where);
+}
+
+/** Loads the target honoring a Where access result; 403 only when locked, else 404 hides rows, like PB. */
+export async function guarded(...a: Parameters<typeof reach>): Promise<Doc> {
+  const doc = await reach(...a);
+  if (doc === LOCKED) throw locked();
   if (!doc) throw notFound();
   return doc;
 }

@@ -1,14 +1,17 @@
 import type { DatabaseSync } from "node:sqlite";
 import { ensureMathFunctions, openDb } from "./core/db.ts";
-import { Logs } from "./logs/mod.ts";
+import { Logs, LOGS_EVERY_MS } from "./logs/mod.ts";
 import { RequestStats } from "./telemetry/requests.ts";
 import { Spans } from "./telemetry/store.ts";
-import { Tracer } from "./telemetry/tracer.ts";
+import { Tracer, TRACES_EVERY_MS } from "./telemetry/tracer.ts";
 import type { Attrs } from "./telemetry/span.ts";
 import { systemJobs } from "./cron/mod.ts";
+import { Issues, ISSUES_EVERY_MS } from "./issues/mod.ts";
+import { askDigest, issueJobs } from "./issues/jobs.ts";
 import { autoBackups, backupJobs, Backups } from "./backups/mod.ts";
 import type { Hono } from "hono";
 import { type Mailer, mailerFromEnv } from "./auth/mailer.ts";
+import { offloadPasswords } from "./auth/bcrypt_thread.ts";
 import type { CollectionConfig } from "./core/types.ts";
 import { collections as registry } from "./core/registry.ts";
 import { type AppEnv, createHttp, type Ctx } from "./http/app.ts";
@@ -31,6 +34,7 @@ import { runningJob } from "./queue/context.ts";
 import { ensureJobsTable } from "./queue/table.ts";
 import { ensureNodeTables } from "./queue/nodes.ts";
 import { onExternalCommit, syncExternalCommits } from "./core/coherence.ts";
+import { Reader } from "./sql/reader.ts";
 import { shareRecordEvents } from "./engine/bus.ts";
 import { dbPath } from "./workers/mod.ts";
 import type { Mcp, McpOptions } from "./mcp/types.ts";
@@ -66,6 +70,8 @@ export interface AppOptions {
   role?: AppRole;
   /** The queue's retention. */
   queue?: QueueOptions;
+  /** Gzips JSON answers of 1 KB or more for clients that take it; on by default, off when a proxy already does it. */
+  compress?: boolean;
 }
 
 export type AppRole = "app" | "serve" | "worker" | "executor" | "mcp";
@@ -105,6 +111,8 @@ export interface App {
   readonly tracer: Tracer;
   /** The stored traces (_spans in the auxiliary db): list, view, stats, truncate. */
   readonly traces: Spans;
+  /** Unexpected errors grouped (_issues in the auxiliary db): `issues.alert(...)` says who hears about them. */
+  readonly issues: Issues;
   /**
    * The one queue every background job goes through (_jobs, data db): define, schedule, enqueue, run, the admin's
    * actions. On a file db supervisors and executors run the jobs; in memory they run inline after the commit.
@@ -165,11 +173,19 @@ export function createApp(opts: AppOptions): App {
     Object.assign(settings, resolveSettings(opts.settings, loadSettings(db)));
     for (const fn of onSettingsChange) fn(settings);
   });
-  const logs = new Logs(opts.auxDb ?? openDb());
+  const logs = new Logs(opts.auxDb ?? openDb(), opts.role === "serve" ? LOGS_EVERY_MS : 0);
   const traces = new Spans(logs.db);
   const requests = new RequestStats(logs.db);
-  const tracer = new Tracer(traces, () => settings.traces);
+  const tracer = new Tracer(traces, () => settings.traces, opts.role === "serve" ? TRACES_EVERY_MS : 0);
+  const issues = new Issues(
+    logs.db,
+    opts.role === "serve" ? ISSUES_EVERY_MS : 0,
+    (now, last) => askDigest(queue, now, last),
+  );
   const role: AppRole = opts.role ?? "app";
+  // Heavy reads leave the thread that serves requests; the other roles serve none.
+  const reader = new Reader();
+  if (role === "serve" || role === "app") { for (const d of [db, logs.db]) reader.attach(d); }
   ensureJobsTable(db);
   ensureNodeTables(logs.db);
   ensureServiceTables(logs.db);
@@ -203,6 +219,7 @@ export function createApp(opts: AppOptions): App {
   });
   filesMigrationJob(queue);
   systemJobs(queue);
+  issueJobs(queue);
   // settings.backups.s3 picks where zips go, swapped on every settings change like the files storage.
   backups?.use(settings.backups.s3, settings.s3, settings.backups.includeAuxiliary);
   if (backups) {
@@ -217,7 +234,7 @@ export function createApp(opts: AppOptions): App {
     span: (name, attrs, fn) => tracer.span(name, attrs as Attrs, () => fn()),
     query: ({ limit, filter }) => Promise.resolve(traces.listTraces({ filter, perPage: limit })),
   });
-  const parts = { db, store, mailer, realtime, settings, logs, tracer, traces, queue, backups, filesMigration };
+  const parts = { db, store, mailer, realtime, settings, logs, tracer, traces, issues, queue, backups, filesMigration };
   const ctx: Ctx = {
     ...parts,
     collections: opts.collections ?? registry,
@@ -232,13 +249,17 @@ export function createApp(opts: AppOptions): App {
       : bundledUi(),
     mcp,
     redactor,
+    compress: opts.compress ?? true,
   };
   const http = createHttp(ctx);
   const onTerminate: (() => unknown)[] = [];
+  if (role === "serve") onTerminate.push(offloadPasswords());
   let terminated: Promise<void> | undefined;
   const terminate = () =>
     terminated ??= (async () => {
       queue.close();
+      // Before the services: the running jobs end with their calls still answered.
+      await queue.stopRuntime?.().catch((err) => console.error("queue stop:", err));
       await services.close();
       await mcp.close();
       stopSharing();
@@ -250,9 +271,14 @@ export function createApp(opts: AppOptions): App {
           console.error("onTerminate:", err);
         }
       }
+      // Before the drain: an open live connection is a request still in flight.
+      realtime.close();
       // Roots still open (requests and jobs in flight) get DRAIN_MS to finish; what stays open after that is lost.
       await tracer.drain();
+      await reader.close();
       requests.flush();
+      await issues.close();
+      logs.flush();
     })();
   const app: App = {
     ...parts,

@@ -79,6 +79,19 @@ const FIELDS = {
   ],
   // The tab has its own editor: these keys only say what to save. GET never returns the secret: left empty, it stays.
   s3: ["enabled", "endpoint", "bucket", "region", "accessKey", "secret", "forcePathStyle"].map((key) => ["s3", key]),
+  rateLimits: [
+    ["rateLimits", "enabled", "Enable rate limits", "bool"],
+    ["rateLimits", "excludedIPs", "Never limit these IPs or subnets (comma separated)", "list"],
+    [
+      "trustedProxy",
+      "headers",
+      "Header the proxy sets with the client's IP (comma separated, e.g. X-Forwarded-For)",
+      "list",
+    ],
+    ["trustedProxy", "useLeftmostIP", "Take the leftmost IP of that header", "bool"],
+    // Edited in the table below: here only to say what to save.
+    ["rateLimits", "rules"],
+  ],
   batch: [
     ["batch", "enabled", "Enable batch API", "bool"],
     ["batch", "maxRequests", "Max requests per batch", "number"],
@@ -86,6 +99,9 @@ const FIELDS = {
     ["batch", "maxBodySize", "Max body size (bytes, 0 = default)", "number"],
   ],
 };
+
+/** PB's audiences of a rate limit rule. */
+const AUDIENCES = [["", "Everyone"], ["@guest", "Guests"], ["@auth", "Signed in"]];
 
 const BARS = 20;
 // Left to right reads as log volume: Error (fewest) .. Debug (most).
@@ -375,12 +391,13 @@ export function render(route) {
         className: () => id === "logs" && data.form.logs.maxDays === 0 ? "form card logging-off" : "form card",
         onsubmit: save,
       },
-      FIELDS[id].map(([sec, key, label, type]) => {
+      FIELDS[id].filter(([, , label]) => label).map(([sec, key, label, type]) => {
         const f = {
           id: `settings-${sec}-${key}`,
           val: () => data.form[sec][key],
           set: (v) => data.form[sec][key] = v,
-          err: () => data.errors[`${sec}.${key}`] || "",
+          // A list's error is on one of its items.
+          err: () => Object.entries(data.errors).find(([k]) => `${k}.`.startsWith(`${sec}.${key}.`))?.[1] || "",
         };
         if (type === "bool" || type === "switch") {
           return t.label(
@@ -405,32 +422,89 @@ export function render(route) {
     );
   }
 
+  /** One cell of a rule: its input, and the server's word on it. */
+  function ruleCell(i, key, control) {
+    const err = () => data.errors[`rateLimits.rules.${i}.${key}`] || "";
+    return t.td(
+      {},
+      control(() => err() ? "input invalid" : "input"),
+      t.div({ className: "field-error", textContent: err }),
+    );
+  }
+
+  function ruleRow(i) {
+    const rl = data.form.rateLimits;
+    const rule = () => rl.rules[i] || {};
+    const number = (key, label) =>
+      ruleCell(i, key, (className) =>
+        t.input({
+          className,
+          type: "number",
+          min: 1,
+          step: 1,
+          ariaLabel: label,
+          value: () => rule()[key],
+          oninput: (e) => rl.rules[i][key] = Number(e.target.value),
+        }));
+    return t.tr(
+      {},
+      ruleCell(i, "label", (className) =>
+        t.input({
+          className,
+          type: "text",
+          ariaLabel: "Label",
+          spellcheck: false,
+          placeholder: "users:create, *:auth, /api/",
+          value: () => rule().label,
+          oninput: (e) => rl.rules[i].label = e.target.value.trim(),
+        })),
+      ruleCell(i, "audience", (className) =>
+        t.select(
+          {
+            className,
+            style: "min-width:8.5rem",
+            ariaLabel: "Audience",
+            onchange: (e) => rl.rules[i].audience = e.target.value,
+          },
+          AUDIENCES.map(([value, label]) =>
+            t.option({ value, textContent: label, selected: () => (rule().audience || "") === value })
+          ),
+        )),
+      number("maxRequests", "Max requests"),
+      number("duration", "Duration in seconds"),
+      t.td(
+        {},
+        t.button({
+          type: "button",
+          className: "btn btn-xs btn-ghost",
+          textContent: "Remove",
+          onclick: () => rl.rules = rl.rules.filter((_, n) => n !== i),
+        }),
+      ),
+    );
+  }
+
   function rateLimitsTab() {
-    const rl = data.original.rateLimits || {};
-    const rules = rl.rules || [];
+    const rl = data.form.rateLimits;
+    const add = () => rl.rules = [...(rl.rules || []), { label: "", audience: "", duration: 10, maxRequests: 100 }];
     return t.div(
       { className: "stack" },
-      t.div({ className: "alert alert-info", textContent: "Rate limits are read-only in Denobase v0." }),
+      formTab("rateLimits"),
+      () =>
+        (rl.rules || []).length
+          ? table(["Label", "Audience", "Max requests", "Duration (s)", ""], rl.rules.map((_, i) => ruleRow(i)))
+          : t.p({ className: "muted", textContent: "No rules." }),
+      t.div({ className: "field-error", textContent: () => data.errors["rateLimits.rules"] || "" }),
       t.div(
         { className: "row" },
-        t.span({ textContent: "Status:" }),
-        badge(rl.enabled ? "enabled" : "disabled", rl.enabled ? "success" : "neutral"),
+        t.button({ type: "button", className: "btn btn-sm", textContent: "Add rule", onclick: add }),
       ),
-      rules.length
-        ? table(
-          ["Label", "Audience", "Max requests", "Duration (s)"],
-          rules.map((r) =>
-            t.tr(
-              {},
-              t.td({ className: "mono", textContent: r.label }),
-              t.td({ textContent: r.audience || "all" }),
-              t.td({ textContent: String(r.maxRequests) }),
-              t.td({ textContent: String(r.duration) }),
-            )
-          ),
-        )
-        : t.p({ className: "muted", textContent: "No rules." }),
-      t.p({ className: "muted", textContent: `Excluded IPs: ${(rl.excludedIPs || []).join(", ") || "none"}` }),
+      t.p({
+        className: "muted",
+        textContent: "A label is a collection's action (users:create, *:auth, posts:list) or a path; one ending in / " +
+          "covers all below it. Requests are counted per route and IP, and superusers are never limited. Behind a " +
+          "proxy, name the header with the client's IP first: without it everyone is a single IP.",
+      }),
     );
   }
 
@@ -667,8 +741,8 @@ export function render(route) {
         if (data.loading) return loading();
         if (data.error) return errorState(data.error, load);
         if (id === "s3") return t.div({ rid: id }, s3Tab());
-        if (FIELDS[id]) return t.div({ rid: id }, formTab(id));
         if (id === "rateLimits") return t.div({ rid: id }, rateLimitsTab());
+        if (FIELDS[id]) return t.div({ rid: id }, formTab(id));
         return t.div({ rid: id }, smtpTab());
       }),
     ),

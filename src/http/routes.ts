@@ -5,8 +5,11 @@ import type { CollectionConfig, Doc } from "../core/types.ts";
 import { badRequest, forbidden, notFound, unauthorized } from "../core/errors.ts";
 import { isSameAuth } from "../realtime/mod.ts";
 import { getCollection } from "../core/registry.ts";
-import { readBody, required, str, truthy, validate } from "./form.ts";
+import { digits, readBody, required, str, truthy, validate } from "./form.ts";
+import { withDirectUploads } from "./direct_upload.ts";
+import { otpPhoneField } from "../core/otp_phone.ts";
 import { authAlert } from "../auth/alert.ts";
+import { dummyHash } from "../auth/password.ts";
 import { realIp } from "./logs.ts";
 import { LEVEL } from "../logs/mod.ts";
 
@@ -53,6 +56,9 @@ export function loginAlert(c: Context<AppEnv>, ctx: Ctx, col: CollectionConfig, 
 export const otpMailFailed = (ctx: Ctx, e: unknown): void =>
   mailFailed(ctx, LEVEL.error, "Failed to send OTP email", e);
 
+/** The same for a code asked for by phone. */
+const otpSendFailed = (ctx: Ctx, e: unknown): void => mailFailed(ctx, LEVEL.error, "Failed to send OTP to a phone", e);
+
 /** To the activity log, or to the console when that fails too. */
 function mailFailed(ctx: Ctx, level: number, message: string, e: unknown, fallback = message): void {
   const error = e instanceof Error ? e.message : String(e);
@@ -64,7 +70,7 @@ function mailFailed(ctx: Ctx, level: number, message: string, e: unknown, fallba
 }
 
 /** PB RequestInfo headers: lower-cased, dashes as underscores (@request.headers.x_token). */
-function requestHeaders(c: Context<AppEnv>): Record<string, string> {
+export function requestHeaders(c: Context<AppEnv>): Record<string, string> {
   const out: Record<string, string> = {};
   c.req.raw.headers.forEach((v, k) => (out[k.toLowerCase().replaceAll("-", "_")] = v));
   return out;
@@ -82,6 +88,7 @@ export function recordRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
   const col = (c: Context<AppEnv>) => getCollection(c.req.param("c") ?? "", ctx.collections);
   const slug = (c: Context<AppEnv>) => col(c).slug;
   const req = (c: Context<AppEnv>) => s.makeReq(ctx.store, c.get("user"));
+  const body = async (c: Context<AppEnv>) => withDirectUploads(ctx, c.get("user"), col(c), await readBody(c, col(c)));
 
   app.get(`${BASE}/records`, async (c) => {
     const q = c.req.query();
@@ -93,16 +100,18 @@ export function recordRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
       page: int(q.page, 1),
       perPage: Math.min(int(q.perPage, 30), 1000),
       ...shape(c),
+      count: q.count || undefined,
       requestInfo: { query: q, headers: requestHeaders(c) },
       skipTotal: truthy(q.skipTotal),
     });
     return c.json(out);
   });
   app.get(`${BASE}/records/:id`, async (c) => {
-    return c.json(await s.findById({ collection: slug(c), req: req(c), id: c.req.param("id"), ...shape(c) }));
+    const count = c.req.query("count") || undefined;
+    return c.json(await s.findById({ collection: slug(c), req: req(c), id: c.req.param("id"), ...shape(c), count }));
   });
   app.post(`${BASE}/records`, async (c) => {
-    const doc = await s.create({ collection: slug(c), req: req(c), data: await readBody(c, col(c)), ...shape(c) });
+    const doc = await s.create({ collection: slug(c), req: req(c), data: await body(c), ...shape(c) });
     return c.json(doc);
   });
   app.patch(`${BASE}/records/:id`, async (c) => {
@@ -110,7 +119,7 @@ export function recordRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
       collection: slug(c),
       req: req(c),
       id: c.req.param("id"),
-      data: await readBody(c, col(c)),
+      data: await body(c),
       ...shape(c),
     });
     return c.json(doc);
@@ -119,6 +128,22 @@ export function recordRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     await s.remove({ collection: slug(c), req: req(c), id: c.req.param("id") });
     return c.body(null, 204);
   });
+  // Not PocketBase's: on the collection it answers these methods with a 404.
+  app.put(`${BASE}/records`, async (c) => {
+    const by = c.req.query("by") ?? "";
+    return c.json(await s.upsert({ collection: slug(c), req: req(c), by, data: await body(c), ...shape(c) }));
+  });
+  const many = (c: Context<AppEnv>) => {
+    const query = c.req.query();
+    // A limit that is not a number must not fall back to "as many as allowed": NaN is refused further in.
+    const limit = query.limit === undefined ? undefined : digits(query.limit) ?? NaN;
+    const requestInfo = { method: c.req.method, query, headers: requestHeaders(c) };
+    return { collection: slug(c), req: req(c), filter: query.filter, limit, requestInfo };
+  };
+  app.patch(`${BASE}/records`, async (c) => {
+    return c.json(await s.updateWhere({ ...many(c), data: await body(c) }));
+  });
+  app.delete(`${BASE}/records`, async (c) => c.json(await s.removeWhere(many(c))));
 }
 
 /**
@@ -156,7 +181,9 @@ export function authRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     );
     const cred = s.credentials(db, col.slug, { email: identity });
     // Same message for unknown email and wrong password so accounts can't be enumerated.
-    if (!cred || !cred.passwordHash || !(await s.verifyPassword(password, cred.passwordHash))) {
+    // PB's dummy check: an unknown email costs what a wrong password costs, so the time tells nothing either.
+    const ok = await s.verifyPassword(password, cred?.passwordHash || await dummyHash());
+    if (!cred || !cred.passwordHash || !ok) {
       throw badRequest("Failed to authenticate.");
     }
     const res = await authResponse(c, col, cred.id);
@@ -167,7 +194,12 @@ export function authRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
   app.post(`${BASE}/request-otp`, async (c) => {
     const col = authCollection(ctx, c.req.param("c") ?? "");
     if (!otpEnabled(col)) throw badRequest("The collection is not configured to allow OTP authentication.");
-    const email = str((await readBody(c)).email).trim();
+    const b = await readBody(c);
+    const email = str(b.email).trim(), phone = str(b.phone).trim();
+    // Not PB: a collection with auth.otp.phoneField also takes a phone. Without it the body is read as PB reads it.
+    if (!email && phone && otpPhoneField(col)) {
+      return c.json(await s.requestPhoneOtp(db, col.slug, phone, ctx.settings.meta, (e) => otpSendFailed(ctx, e)));
+    }
     validate({ email: email ? null : required });
     return c.json(
       await s.requestOtp(db, ctx.mailer, col.slug, email, ctx.settings.meta, (e) => otpMailFailed(ctx, e)),

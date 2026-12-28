@@ -1,7 +1,9 @@
 /** PB's S3 filesystem as a BlobStore: same keys as on disk, the client's type kept as the object's Content-Type. */
 import type { S3Config } from "../../settings/model.ts";
+import { concat } from "../bytes.ts";
 import type { BlobBody, BlobInfo, BlobMeta, BlobObject, BlobRange, BlobStore } from "../storage.ts";
 import { md5Base64, S3Client, S3Error, xmlAll, xmlEscape, xmlOne } from "./client.ts";
+import { uriEncode } from "./sigv4.ts";
 
 /** Above this (or when the size is unknown and the stream runs past it) an upload goes multipart, in parts this big. */
 export const MULTIPART_THRESHOLD = 8 * 1024 * 1024;
@@ -35,6 +37,13 @@ async function* partsOf(
 function info(key: string, res: Response, size: number): BlobInfo {
   const lm = res.headers.get("last-modified");
   return { key, size, type: res.headers.get("content-type") ?? "", modified: lm ? new Date(lm) : new Date(0) };
+}
+
+/** S3 can answer 200 with an <Error> body when a completion or a copy fails late. */
+function throwLateError(text: string): void {
+  if (/<Error>/.test(text)) {
+    throw new S3Error(500, xmlOne(text, "Code") ?? "InternalError", xmlOne(text, "Message") ?? text);
+  }
 }
 
 export class S3Storage implements BlobStore {
@@ -98,11 +107,7 @@ export class S3Storage implements BlobStore {
         body: new TextEncoder().encode(xml),
         signBody: true,
       });
-      // S3 can answer 200 with an <Error> body when completion fails late.
-      const text = await done.text();
-      if (/<Error>/.test(text)) {
-        throw new S3Error(500, xmlOne(text, "Code") ?? "InternalError", xmlOne(text, "Message") ?? text);
-      }
+      throwLateError(await done.text());
     } catch (e) {
       // Parts of an unfinished upload are billed until aborted: never leave one behind.
       await this.client.send({ method: "DELETE", key, query: [["uploadId", uploadId]] })
@@ -130,6 +135,52 @@ export class S3Storage implements BlobStore {
     return { ...info(key, res, size), body: res.body ?? new Blob([]).stream() };
   }
 
+  /** An object's first n bytes, whole size and ETag, all of one version of it; null when absent. */
+  async peek(key: string, n: number): Promise<{ head: Uint8Array; size: number; etag: string } | null> {
+    const res = await this.client.send({ method: "GET", key, headers: { range: `bytes=0-${n - 1}` } }, [404, 416]);
+    if (res.status === 404) {
+      await res.body?.cancel();
+      return null;
+    }
+    if (res.status === 416) {
+      // An empty object has no first byte to range over; HEAD answers the rest.
+      await res.body?.cancel();
+      const st = await this.client.send({ method: "HEAD", key }, [404]);
+      if (st.status === 404) return null;
+      const size = Number(st.headers.get("content-length") ?? 0);
+      return { head: new Uint8Array(), size, etag: st.headers.get("etag") ?? "" };
+    }
+    const total = res.headers.get("content-range")?.match(/\/(\d+)$/)?.[1];
+    const parts: Uint8Array[] = [];
+    let got = 0;
+    // A server that ignores Range sends it all: only what was asked for is read.
+    for await (const c of res.body ?? []) {
+      parts.push(c);
+      if ((got += c.byteLength) >= n) break;
+    }
+    return {
+      head: concat(parts).subarray(0, n),
+      size: Number(total ?? res.headers.get("content-length") ?? 0),
+      etag: res.headers.get("etag") ?? "",
+    };
+  }
+
+  /** Copies an object inside the bucket under a new type; fails when from is no longer the version etag names. */
+  async copy(from: string, to: string, meta: BlobMeta & { etag?: string }): Promise<void> {
+    const res = await this.client.send({
+      method: "PUT",
+      key: to,
+      headers: {
+        "x-amz-copy-source": `/${uriEncode(this.cfg.bucket)}/${uriEncode(from, true)}`,
+        // Without REPLACE the copy keeps the source's type, which is the one the client claimed.
+        "x-amz-metadata-directive": "REPLACE",
+        ...(meta.etag ? { "x-amz-copy-source-if-match": meta.etag } : {}),
+        ...(meta.type ? { "content-type": meta.type } : {}),
+      },
+    });
+    throwLateError(await res.text());
+  }
+
   async stat(key: string): Promise<BlobInfo | null> {
     const res = await this.client.send({ method: "HEAD", key }, [404]);
     await res.body?.cancel();
@@ -144,7 +195,10 @@ export class S3Storage implements BlobStore {
 
   async deletePrefix(prefix: string): Promise<void> {
     // Listed fully first: deleting while paginating would shift the continuation under S3's feet on some servers.
-    const keys = await Array.fromAsync(this.list(prefix), (o) => o.key);
+    await this.deleteKeys(await Array.fromAsync(this.list(prefix), (o) => o.key));
+  }
+
+  async deleteKeys(keys: string[]): Promise<void> {
     for (let i = 0; i < keys.length; i += DELETE_BATCH) {
       const xml = `<Delete><Quiet>true</Quiet>${
         keys.slice(i, i + DELETE_BATCH).map((k) => `<Object><Key>${xmlEscape(k)}</Key></Object>`).join("")

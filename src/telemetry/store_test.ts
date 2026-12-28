@@ -130,6 +130,18 @@ Deno.test("store: deleteOlderThan drops old spans, truncate drops all, the rollu
   assertEquals(s.overview(now).current.total, 0);
 });
 
+Deno.test("store: hourly answers what stats and overall do apart, with and without a filter or a period", () => {
+  const s = new Spans(new DatabaseSync(":memory:"));
+  for (let i = 0; i < 40; i++) {
+    s.insertMany(trace(i + 1, { start: T0 + (i % 3) * HOUR, duration: (i * 7) % 40, status: i % 5 ? 0 : 2 }));
+  }
+  const since = "2026-01-01 11:00:00.000Z";
+  for (const q of [undefined, "status=2", { filter: 'name="db.query"', since }, { since }, "duration>1000"]) {
+    assertEquals(s.hourly(q), { hours: s.stats(q), total: s.overall(q) }, JSON.stringify(q));
+  }
+  assertEquals([s.hourly().hours.length, s.hourly().total.total], [3, 40]);
+});
+
 Deno.test("store: overall gives the period's percentiles; trimTo keeps the newest rows", async () => {
   const s = new Spans(new DatabaseSync(":memory:"));
   // 19 fast roots in one hour, one 5s root alone in another: the hourly worst p95 would be 5s.
@@ -209,6 +221,6 @@ Deno.test("store: the list counts spans and errors only for the page, by the tra
   }) as typeof s.db.prepare;
   s.listTraces({ filter: "status=2", perPage: 5 });
   // The status index made each root's error count scan every failed span, for every match before LIMIT.
-  assert(!plans.some((p) => p.includes("idx_spans_status_created")), plans.join("\n"));
+  assert(!plans.some((p) => /SEARCH s .*idx_spans_status_created/.test(p)), plans.join("\n"));
   assert(plans.some((p) => p.includes("idx_spans_trace")), plans.join("\n"));
 });

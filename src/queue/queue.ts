@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { ApiError, notFound, stableError } from "../core/errors.ts";
 import { afterCommit, inTransaction, tx } from "../core/db.ts";
 import { Schedule } from "../cron/schedule.ts";
@@ -111,6 +112,8 @@ export class Queue {
   #pump: Promise<void> | null = null;
   #again = false;
   #closed = false;
+  /** Runs the inline pump outside whoever enqueued: a job that enqueues would lend the next one its lease. */
+  readonly #outside = AsyncLocalStorage.snapshot();
   /** This process's node id once a supervisor runs here (the singleton check skips it). */
   nodeId: string | undefined;
 
@@ -335,7 +338,7 @@ export class Queue {
       this.#again = true;
       return;
     }
-    this.#pump = (async () => {
+    this.#pump = this.#outside(async () => {
       try {
         do {
           this.#again = false;
@@ -344,7 +347,7 @@ export class Queue {
       } finally {
         this.#pump = null;
       }
-    })();
+    });
   }
 
   /**
@@ -421,6 +424,9 @@ export class Queue {
           : nack(db, o, r.error ?? "failed", r.code ?? "handler", out, end, { final: r.code === "unknown_job" }),
     );
   }
+
+  /** Set by a serve: stops its supervisor, waiting for the running jobs. */
+  stopRuntime?: () => Promise<void>;
 
   close(): void {
     this.#closed = true;

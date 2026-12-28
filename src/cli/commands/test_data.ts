@@ -3,14 +3,6 @@ import { openDb } from "../../core/db.ts";
 import * as migrations from "../../migrations/mod.ts";
 import { ensureAuthOriginsTable, ensureOtpTable } from "../../auth/mod.ts";
 import { asRollbackJournal, restore, TEMPLATE_DB } from "../../testing/mod.ts";
-import { type Command } from "../engine.ts";
-
-export const testDataCommand: Command = {
-  name: "test-data",
-  usage: "[--check]",
-  description: "rebuild (or check) the test template db",
-  run: (c) => testData({ check: c.flags.check === true }),
-};
 
 /** Schema plus applied migration ids: what makes the template stale, ignoring apply timestamps. */
 export function fingerprint(db: DatabaseSync, ms: migrations.Migration[]): string {

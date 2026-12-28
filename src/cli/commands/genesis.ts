@@ -3,19 +3,8 @@ import { tx } from "../../core/db.ts";
 import * as migrations from "../../migrations/mod.ts";
 import { create, makeReq } from "../../engine/mod.ts";
 import { quoteIdent } from "../../schema/mod.ts";
-import { type Command } from "../engine.ts";
 import { createStore } from "../../store/mod.ts";
-import { openFileDb } from "../data.ts";
-
-/** PocketBase core.DefaultInstallerEmail. */
-export const INSTALLER_EMAIL = "__pbinstaller@example.com";
-
-export const genesisCommand: Command = {
-  name: "genesis",
-  usage: "[--email --password] [--db path]",
-  description: "start a new database with the first superuser",
-  run: (c) => genesis({ dbPath: c.str("db"), email: c.str("email"), password: c.str("password") }),
-};
+import { INSTALLER_EMAIL, openFileDb } from "../data.ts";
 
 /** Refusals checked before any write, in order: missing credentials, multiple heads, pending migrations. */
 export async function genesisPreflight(

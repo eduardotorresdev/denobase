@@ -1,13 +1,5 @@
-import type { CollectionConfig, Field } from "../core/types.ts";
-
-/** Auth columns are implicit in configs (CONTRACTS invariant); modelled as fields so one code path handles them. */
-const AUTH_FIELDS: Field[] = [
-  { name: "email", type: "email", required: true, unique: true },
-  { name: "passwordHash", type: "text", hidden: true },
-  { name: "tokenKey", type: "text", hidden: true },
-  { name: "emailVisibility", type: "checkbox" },
-  { name: "verified", type: "checkbox" },
-];
+import { AUTH_FIELDS } from "../core/auth_fields.ts";
+import type { CollectionConfig, Doc, Field } from "../core/types.ts";
 
 /** Never exported, not even to superusers (PB always drops password and tokenKey). */
 export const SECRET_FIELDS = new Set(["passwordHash", "tokenKey"]);
@@ -32,6 +24,14 @@ const withAuth = perSchema((c) => {
 
 /** Declared fields plus implicit auth fields; a declared field with the same name wins. */
 export const allFields = (c: CollectionConfig): Field[] => c.auth ? withAuth(c) : c.fields;
+
+/** Whether c takes guest accounts; never the superusers, whatever their config says. */
+export const guestsAllowed = (c: CollectionConfig): boolean =>
+  typeof c.auth === "object" && !!c.auth.guest && c.slug !== "_superusers";
+
+/** A guest account: a stored auth record with neither email nor password. */
+export const isGuest = (c: CollectionConfig, doc: Partial<Doc> | undefined): boolean =>
+  guestsAllowed(c) && !!doc && !doc.email && !doc.passwordHash;
 
 export function storedFields(c: CollectionConfig): Field[] {
   return allFields(c).filter((f) => !f.virtual);
