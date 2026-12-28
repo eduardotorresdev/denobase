@@ -15,6 +15,7 @@ export interface Credentials {
 export interface Services {
   find: typeof engine.find;
   findById: typeof engine.findById;
+  aggregate: typeof engine.aggregate;
   create: typeof engine.create;
   update: typeof engine.update;
   remove: typeof engine.remove;
@@ -38,6 +39,7 @@ function credentials(db: DatabaseSync, slug: string, by: { email?: string; id?: 
 export const defaultServices: Services = {
   find: engine.find,
   findById: engine.findById,
+  aggregate: engine.aggregate,
   create: engine.create,
   update: engine.update,
   remove: engine.remove,

@@ -64,7 +64,7 @@ function mailFailed(ctx: Ctx, level: number, message: string, e: unknown, fallba
 }
 
 /** PB RequestInfo headers: lower-cased, dashes as underscores (@request.headers.x_token). */
-function requestHeaders(c: Context<AppEnv>): Record<string, string> {
+export function requestHeaders(c: Context<AppEnv>): Record<string, string> {
   const out: Record<string, string> = {};
   c.req.raw.headers.forEach((v, k) => (out[k.toLowerCase().replaceAll("-", "_")] = v));
   return out;

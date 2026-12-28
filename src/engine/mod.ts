@@ -8,6 +8,7 @@ import { coll } from "./access.ts";
  */
 export type { ByIdArgs, FindArgs, ListResult, QueryArgs, WriteArgs } from "./args.ts";
 export { count, find, findById, query } from "./read.ts";
+export { aggregate, type AggregateArgs } from "./aggregate.ts";
 export { create, remove, update, updateMany } from "./write.ts";
 export { validate } from "./validate.ts";
 export { overrideDeps } from "./deps.ts";

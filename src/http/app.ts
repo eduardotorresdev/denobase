@@ -7,6 +7,7 @@ import type { AuthUser, CollectionConfig } from "../core/types.ts";
 import { ApiError } from "../core/errors.ts";
 import type { Services } from "./services.ts";
 import { authRoutes, healthRoutes, realtimeRoutes, recordRoutes } from "./routes.ts";
+import { readRoutes } from "./reads.ts";
 import type { Realtime } from "../realtime/mod.ts";
 import type { Settings } from "../settings/mod.ts";
 import { batchRoutes } from "./batch.ts";
@@ -150,6 +151,7 @@ export function createHttp(ctx: Ctx): Hono<AppEnv> {
   });
   app.notFound((c) => c.json(new ApiError(404, "The requested resource wasn't found.").toJSON(), 404));
   recordRoutes(app, ctx);
+  readRoutes(app, ctx);
   authRoutes(app, ctx);
   authFlowRoutes(app, ctx);
   realtimeRoutes(app, ctx);

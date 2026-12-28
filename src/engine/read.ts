@@ -15,7 +15,8 @@ export function find(a: FindArgs): Promise<ListResult> {
   return traced(`record.list ${a.collection}`, { attributes: { "denobase.collection": a.collection } }, () => list(a));
 }
 
-async function list(a: FindArgs): Promise<ListResult> {
+/** The rows a list may show the reader: its list rule and the caller's where, and the compiled PB filter and sort. */
+export async function listScope(a: FindArgs) {
   const c = coll(a.collection);
   // PB: a nil ListRule is 403; a rule that matches nothing is just an empty page.
   const accessWhere = await readWhere(a.req, c, a.overrideAccess);
@@ -25,7 +26,11 @@ async function list(a: FindArgs): Promise<ListResult> {
   const allowHidden = bypass(a.req, a.overrideAccess) && info.context !== "realtime";
   const sort = a.sort ? parsePbSort(a.sort) : undefined;
   const pb = await compileRead(a.req, c, { filter: a.filter || undefined, sort }, info, allowHidden);
-  const where = andWhere(a.where, accessWhere);
+  return { c, where: andWhere(a.where, accessWhere), pb, info };
+}
+
+async function list(a: FindArgs): Promise<ListResult> {
+  const { c, where, pb, info } = await listScope(a);
   const perPage = Math.min(Math.max(1, Math.trunc(a.perPage ?? 30)), MAX_PER_PAGE);
   const page = Math.max(1, Math.trunc(a.page ?? 1));
   const offset = (page - 1) * perPage;
