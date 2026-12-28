@@ -108,6 +108,13 @@ export async function runJob(env: RunEnv, row: JobRow): Promise<RunResult> {
       : reason === "canceled" || running.canceled
       ? "canceled_running"
       : "handler";
+    // Canceled, or stopped with its node: nothing went wrong. A timeout's own error is the same for every job.
+    const failure = code === "timeout" ? new Error(`job ${row.name} timed out`) : signal.aborted ? null : e;
+    if (failure && code !== "canceled_running") {
+      app.issues.record(failure, row.schedule ? `cron ${row.schedule}` : `job ${row.name}`, traceId);
+      // A heavy executor exits right after this: the alert must be in the queue by then.
+      await app.issues.settled();
+    }
     return { ok: false, error: w.message || String(e), code, traceId };
   } finally {
     running.done = true;

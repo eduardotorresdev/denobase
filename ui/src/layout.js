@@ -13,6 +13,8 @@ const NAV = [
   ],
   ["Logs", '<path d="M3 3h10M3 6.5h7M3 10h10M3 13.5h5"/>'],
   ["Traces", '<path d="M2 4h6M5 8h7M8 12h6"/>'],
+  ["Issues", '<path d="M8 2 14.5 13.5h-13z"/><path d="M8 6.5v3.2M8 11.7v.1"/>'],
+  ["Queries", '<circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14M7 4.8V7l1.5 1"/>'],
   ["Queue", '<path d="M3 4h10M3 8h10M3 12h6"/>'],
   ["Services", '<rect x="3" y="3" width="10" height="4" rx="1"/><rect x="3" y="9" width="10" height="4" rx="1"/>'],
   ["Crons", '<circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/>'],

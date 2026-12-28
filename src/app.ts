@@ -6,6 +6,8 @@ import { Spans } from "./telemetry/store.ts";
 import { Tracer, TRACES_EVERY_MS } from "./telemetry/tracer.ts";
 import type { Attrs } from "./telemetry/span.ts";
 import { systemJobs } from "./cron/mod.ts";
+import { Issues, ISSUES_EVERY_MS } from "./issues/mod.ts";
+import { askDigest, issueJobs } from "./issues/jobs.ts";
 import { autoBackups, backupJobs, Backups } from "./backups/mod.ts";
 import type { Hono } from "hono";
 import { type Mailer, mailerFromEnv } from "./auth/mailer.ts";
@@ -108,6 +110,8 @@ export interface App {
   readonly tracer: Tracer;
   /** The stored traces (_spans in the auxiliary db): list, view, stats, truncate. */
   readonly traces: Spans;
+  /** Unexpected errors grouped (_issues in the auxiliary db): `issues.alert(...)` says who hears about them. */
+  readonly issues: Issues;
   /**
    * The one queue every background job goes through (_jobs, data db): define, schedule, enqueue, run, the admin's
    * actions. On a file db supervisors and executors run the jobs; in memory they run inline after the commit.
@@ -172,6 +176,11 @@ export function createApp(opts: AppOptions): App {
   const traces = new Spans(logs.db);
   const requests = new RequestStats(logs.db);
   const tracer = new Tracer(traces, () => settings.traces, opts.role === "serve" ? TRACES_EVERY_MS : 0);
+  const issues = new Issues(
+    logs.db,
+    opts.role === "serve" ? ISSUES_EVERY_MS : 0,
+    (now, last) => askDigest(queue, now, last),
+  );
   const role: AppRole = opts.role ?? "app";
   ensureJobsTable(db);
   ensureNodeTables(logs.db);
@@ -206,6 +215,7 @@ export function createApp(opts: AppOptions): App {
   });
   filesMigrationJob(queue);
   systemJobs(queue);
+  issueJobs(queue);
   // settings.backups.s3 picks where zips go, swapped on every settings change like the files storage.
   backups?.use(settings.backups.s3, settings.s3, settings.backups.includeAuxiliary);
   if (backups) {
@@ -220,7 +230,7 @@ export function createApp(opts: AppOptions): App {
     span: (name, attrs, fn) => tracer.span(name, attrs as Attrs, () => fn()),
     query: ({ limit, filter }) => Promise.resolve(traces.listTraces({ filter, perPage: limit })),
   });
-  const parts = { db, store, mailer, realtime, settings, logs, tracer, traces, queue, backups, filesMigration };
+  const parts = { db, store, mailer, realtime, settings, logs, tracer, traces, issues, queue, backups, filesMigration };
   const ctx: Ctx = {
     ...parts,
     collections: opts.collections ?? registry,
@@ -262,6 +272,7 @@ export function createApp(opts: AppOptions): App {
       // Roots still open (requests and jobs in flight) get DRAIN_MS to finish; what stays open after that is lost.
       await tracer.drain();
       requests.flush();
+      await issues.close();
       logs.flush();
     })();
   const app: App = {

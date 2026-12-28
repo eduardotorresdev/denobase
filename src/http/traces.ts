@@ -3,6 +3,8 @@ import type { AppEnv, Ctx } from "./app.ts";
 import { notFound } from "../core/errors.ts";
 import { digits } from "./form.ts";
 import { superuser } from "./guards.ts";
+import { SLOW_QUERY_MS } from "../telemetry/instrument/store.ts";
+import { explainSlow } from "../telemetry/slow_queries.ts";
 
 const TRACE_ID = /^[0-9a-f]{32}$/;
 /** `since` is a PB date ("2026-01-02 10:00:00.000Z"), compared as text with the stored created; anything else is ignored. */
@@ -49,6 +51,16 @@ export function traceRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     "/api/traces/stats/hourly",
     (c) => c.json(ctx.traces.hourly({ filter: c.req.query("filter"), since: since(c.req.query("since")) })),
   );
+  // What the slow statements are and why: the groups with SQLite's plan in plain words (not a trace id, so no clash).
+  app.get("/api/traces/queries", (c) => {
+    const groups = ctx.traces.slowQueries({ since: since(c.req.query("since")), limit: digits(c.req.query("limit")) });
+    const { enabled, maxDays, recordDbText } = ctx.settings.traces;
+    return c.json({
+      items: explainSlow(ctx.db, groups, ctx.collections),
+      recording: enabled && maxDays > 0 && recordDbText,
+      overMs: SLOW_QUERY_MS,
+    });
+  });
   app.get("/api/traces/:traceId", (c) => {
     const id = c.req.param("traceId").toLowerCase();
     const trace = TRACE_ID.test(id) ? ctx.traces.getTrace(id) : null;

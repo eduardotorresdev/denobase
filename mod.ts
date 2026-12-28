@@ -103,6 +103,9 @@ export {
   type TraceStats,
   type TraceSummary,
 } from "./src/telemetry/mod.ts";
+export type { SlowQueryGroup } from "./src/telemetry/store.ts";
+/** Unexpected errors grouped (app.issues): count, state, and `app.issues.alert` to be told about them. */
+export { type Issue, type IssueAlert, type IssueEvent, Issues, type IssueState } from "./src/issues/mod.ts";
 export { type BackupInfo, Backups } from "./src/backups/mod.ts";
 export { type AppEnv, tokenFromHeader } from "./src/http/app.ts";
 export { authed, type AuthedCtx, type AuthedOptions } from "./src/http/guard.ts";
