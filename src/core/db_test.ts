@@ -2,7 +2,8 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { createStore } from "../store/mod.ts";
 import { restore } from "../testing/mod.ts";
-import { afterCommit, afterRollback, beforeCommit, openDb, tx, txState, writeTx } from "./db.ts";
+import { swapDataDir } from "../backups/restore.ts";
+import { afterCommit, afterRollback, beforeCommit, MMAP_BYTES, openDb, tx, txState, writeTx } from "./db.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -210,4 +211,63 @@ Deno.test("savepoint: false: an uncaught failure rolls back only up to the close
     );
   });
   assertEquals(db.prepare("SELECT v FROM t").all().map((r) => r.v), ["kept"]);
+});
+
+Deno.test("a file connection is mapped with a small cache; an in-memory one keeps PB's", async () => {
+  const dir = await Deno.makeTempDir();
+  const pragma = (db: DatabaseSync, name: string) => Object.values(db.prepare(`PRAGMA ${name}`).get() ?? {})[0];
+  const file = openDb(`${dir}/data.db`), memory = openDb();
+  try {
+    assertEquals(pragma(file, "mmap_size") ?? 0, MMAP_BYTES);
+    assertEquals(pragma(file, "cache_size"), MMAP_BYTES ? -2000 : -32000);
+    assertEquals(pragma(memory, "cache_size"), -32000);
+  } finally {
+    file.close();
+    memory.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test({
+  name: "a mapped db survives being shortened by another connection and a restore's swap",
+  ignore: MMAP_BYTES === 0,
+  fn: async () => {
+    const dir = await Deno.makeTempDir();
+    const next = `${dir}/.pb_temp_to_delete/next`;
+    await Deno.mkdir(next, { recursive: true });
+    const fill = (db: DatabaseSync, rows: number) =>
+      db.exec(
+        `INSERT INTO t WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < ${rows}) ` +
+          `SELECT hex(randomblob(1000)) FROM s; PRAGMA wal_checkpoint(TRUNCATE);`,
+      );
+    const read = (db: DatabaseSync) => ({ ...db.prepare("SELECT COUNT(*) AS n, SUM(length(v)) AS size FROM t").get() });
+    const size = () => Deno.statSync(`${dir}/data.db`).size;
+    const a = openDb(`${dir}/data.db`), b = openDb(`${dir}/data.db`);
+    try {
+      a.exec("CREATE TABLE t (v TEXT)");
+      fill(a, 2_000);
+      const full = size();
+      assertEquals(read(b), { n: 2_000, size: 4_000_000 });
+      // The file loses its end while b has all of it mapped.
+      a.exec("DELETE FROM t WHERE rowid > 10; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+      assertEquals(size() < full / 10, true);
+      assertEquals(read(b), { n: 10, size: 20_000 });
+
+      const restored = openDb(`${next}/data.db`);
+      restored.exec("CREATE TABLE t (v TEXT)");
+      restored.close();
+      await swapDataDir(dir, next, 1);
+      // What a node does until it exits: it reads and writes the old files.
+      assertEquals(read(b), { n: 10, size: 20_000 });
+      fill(b, 5);
+      assertEquals(read(a), { n: 15, size: 30_000 });
+      const fresh = openDb(`${dir}/data.db`);
+      assertEquals(read(fresh), { n: 0, size: null });
+      fresh.close();
+    } finally {
+      a.close();
+      b.close();
+      await Deno.remove(dir, { recursive: true });
+    }
+  },
 });

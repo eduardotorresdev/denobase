@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { createMcpHandler, type McpHttpHandler } from "@modelcontextprotocol/server";
+import type { McpHttpHandler } from "@modelcontextprotocol/server";
 import type { App } from "../app.ts";
 import type { AuthUser } from "../core/types.ts";
 import type { Ctx } from "../http/app.ts";
@@ -7,7 +7,6 @@ import { signToken } from "../auth/jwt.ts";
 import { badRequest } from "../core/errors.ts";
 import { getCollection } from "../core/registry.ts";
 import { McpRegistry, NAME } from "./registry.ts";
-import { buildServer, mcpContext } from "./server.ts";
 import type {
   Mcp,
   McpGroup,
@@ -52,6 +51,7 @@ export class McpHost implements Mcp {
   #app?: App;
   #ctx?: Ctx;
   #handler?: McpHttpHandler;
+  #loading?: Promise<McpHttpHandler>;
   #unTraces?: () => void;
 
   constructor(opts: McpOptions = {}) {
@@ -86,9 +86,20 @@ export class McpHost implements Mcp {
     registerBuiltins(this);
   }
 
-  /** The Streamable HTTP handler (both protocol eras), built on first use. */
-  get handler(): McpHttpHandler {
-    return this.#handler ??= createMcpHandler(
+  /** The Streamable HTTP handler (both protocol eras), built on first use: an app nobody asks never loads the SDK. */
+  handler(): Promise<McpHttpHandler> {
+    return this.#loading ??= this.#load().catch((e) => {
+      this.#loading = undefined;
+      throw e;
+    });
+  }
+
+  async #load(): Promise<McpHttpHandler> {
+    const [{ createMcpHandler }, { buildServer, mcpContext }] = await Promise.all([
+      import("@modelcontextprotocol/server"),
+      import("./server.ts"),
+    ]);
+    return this.#handler = createMcpHandler(
       (rc) => {
         const user = (rc.authInfo?.extra?.user ?? null) as AuthUser | null;
         const scopes = rc.authInfo?.extra?.scopes as string[] | undefined;
@@ -106,7 +117,7 @@ export class McpHost implements Mcp {
   }
 
   async close(): Promise<void> {
-    await this.#handler?.close();
+    await (await this.#loading?.catch(() => undefined))?.close();
   }
 
   tool: Mcp["tool"] = (def) => this.registry.addTool(def as unknown as McpToolDef);

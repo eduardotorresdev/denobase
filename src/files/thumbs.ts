@@ -1,7 +1,6 @@
 import type { BlobStore } from "./storage.ts";
 import { readAll } from "./storage.ts";
 import { type ThumbPool, thumbPool } from "./thumb_pool.ts";
-import { decodeImage, encodeImage, fill, fit, MAX_THUMB_SIDE, resize } from "./image.ts";
 
 /**
  * PB's thumbs (apis/file.go + filesystem.CreateThumb): generated lazily on the first `?thumb=` request, stored next
@@ -30,6 +29,9 @@ export async function renderThumb(
   if (!m) throw new Error("thumb size must be in WxH, WxHt, WxHb or WxHf format");
   const w = Number(m[1]), h = Number(m[2]);
   if (w === 0 && h === 0) throw new Error("thumb width and height cannot be zero at the same time");
+  // The codecs load with the first image: the serve only imports this module for the names and the pool, whose workers
+  // are the ones that render.
+  const { decodeImage, encodeImage, fill, fit, MAX_THUMB_SIDE, resize } = await import("./image.ts");
   if (w > MAX_THUMB_SIDE || h > MAX_THUMB_SIDE) throw new Error(`thumb sides are capped at ${MAX_THUMB_SIDE}`);
   const img = await decodeImage(original);
   const out = w === 0 || h === 0

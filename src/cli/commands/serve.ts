@@ -4,7 +4,7 @@ import { FsStorage } from "../../files/storage.ts";
 import { BUSY_TIMEOUT_MS, offRequestCheckpoints, openDb } from "../../core/db.ts";
 import * as migrations from "../../migrations/mod.ts";
 import { ensureAuthOriginsTable, ensureOtpTable } from "../../auth/mod.ts";
-import { type Command } from "../engine.ts";
+import type { CommandContext } from "../engine.ts";
 import { type App, createApp, loadSetup } from "../../app.ts";
 import { startServeQueue } from "../../queue/runtime.ts";
 import { freeOrphanRestore } from "../../backups/ops.ts";
@@ -32,22 +32,18 @@ export interface ServeOptions {
   mcp?: McpOptions;
   /** The queue's options (retention), for every process that opens the app: the executors run most jobs. */
   queue?: QueueOptions;
+  /** Gzips JSON answers (AppOptions.compress); on by default. */
+  compress?: boolean;
 }
 
-/** `serve [--port --db]`; the consumer registers its own instance to plug beforeServe. */
-export function serveCommand(opts: ServeOptions = {}): Command {
-  return {
-    name: "serve",
-    usage: "[--port N] [--db path] [--no-worker] [--queues normal,heavy] [--concurrency N] [--heavy-concurrency N]",
-    description: "apply pending migrations and serve HTTP (with an embedded queue worker)",
-    run: (c) =>
-      serve({
-        port: c.str("port") ? Number(c.str("port")) : undefined,
-        dbPath: c.str("db"),
-        concurrency: queueFlags(c, c.flags["no-worker"] === true),
-        ...opts,
-      }),
-  };
+/** The `serve` command (src/cli/commands.ts). */
+export function runServe(c: CommandContext, opts: ServeOptions): Promise<void> {
+  return serve({
+    port: c.str("port") ? Number(c.str("port")) : undefined,
+    dbPath: c.str("db"),
+    concurrency: queueFlags(c, c.flags["no-worker"] === true),
+    ...opts,
+  });
 }
 
 /** Applies pending migrations first, like PB automigrate, so a dev db is never served behind the code. */
@@ -78,6 +74,7 @@ export async function serve(
       settings: opts.settings,
       mcp: opts.mcp,
       queue: opts.queue,
+      compress: opts.compress,
       storage: new FsStorage(`${dataDir}/storage`),
       auxDb,
       // Backups zip the whole data dir, so only a real pb_data-style dir enables them (never the cwd).
