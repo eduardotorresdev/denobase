@@ -1,6 +1,7 @@
 import { type CollectionConfig, type Field, LOCKED } from "../core/types.ts";
 import { ApiError, badRequest } from "../core/errors.ts";
 import { isMany, quoteIdent } from "../schema/mod.ts";
+import { type SearchNarrowing, searchSql } from "./search.ts";
 import { type Expr, type ExprGroup, FexprError, parse, type SignOp, type Token } from "./fexpr.ts";
 
 /**
@@ -40,6 +41,8 @@ export interface FilterContext {
    * OTel-style dotted names at the top level (_spans). Off, each dot steps into a nested object, as in PB.
    */
   flatJsonKeys?: boolean;
+  /** Search indexes of the db the filter will run on; none without it. */
+  search?: SearchNarrowing;
 }
 
 /** A joined collection whose read rule the caller must AND in (PB listRuleJoins), keyed by its join alias. */
@@ -58,6 +61,20 @@ export interface CompiledQuery {
   ruleJoins: RuleJoin[];
   /** A join may repeat a row (hasMany, back-relation, @collection): the caller must dedupe. */
   fansOut: boolean;
+  /** Same rows as `where`, written for a count; set when a filter compares a field one relation away. */
+  count?: CountWhere;
+}
+
+/**
+ * The WHERE of a count. `where` reads each row's relation, so SQLite can only start from the filtered table: right for
+ * a page (it stops at LIMIT, and its row order is the one lists always had), a full pass for a count. These let SQLite
+ * start from the other side. Both bind exactly the params of `where`, in its order.
+ */
+export interface CountWhere {
+  /** Over the same joins. */
+  where: string;
+  /** Without any join; only valid while nothing else is ANDed in. */
+  alone?: string;
 }
 
 export interface SortField {
@@ -103,7 +120,12 @@ interface Resolved {
    * The bare stored column behind a COALESCEd base column of TEXT affinity, for the comparisons where the COALESCE
    * cannot change the answer: they then reach the column's index, which COALESCE(col, '') hides from SQLite.
    */
-  bare?: { column: string; sortable: boolean; zero: "" | 0; nullable: boolean };
+  bare?: { column: string; sortable: boolean; zero: "" | 0; nullable: boolean; field: Field };
+  /**
+   * The bare column of a row one relation away. For a back relation, `pointing` is the base rows that some row of the
+   * other table whose column equals value points at.
+   */
+  joined?: { column: string; zero: "" | 0; pointing?: (value: string) => string };
   nullFallback?: NullFallback;
   multiMatch?: MultiMatch;
   afterBuild?: (sql: string) => string;
@@ -116,6 +138,8 @@ interface RunState {
   nullifyMissing: boolean;
   withMultiMatch: boolean;
   mm: MultiMatch;
+  /** The path is one hop from the base, between tables, over a single relation: this one (`back`: the other's). */
+  near?: { back?: string };
 }
 
 /** PB answers every filter/sort failure with this generic 400; the reason rides along as the error cause. */
@@ -331,7 +355,10 @@ export class PbCompiler {
   private readonly ruleJoins: RuleJoin[] = [];
   private readonly baseAlias: string;
   private readonly staticInfo: Record<string, unknown>;
+  /** Comparisons a count writes its own way; the WHERE holds `{!s<i>}` in their place until build(). */
+  private readonly seeks: { page: string; count: string; alone?: string }[] = [];
   private n = 0;
+  private exprs = 0;
   private fansOut = false;
   private where = "";
   private orderBy = "";
@@ -387,7 +414,9 @@ export class PbCompiler {
   /** Placeholders become positional "?" in textual order, so a value used twice is bound twice. */
   build(): CompiledQuery {
     const jp = this.positional(this.joins.map(joinSql).join("\n"));
-    const w = this.positional(this.where);
+    const where = (form: "page" | "count" | "alone") =>
+      this.positional(this.where.replace(/\{!s(\d+)\}/g, (_, i: string) => this.seeks[Number(i)][form]!));
+    const w = where("page");
     const o = this.positional(this.orderBy);
     if (o.params.length) throw fail("invalid sort expression");
     return {
@@ -398,6 +427,15 @@ export class PbCompiler {
       orderBy: o.sql,
       ruleJoins: [...this.ruleJoins],
       fansOut: this.fansOut,
+      ...(this.seeks.length
+        ? {
+          count: {
+            where: where("count").sql,
+            // The one comparison of the whole filter: nothing else needs the join.
+            ...(this.exprs === 1 && this.seeks[0].alone ? { alone: where("alone").sql } : {}),
+          },
+        }
+        : {}),
     };
   }
 
@@ -446,6 +484,7 @@ export class PbCompiler {
   }
 
   private expr(e: Expr): string {
+    this.exprs++;
     const operand = (t: Token, side: string) => {
       let r: Resolved | undefined;
       try {
@@ -467,6 +506,7 @@ export class PbCompiler {
       case "=":
       case "!=":
         sql = this.equal(base === "=", left, right);
+        if (base === "=") sql = this.seek(sql, left, right) ?? this.seek(sql, right, left) ?? sql;
         break;
       case "~":
       case "!~": {
@@ -476,6 +516,7 @@ export class PbCompiler {
         } else {
           for (const p of right.params) this.values.set(p, likePattern(this.values.get(p)));
           sql = `fold(${left.id}) ${not}LIKE fold(${right.id}) ESCAPE '\\'`;
+          if (!not) sql = this.searchable(sql, left, right);
         }
         break;
       }
@@ -497,6 +538,15 @@ export class PbCompiler {
     if (left.afterBuild) sql = left.afterBuild(sql);
     if (right.afterBuild) sql = right.afterBuild(sql);
     return sql;
+  }
+
+  /** sql (`column ~ pattern`) with the rows its search index names, when it has one, checked first. */
+  private searchable(sql: string, column: Resolved, pattern: Resolved): string {
+    const [name] = pattern.params;
+    if (!column.bare || pattern.id !== `{:${name}}`) return sql;
+    const found = this.ctx.search?.(this.base, column.bare.field, String(this.values.get(name)));
+    if (!found) return sql;
+    return `(${searchSql(q(this.baseAlias), found.table, this.param(found.match).id)} AND ${sql})`;
   }
 
   private hasEmptyParam(r: Resolved): boolean {
@@ -524,16 +574,41 @@ export class PbCompiler {
   private indexable(column: Resolved, op: "=" | "<" | "<=" | ">" | ">=", value: Resolved): string | undefined {
     const { bare } = column;
     if (!bare || column.afterBuild) return undefined;
-    const literal = value.id === "0" || value.id === "1";
-    const bound = value.params.length === 1 && value.id === `{:${value.params[0]}}`;
-    if (!literal && !bound) return undefined;
-    const v = literal ? Number(value.id) : this.values.get(value.params[0]);
-    if (typeof v !== typeof bare.zero || v === "") return undefined;
     const z = bare.zero;
-    const n = v as typeof z;
+    const n = this.valueLike(z, value);
+    if (n === undefined) return undefined;
     const zeroMatches = op === "=" ? z === n : op === "<" ? z < n : op === "<=" ? z <= n : op === ">" ? z > n : z >= n;
     const sql = `${bare.column} ${op} ${value.id}`;
     return zeroMatches && bare.nullable ? `(${sql} OR ${bare.column} IS NULL)` : sql;
+  }
+
+  /** The value of an operand that is one non-empty value of zero's kind; undefined for anything else. */
+  private valueLike<Z extends "" | 0>(zero: Z, operand: Resolved): Z | undefined {
+    const literal = operand.id === "0" || operand.id === "1";
+    const bound = operand.params.length === 1 && operand.id === `{:${operand.params[0]}}`;
+    if (!literal && !bound) return undefined;
+    const v = literal ? Number(operand.id) : this.values.get(operand.params[0]);
+    // A number that is not finite is bound as 0 (bindable).
+    if (typeof v !== typeof zero || v === "" || (typeof v === "number" && !Number.isFinite(v))) return undefined;
+    return v as Z;
+  }
+
+  /**
+   * Marks sql (`joined column = value`) as one a count may write on the bare column: with a value that is not the
+   * column's zero, a NULL (no row, or nothing stored) matches in neither form. The bare comparison needs the joined
+   * row, so SQLite takes the LEFT JOIN as an inner one and may start from its side.
+   */
+  private seek(sql: string, column: Resolved, value: Resolved): string | undefined {
+    const { joined } = column;
+    if (!joined || column.afterBuild || value.afterBuild) return undefined;
+    const v = this.valueLike(joined.zero, value);
+    if (v === undefined || v === joined.zero) return undefined;
+    this.seeks.push({
+      page: sql,
+      count: `${joined.column} = ${value.id}`,
+      alone: joined.pointing?.(value.id),
+    });
+    return `{!s${this.seeks.length - 1}}`;
   }
 
   /** PB resolveEqualExpr: "" and NULL compare equal unless a side disables the fallback (json, functions). */
@@ -898,6 +973,7 @@ export class PbCompiler {
       if (!field.hasMany && i === total - 2 && s.props[i + 1] === "id") return this.finalize(s, c, field.name);
 
       if (field.hasMany) s.withMultiMatch = true;
+      s.near = s.alias === this.baseAlias && !field.hasMany && !c.view && !target.view ? {} : undefined;
       this.hop(s, target, `${s.alias}_${field.name}`, (from, to) => {
         const rel = col(from, field.name), je = `__je_${to}`;
         const on = (id: string): Join => ({
@@ -939,6 +1015,9 @@ export class PbCompiler {
         (back.indexes ?? []).some((ix) => ix.unique && ix.fields.length === 1 && ix.fields[0] === backField.name);
       s.withMultiMatch = !unique;
     }
+    s.near = s.alias === this.baseAlias && !backField.hasMany && !c.view && !back.view
+      ? { back: backField.name }
+      : undefined;
     this.hop(s, back, `${s.alias}_${prop}`, (from, to) => {
       const rel = col(to, backField.name), id = col(from, "id"), je = `__je_${to}`;
       const on = backField.hasMany
@@ -986,6 +1065,21 @@ export class PbCompiler {
         zero,
         nullable: !system,
         sortable: zero === "" && neverEmpty(c, field),
+        field,
+      };
+    }
+
+    if (s.near && !modifier && !json && !isMany(field)) {
+      const { back } = s.near;
+      out.joined = {
+        column: col(s.alias, name),
+        zero: textAffinity(field) ? "" : 0,
+        pointing: back === undefined
+          ? undefined
+          : (value) =>
+            `${col(this.baseAlias, "id")} IN (SELECT ${col(c.slug, back)} FROM ${q(c.slug)} WHERE ${
+              col(c.slug, name)
+            } = ${value})`,
       };
     }
 

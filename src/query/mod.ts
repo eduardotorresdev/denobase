@@ -4,6 +4,7 @@ export { queryableField, type SqlFragment, whereToSql, whereToSqlAt } from "./wh
 export {
   type CompiledQuery,
   compilePb,
+  type CountWhere,
   type FilterContext,
   likePattern,
   type Param,
@@ -13,6 +14,7 @@ export {
   type RuleJoin,
   type SortField,
 } from "./pbfilter.ts";
+export { searchOf } from "./search.ts";
 export { type ExpandTree, type FieldsTree, parseExpand, parseFields, pickFields, sortToSql } from "./helpers.ts";
 
 /** ANDs wheres, dropping empties. */

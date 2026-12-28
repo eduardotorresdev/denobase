@@ -1,6 +1,7 @@
 import type { CollectionConfig, Field, Where, WhereOp } from "../core/types.ts";
 import { badRequest } from "../core/errors.ts";
 import { isMany, quoteIdent } from "../schema/mod.ts";
+import { type SearchNarrowing, searchSql } from "./search.ts";
 
 /** Parameterized SQL fragment; joins carry LEFT JOINs needed by dotted relation paths. */
 export interface SqlFragment {
@@ -24,6 +25,8 @@ interface Ctx {
   inline?: boolean;
   /** Alias prefix, so a Where compiled next to another fragment (a PB rule join) cannot reuse its aliases. */
   prefix?: string;
+  /** Search indexes of the db the fragment will run on. */
+  search?: SearchNarrowing;
 }
 
 /** Implicit columns every table has, plus auth columns; hidden auth columns are deliberately absent. */
@@ -52,7 +55,7 @@ export function queryableField(c: CollectionConfig, name: string): Field | undef
   return f && !f.hidden && !f.virtual ? f : undefined;
 }
 
-const newCtx = (all: CollectionConfig[], opts: Pick<Ctx, "inline" | "prefix"> = {}): Ctx => ({
+const newCtx = (all: CollectionConfig[], opts: Pick<Ctx, "inline" | "prefix" | "search"> = {}): Ctx => ({
   all,
   params: [],
   joins: [],
@@ -62,8 +65,13 @@ const newCtx = (all: CollectionConfig[], opts: Pick<Ctx, "inline" | "prefix"> = 
 });
 
 /** Compiles a Payload Where against a collection (resolving dotted relation paths) to SQL. */
-export function whereToSql(c: CollectionConfig, w: Where, all: CollectionConfig[]): SqlFragment {
-  return whereToSqlAt(c, c.slug, w, all);
+export function whereToSql(
+  c: CollectionConfig,
+  w: Where,
+  all: CollectionConfig[],
+  search?: SearchNarrowing,
+): SqlFragment {
+  return whereToSqlAt(c, c.slug, w, all, undefined, search);
 }
 
 /** Like whereToSql, but rooted at a join alias (a joined collection's read rule, PB's listRuleJoins). */
@@ -73,8 +81,9 @@ export function whereToSqlAt(
   w: Where,
   all: CollectionConfig[],
   prefix?: string,
+  search?: SearchNarrowing,
 ): SqlFragment {
-  const ctx = newCtx(all, { prefix });
+  const ctx = newCtx(all, { prefix, search });
   const sql = compileWhere(ctx, quoteIdent(alias), c, w, 0);
   return { sql, params: ctx.params, joins: ctx.joins, fansOut: ctx.counter.fansOut };
 }
@@ -134,7 +143,13 @@ function compilePath(ctx: Ctx, alias: string, c: CollectionConfig, segs: string[
   const f = queryableField(c, name);
   if (!f) throw badRequest(`Invalid filter field "${segs.join(".")}" on "${c.slug}".`);
   const col = `${alias}.${quoteIdent(f.name)}`;
-  if (rest.length === 0) return isMany(f) ? arrayCond(ctx, col, f, op, v) : scalarCond(ctx, col, f, op, v);
+  if (rest.length === 0) {
+    if (isMany(f)) return arrayCond(ctx, col, f, op, v);
+    // Only the base row's own fields: PB's filters narrow no other either.
+    const found = op === "like" && alias === quoteIdent(c.slug) ? ctx.search?.(c, f, likePattern(v)) : undefined;
+    if (!found) return scalarCond(ctx, col, f, op, v);
+    return `(${searchSql(alias, found.table, push(ctx, found.match))} AND ${scalarCond(ctx, col, f, op, v)})`;
+  }
   if (f.type !== "relationship") throw badRequest(`"${name}" is not a relation.`);
   const target = targetOf(ctx, f);
   if (!f.hasMany) return compilePath(ctx, joinOne(ctx, alias, f, target), target, rest, op, v);

@@ -1,7 +1,8 @@
-/// <reference lib="deno.worker" />
 import { ensureMathFunctions, tuneConnection } from "../core/db.ts";
-// One guarded query per worker: guard.ts terminates it on timeout, so nothing here may outlive the reply.
+// guard.ts reuses this worker for the next query, perhaps on another db: nothing here may outlive the reply (each run
+// opens and closes its own connection).
 import { DatabaseSync } from "node:sqlite";
+import { parentPort } from "node:worker_threads";
 import {
   returnArrays,
   setAuthorizer,
@@ -108,8 +109,8 @@ function run(r: GuardRequest): GuardResponse {
   }
 }
 
-self.onmessage = (e: MessageEvent<GuardRequest>) => {
+parentPort!.on("message", (r: GuardRequest) => {
   // The query starts now: the caller's timeout counts from here, not from the worker's start-up.
-  self.postMessage({ started: true });
-  self.postMessage(run(e.data));
-};
+  parentPort!.postMessage({ started: true });
+  parentPort!.postMessage(run(r));
+});

@@ -2,6 +2,7 @@ import type { SQLInputValue } from "node:sqlite";
 import { traced, traceSettings } from "../telemetry/instrument/child.ts";
 import { SpanKind } from "../telemetry/span.ts";
 import { normalizeSql } from "../telemetry/sql.ts";
+import { spawnThread, type Thread } from "./thread.ts";
 
 /** Layers that may refuse a query, in order (the value is what telemetry records). */
 export type GuardLayer = "forma" | "tabelas" | "limites" | "conexao";
@@ -57,8 +58,8 @@ export type GuardResponse =
 const WORKER = new URL("./guard_worker.ts", import.meta.url);
 
 /**
- * Runs read SQL written by someone untrusted (the assistant's model) against the db file at path, in its own
- * worker and connection: open read-only (`readOnly` + `query_only`), SQLite length/depth limits, a default-deny
+ * Runs read SQL written by someone untrusted (the assistant's model) against the db file at path, in a worker, on a
+ * connection of its own opened and closed with it: open read-only (`readOnly` + `query_only`), SQLite length/depth limits, a default-deny
  * authorizer and the row/byte caps. node:sqlite has no progress handler, so the wall timeout terminates the worker,
  * which is the only way to stop a statement mid-step. The db must be a file (a worker cannot see an in-memory one).
  */
@@ -93,36 +94,76 @@ function runGuarded(path: string, sql: string, params: SQLInputValue[], opts: Gu
     deniedColumns: [...(opts.deniedColumns ?? [])],
   };
   const started = performance.now();
-  const worker = new Worker(WORKER, { type: "module" });
+  const worker = takeWorker();
   return new Promise<GuardResult>((resolve, reject) => {
     const limit = opts.timeoutMs ?? 15_000;
+    const settle = (reusable: boolean) => {
+      clearTimeout(timer);
+      worker.off("message", onMessage);
+      worker.off("error", onError);
+      if (reusable) keepWorker(worker);
+      else void worker.terminate();
+    };
     const expire = (why: string) => () => {
-      worker.terminate();
+      settle(false);
       reject(new SqlRejected("limites", why));
     };
-    // The worker's start-up (a cold module graph on a loaded host) is not the query's time: it has its own, wider
-    // bound; the query's timeout starts once the worker says it began.
-    let timer = setTimeout(expire(`o executor não subiu (${BOOT_MS} ms)`), BOOT_MS);
-    const done = () => {
-      clearTimeout(timer);
-      worker.terminate();
-    };
-    worker.onmessage = (e: MessageEvent<GuardResponse | { started: true }>) => {
-      if ("started" in e.data) {
+    const onMessage = (r: GuardResponse | { started: true }) => {
+      if ("started" in r) {
         clearTimeout(timer);
         timer = setTimeout(expire(`tempo esgotado (${limit} ms)`), limit);
         return;
       }
-      done();
-      const r = e.data;
+      // A refusal is a normal answer; an error no layer names (out of memory, a broken file) is not worth trusting.
+      settle(r.ok || r.layer !== null);
       if (r.ok) resolve({ ...r.result, latencyMs: Math.round(performance.now() - started) });
       else reject(r.layer ? new SqlRejected(r.layer, r.message) : new Error(r.message));
     };
-    worker.onerror = (e) => {
-      e.preventDefault();
-      done();
+    const onError = (e: Error) => {
+      settle(false);
       reject(new Error(e.message));
     };
-    worker.postMessage(req);
+    // The worker's start-up (a cold module graph on a loaded host) is not the query's time: it has its own, wider
+    // bound; the query's timeout starts once the worker says it began.
+    let timer = setTimeout(expire(`o executor não subiu (${BOOT_MS} ms)`), BOOT_MS);
+    worker.on("message", onMessage);
+    worker.on("error", onError);
+    try {
+      worker.postMessage(req);
+    } catch (e) {
+      onError(e as Error); // a param that cannot be cloned
+    }
   });
+}
+
+/**
+ * One worker is kept between queries (starting one costs far more than a small query). It holds no connection and no
+ * state while idle, and does not keep the process alive.
+ */
+let idle: Thread | undefined;
+let spawned = 0;
+
+/** Workers started so far; for tests. */
+export const guardWorkersSpawned = (): number => spawned;
+
+function takeWorker(): Thread {
+  if (idle) {
+    const worker = idle;
+    idle = undefined;
+    worker.ref();
+    return worker;
+  }
+  spawned++;
+  const worker = spawnThread(WORKER);
+  // Always listening: an error event nobody hears would throw in this process.
+  worker.on("error", () => {
+    if (idle === worker) idle = undefined;
+  });
+  return worker;
+}
+
+function keepWorker(worker: Thread): void {
+  if (idle) return void worker.terminate();
+  idle = worker;
+  worker.unref();
 }

@@ -40,10 +40,13 @@ async function list(a: FindArgs): Promise<ListResult> {
   const perPage = Math.min(Math.max(1, Math.trunc(a.perPage ?? 30)), MAX_PER_PAGE);
   const page = Math.max(1, Math.trunc(a.page ?? 1));
   const offset = (page - 1) * perPage;
-  const raws = sql.findMany(a.req.db, c, { where, limit: perPage, offset }, pb);
+  // Only a heavy read is a promise (it runs on the reader thread): the others go on in the same turn, as one read.
+  const found = sql.readMany(a.req.db, c, { where, limit: perPage, offset }, pb);
+  const raws = found instanceof Promise ? await found : found;
   // A page that is not full is the last one: the total is already known, unless a view repeats ids.
   const last = raws.length < perPage && (raws.length > 0 || page === 1) && sql.uniqueId(c);
-  const totalItems = a.skipTotal ? -1 : last ? offset + raws.length : sql.count(a.req.db, c, where, pb);
+  const counted = a.skipTotal ? -1 : last ? offset + raws.length : sql.readCount(a.req.db, c, where, pb);
+  const totalItems = counted instanceof Promise ? await counted : counted;
   // PB's realtime sends the whole record when fields does not parse, where a request is a 400.
   const fields = info.context === "realtime" && a.fields && !validPick(a.fields) ? undefined : a.fields;
   const items = await presentMany(c, raws, { ...a, fields });
@@ -59,7 +62,8 @@ export async function query(a: QueryArgs): Promise<Doc[]> {
   await ensureSingleton(a.req, c);
   // Sorting goes through the PB compiler so relation paths join like PB sort does.
   const pb = await compileRead(a.req, c, { sort: sortFields(q) }, null, bypass(a.req, a.overrideAccess));
-  const raws = sql.findMany(a.req.db, c, { ...q, where }, pb);
+  const found = sql.readMany(a.req.db, c, { ...q, where }, pb);
+  const raws = found instanceof Promise ? await found : found;
   return await presentMany(c, raws, { ...a, count: q.withCount?.join(",") });
 }
 
@@ -67,7 +71,7 @@ export async function count(a: Omit<QueryArgs, "expand" | "showHidden">): Promis
   const c = coll(a.collection);
   const where = andWhere(a.query?.where, await readWhere(a.req, c, a.overrideAccess));
   await ensureSingleton(a.req, c);
-  return sql.count(a.req.db, c, where);
+  return sql.readCount(a.req.db, c, where);
 }
 
 /** 404 when missing or filtered out by access (PB hides existence). */

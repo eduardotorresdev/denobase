@@ -1,7 +1,7 @@
 import { type CollectionConfig, LOCKED, type Req } from "../core/types.ts";
 import { badRequest, forbidden } from "../core/errors.ts";
 import { collectionId, getCollection } from "../core/registry.ts";
-import { type CompiledQuery, type RequestInfo, type SortField, whereToSqlAt } from "../query/mod.ts";
+import { type CompiledQuery, type RequestInfo, searchOf, type SortField, whereToSqlAt } from "../query/mod.ts";
 import { quoteIdent } from "../schema/mod.ts";
 import type { Query } from "../store/query.ts";
 import { deps } from "./deps.ts";
@@ -92,7 +92,8 @@ export async function compileRead(
       return undefined;
     }
   };
-  const pb = deps.compilePb(c, input, { collections: all, findCollection, request, allowHidden });
+  const search = searchOf(req.db);
+  const pb = deps.compilePb(c, input, { collections: all, findCollection, request, allowHidden, search });
   for (const [i, rj] of pb.ruleJoins.entries()) {
     const r = await access(rj.collection, "read", { req, user: req.user });
     if (r === true) continue;
@@ -105,7 +106,9 @@ export async function compileRead(
       pb.params.push(...f.params);
     }
     const id = `${quoteIdent(rj.alias)}."id"`;
-    pb.where = `${pb.where ? `${pb.where} AND ` : ""}(${id} = '' OR ${id} IS NULL OR (${cond}))`;
+    const and = (w: string) => `${w ? `${w} AND ` : ""}(${id} = '' OR ${id} IS NULL OR (${cond}))`;
+    pb.where = and(pb.where);
+    if (pb.count) pb.count = { where: and(pb.count.where) };
   }
   return pb;
 }

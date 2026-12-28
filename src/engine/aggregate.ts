@@ -51,7 +51,13 @@ async function run(a: AggregateArgs): Promise<AggregateRow[]> {
   }
 
   const limit = a.limit === undefined ? undefined : Math.min(Math.max(1, Math.trunc(a.limit)), MAX_GROUPS);
-  const rows = sql.aggregate(a.req.db, c, { groupBy, fields, orderBy, limit: limit ?? MAX_GROUPS + 1 }, where, pb);
+  const rows = await sql.aggregate(
+    a.req.db,
+    c,
+    { groupBy, fields, orderBy, limit: limit ?? MAX_GROUPS + 1 },
+    where,
+    pb,
+  );
   // Totals with groups missing look right and are wrong: only a caller that set a limit gets a part.
   if (rows.length > MAX_GROUPS) {
     throw badRequest(`The result has more than ${MAX_GROUPS} groups: narrow the filter or send a limit.`);
