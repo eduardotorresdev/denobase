@@ -1,5 +1,6 @@
-import { assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { defineCollection } from "../core/define.ts";
+import { tx } from "../core/db.ts";
 import { ApiError } from "../core/errors.ts";
 import { registerCollections } from "../core/registry.ts";
 import { createStore } from "../store/mod.ts";
@@ -140,4 +141,54 @@ Deno.test("a list relation under cascadeDelete deletes its record only when noth
   assertEquals((await right.get(r.id)).lefts, [y.id]);
   await left.delete(y.id);
   assertEquals(await right.findOne(r.id), undefined);
+});
+
+Deno.test("deleting many records reads each list relation a bounded number of times, not once per record", async () => {
+  const { db, store } = await setup();
+  const tags = store.collection(dr_tags);
+  const ids: string[] = [];
+  for (let i = 0; i < 200; i++) ids.push((await tags.create({ name: `t${i}` })).id);
+  // Counted by execution: the statements are prepared once and cached.
+  let scans = 0;
+  const prepare = db.prepare.bind(db);
+  db.prepare = (sql) => {
+    const statement = prepare(sql);
+    if (!/json_each/.test(sql) || !/dr_posts/.test(sql)) return statement;
+    const all = statement.all.bind(statement);
+    statement.all = ((...args: Parameters<typeof all>) => (scans++, all(...args))) as typeof statement.all;
+    return statement;
+  };
+  await tx(db, async () => {
+    for (const id of ids) await tags.delete(id);
+  });
+  // Two list relations of dr_posts: at most 20 scans and one full read each.
+  assert(scans > 0 && scans <= 2 * 21, `${scans} reads of dr_posts for ${ids.length} deletes`);
+});
+
+Deno.test("past the first deletes of a transaction, a list written or put back since is still seen", async () => {
+  const { db, store, a, b } = await setup();
+  const tags = store.collection(dr_tags), posts = store.collection(dr_posts);
+  const last = await tags.create({ name: "last" });
+  const p = await posts.create({ title: "p", tags: [last.id], main: [b.id] });
+  await tx(db, async () => {
+    for (let i = 0; i < 25; i++) await tags.delete((await tags.create({ name: `n${i}` })).id);
+    // Written after the lists were read: a new row, a changed one, many at once.
+    const q = await posts.create({ title: "q", tags: [a.id], main: [b.id] });
+    await posts.updateMany([{ id: p.id, data: { tags: [last.id, a.id] } }]);
+    await tags.delete(a.id);
+    assertEquals([(await posts.get(q.id)).tags, (await posts.get(p.id)).tags], [[], [last.id]]);
+    await assertRejects(() => tags.delete(b.id), ApiError);
+  });
+  await tx(db, async () => {
+    // The lists are read inside a savepoint that took `last` out of one and is then undone.
+    await assertRejects(() =>
+      tx(db, async () => {
+        await posts.update(p.id, { tags: [] });
+        for (let i = 0; i < 25; i++) await tags.delete((await tags.create({ name: `m${i}` })).id);
+        throw new Error("undo");
+      })
+    );
+    await tags.delete(last.id);
+  });
+  assertEquals((await posts.get(p.id)).tags, []);
 });

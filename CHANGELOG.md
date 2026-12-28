@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.1
+
+- Deleting thousands of records in one transaction no longer reads every list relation once per record: after the first
+  deletes, the ids the lists hold are read once.
+- S3: text files (CSV, XML, ...) are no longer served empty behind a proxy that compresses them, as Cloudflare R2 does
+  (also released as 0.9.3).
+
 ## 0.10.0
 
 Run `migrate create` after updating (new indexes) and, in tests, `test-data` again (the schema fingerprint changed). New
@@ -7,6 +14,8 @@ features are in [docs/beyond-pocketbase.md](./docs/beyond-pocketbase.md).
 
 ### May change what your app does
 
+- **Traces are sampled by default.** `traces.sampleRatio` went from 1 (every trace) to 0.1 (one in ten), and
+  `minDurationMs` from 0 to 1; failed and slow traces are still kept.
 - **Rate limits now apply.** `settings.rateLimits` was stored and ignored; one saved with `enabled: true` starts to
   count. Behind a proxy set `settings.trustedProxy` first, or everyone shares one IP.
 - **Delete treats relations as PocketBase does.** Records pointing at the deleted one lose the reference; a required

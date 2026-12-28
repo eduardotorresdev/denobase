@@ -406,6 +406,7 @@ async function cascade(req: Req, c: CollectionConfig, id: string): Promise<void>
   // A write of its own to those records' hooks, as one made through the store.
   const system = (): Req => ({ ...req, user: null, isSuperuser: false, context: {} });
   for (const { from, field } of relationsTo(c)) {
+    if (isMany(field) && !sql.mayBeListed(req.db, from, field, id)) continue;
     for (const holder of sql.idsHolding(req.db, from, field, id)) {
       if (from.slug === c.slug && holder === id) continue;
       if (insideWrite(`${from.slug}.delete:${holder}`)) {
