@@ -6,7 +6,7 @@ import type { ByIdArgs, FindArgs, ListResult, QueryArgs } from "./args.ts";
 import { validPick } from "./pick.ts";
 import { presentMany } from "./present.ts";
 import { traced } from "../telemetry/instrument/child.ts";
-import { checkRuleFields, compileRead, requestInfo, sortFields } from "./request.ts";
+import { bindParams, checkRuleFields, compileRead, requestInfo, sortFields } from "./request.ts";
 
 const MAX_PER_PAGE = 1000;
 
@@ -25,7 +25,11 @@ export async function listScope(a: FindArgs) {
   // PB's realtime filter resolver never allows hidden fields, not even for superusers.
   const allowHidden = bypass(a.req, a.overrideAccess) && info.context !== "realtime";
   const sort = a.sort ? parsePbSort(a.sort) : undefined;
-  const pb = await compileRead(a.req, c, { filter: a.filter || undefined, sort }, info, allowHidden);
+  // After checkRuleFields, which judges the filter as the caller wrote it.
+  const bound = a.filter && a.params ? bindParams(a.filter, a.params) : undefined;
+  const request = bound ? { ...info, query: { ...info.query, ...bound.query } } : info;
+  const filter = bound?.filter ?? (a.filter || undefined);
+  const pb = await compileRead(a.req, c, { filter, sort }, request, allowHidden);
   return { c, where: andWhere(a.where, accessWhere), pb, info };
 }
 

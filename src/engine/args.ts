@@ -10,6 +10,8 @@ export interface FindArgs {
   where?: Where;
   /** Raw PB filter; compiled by the PB filter compiler and ANDed with where and access. */
   filter?: string;
+  /** Values for the `{:name}` of filter: bound as SQL parameters, never made part of the filter's text. */
+  params?: Record<string, unknown>;
   sort?: string;
   page?: number;
   perPage?: number;
@@ -45,7 +47,7 @@ export interface WriteArgs {
   fields?: string;
 }
 
-export type ByIdArgs = Omit<FindArgs, "where" | "filter" | "sort" | "page" | "perPage" | "requestInfo"> & {
+export type ByIdArgs = Omit<FindArgs, "where" | "filter" | "params" | "sort" | "page" | "perPage" | "requestInfo"> & {
   id: string;
 };
 

@@ -36,8 +36,9 @@ export type AggregateFields = Record<(typeof AGGREGATES)[number], Field[]>;
 /** Totals over the records where and filter pick, one row per distinct value of groupBy (one row in all without it). */
 export interface AggregateQuery<F extends string = string> {
   where?: Where;
-  /** Raw PB filter, ANDed with where. */
+  /** Raw PB filter, ANDed with where; its `{:name}` take their values from params. */
   filter?: string;
+  params?: Record<string, unknown>;
   groupBy?: readonly F[];
   sum?: readonly F[];
   avg?: readonly F[];
