@@ -5,6 +5,7 @@ import { tx } from "../core/db.ts";
 import { getCollection } from "../core/registry.ts";
 import { exists as rowExists } from "../store/sqlite.ts";
 import { formEntries, formToData, JSON_PAYLOAD, required, str, uploadLimit, validate } from "./form.ts";
+import { withDirectUploads } from "./direct_upload.ts";
 import { allFields } from "../engine/fields.ts";
 import { boundaryOf, spoolMultipart } from "../files/spool.ts";
 
@@ -79,7 +80,8 @@ async function run(c: Context<AppEnv>, ctx: Ctx, requests: InternalRequest[]) {
         results.push({ body: null, status: 204 });
         continue;
       }
-      const data = { ...r.body, ...(r.files && formToData(r.files, getCollection(a.collection, ctx.collections))) };
+      const col = getCollection(a.collection, ctx.collections);
+      const data = withDirectUploads(ctx, c.get("user"), col, { ...r.body, ...(r.files && formToData(r.files, col)) });
       const body = a.method === "PATCH"
         ? await ctx.s.update({ ...base, id: a.id, data })
         : await ctx.s.create({ ...base, data });

@@ -1,6 +1,6 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { amzDate, signature } from "./sigv4.ts";
-import { S3Error } from "./client.ts";
+import { S3Client, S3Error } from "./client.ts";
 import { MULTIPART_THRESHOLD, S3Storage } from "./storage.ts";
 import { readAll } from "../storage.ts";
 import { CurrentStorage, storageFromSettings } from "../current.ts";
@@ -241,4 +241,71 @@ Deno.test({
     }
     assertEquals((await Array.fromAsync(st.list(prefix))).length, 0);
   },
+});
+
+Deno.test("presign matches AWS's published presigned GET example", () => {
+  // docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html, "Example: Signature Calculation".
+  const client = new S3Client({
+    enabled: true,
+    bucket: "examplebucket",
+    region: "us-east-1",
+    endpoint: "https://s3.amazonaws.com",
+    accessKey: "AKIAIOSFODNN7EXAMPLE",
+    secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    forcePathStyle: false,
+  });
+  assertEquals(
+    client.presign({ method: "GET", key: "test.txt", expires: 86400 }, "20130524T000000Z"),
+    "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256" +
+      "&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z" +
+      "&X-Amz-Expires=86400&X-Amz-SignedHeaders=host" +
+      "&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404",
+  );
+});
+
+Deno.test("a presigned PUT takes only the signed size and type, and only until it expires", async () => {
+  const s3 = startFakeS3();
+  try {
+    const { client } = new S3Storage(s3.config);
+    const signed = { method: "PUT", key: "t/a b", expires: 60 };
+    const url = client.presign({ ...signed, headers: { "content-type": "text/plain", "content-length": "5" } });
+    const send = async (to: string, body: string, type: string) => {
+      const r = await fetch(to, { method: "PUT", body: text(body), headers: { "content-type": type } });
+      await r.body?.cancel();
+      return r.status;
+    };
+    assertEquals(await send(url, "hello!", "text/plain"), 403);
+    assertEquals(await send(url, "hello", "text/html"), 403);
+    assertEquals(await send(url.replace("a%20b", "other"), "hello", "text/plain"), 403);
+    assertEquals(s3.objects.size, 0);
+    assertEquals(await send(url, "hello", "text/plain"), 200);
+    assertEquals(s3.objects.get("t/a b")?.type, "text/plain");
+    const old = client.presign(signed, amzDate(new Date(Date.now() - 61_000)));
+    assertEquals(await send(old, "hello", "text/plain"), 403);
+  } finally {
+    await s3.close();
+  }
+});
+
+Deno.test("S3Storage: peek reads the first bytes, copy keeps to the version peeked and sets the type", async () => {
+  const s3 = startFakeS3();
+  try {
+    const st = new S3Storage(s3.config);
+    await st.put("t/a b", text("0123456789"), { type: "text/html" });
+    const o = (await st.peek("t/a b", 4))!;
+    assertEquals([new TextDecoder().decode(o.head), o.size], ["0123", 10]);
+    assertEquals(await st.peek("t/none", 4), null);
+    await st.put("t/empty", new Uint8Array(), { type: "" });
+    const empty = (await st.peek("t/empty", 4))!;
+    assertEquals([empty.head.length, empty.size], [0, 0]);
+
+    await st.copy("t/a b", "c/r/ção.txt", { type: "text/plain", etag: o.etag });
+    assertEquals(s3.objects.get("c/r/ção.txt")?.type, "text/plain");
+    assertEquals(s3.objects.get("c/r/ção.txt")?.data, text("0123456789"));
+    await st.put("t/a b", text("replaced!!"), { type: "text/html" });
+    const e = await assertRejects(() => st.copy("t/a b", "c/r/2.txt", { type: "", etag: o.etag }), S3Error);
+    assertEquals([e.status, s3.objects.has("c/r/2.txt")], [412, false]);
+  } finally {
+    await s3.close();
+  }
 });

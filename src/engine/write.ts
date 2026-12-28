@@ -1,3 +1,4 @@
+import { DirectUpload } from "../files/direct.ts";
 import { thumbsDir, thumbsFor } from "../files/thumbs.ts";
 import { type ChangedItem, type CollectionConfig, type Doc, LOCKED, type Req } from "../core/types.ts";
 import { badRequest, notFound } from "../core/errors.ts";
@@ -278,6 +279,14 @@ async function storeFiles(req: Req, c: CollectionConfig, id: string, files: File
     const key = dir + u.name;
     // Listed before the put: a put that fails midway may still have left an object behind.
     uploaded.push(key);
+    // Direct upload hook (src/files/direct.ts): the bytes are in the bucket already, so they are copied there. The
+    // temporary object goes only after commit: a write that fails may be sent again with the same ticket.
+    if (u.file instanceof DirectUpload) {
+      const { file } = u;
+      await file.storeAs(storage, key, u.type);
+      afterCommit(req.db, () => file.discard());
+      continue;
+    }
     await storage.put(key, u.file.stream(), { type: u.type });
   }
   if (files.removed.length) {

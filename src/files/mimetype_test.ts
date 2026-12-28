@@ -1,5 +1,5 @@
 import { assert, assertEquals } from "@std/assert";
-import { detectBytes, detectFile, mimeIs, READ_LIMIT } from "./mimetype.ts";
+import { detectBytes, detectFile, mimeIs, mimeNamed, READ_LIMIT } from "./mimetype.ts";
 
 const enc = new TextEncoder();
 const b = (...parts: (string | number[])[]) => {
@@ -98,4 +98,11 @@ Deno.test("detectFile reads only the leading bytes, whatever type the client cla
   const big = new Uint8Array(1 << 20);
   big.set(enc.encode("%PDF-1.4"));
   assertEquals((await detectFile(new File([big], "x.png", { type: "image/png" }))).mime, "application/pdf");
+});
+
+Deno.test("mimeNamed finds a declared type by name or alias; an unknown one is only itself", () => {
+  assert(mimeIs(mimeNamed("application/x-zip-compressed"), "application/zip"));
+  assert(mimeIs(mimeNamed("text/csv; charset=utf-8"), "text/csv"));
+  assert(mimeIs(mimeNamed("application/x-own"), "application/x-own"));
+  assert(!mimeIs(mimeNamed("image/png"), "image/jpeg"));
 });

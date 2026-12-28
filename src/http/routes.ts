@@ -6,6 +6,7 @@ import { badRequest, forbidden, notFound, unauthorized } from "../core/errors.ts
 import { isSameAuth } from "../realtime/mod.ts";
 import { getCollection } from "../core/registry.ts";
 import { readBody, required, str, truthy, validate } from "./form.ts";
+import { withDirectUploads } from "./direct_upload.ts";
 import { authAlert } from "../auth/alert.ts";
 import { realIp } from "./logs.ts";
 import { LEVEL } from "../logs/mod.ts";
@@ -82,6 +83,7 @@ export function recordRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
   const col = (c: Context<AppEnv>) => getCollection(c.req.param("c") ?? "", ctx.collections);
   const slug = (c: Context<AppEnv>) => col(c).slug;
   const req = (c: Context<AppEnv>) => s.makeReq(ctx.store, c.get("user"));
+  const body = async (c: Context<AppEnv>) => withDirectUploads(ctx, c.get("user"), col(c), await readBody(c, col(c)));
 
   app.get(`${BASE}/records`, async (c) => {
     const q = c.req.query();
@@ -102,7 +104,7 @@ export function recordRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     return c.json(await s.findById({ collection: slug(c), req: req(c), id: c.req.param("id"), ...shape(c) }));
   });
   app.post(`${BASE}/records`, async (c) => {
-    const doc = await s.create({ collection: slug(c), req: req(c), data: await readBody(c, col(c)), ...shape(c) });
+    const doc = await s.create({ collection: slug(c), req: req(c), data: await body(c), ...shape(c) });
     return c.json(doc);
   });
   app.patch(`${BASE}/records/:id`, async (c) => {
@@ -110,7 +112,7 @@ export function recordRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
       collection: slug(c),
       req: req(c),
       id: c.req.param("id"),
-      data: await readBody(c, col(c)),
+      data: await body(c),
       ...shape(c),
     });
     return c.json(doc);

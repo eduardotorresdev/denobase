@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { deleteExpiredOtps } from "../auth/otp.ts";
 import { Logs } from "../logs/mod.ts";
+import { cleanDirectUploads } from "../files/direct.ts";
 import { cleanupOAuth } from "../oauth/tables.ts";
 import { cleanupNodes } from "../queue/nodes.ts";
 import type { Queue } from "../queue/queue.ts";
@@ -57,6 +58,9 @@ const JOBS: [id: string, cron: string, task: Task][] = [
       queue: async () => {
         ctx.record({ "queue.removed": await ctx.app.queue.cleanup() });
         cleanupNodes(dbs.aux, Date.now());
+      },
+      uploads: async () => {
+        ctx.record({ "files.uploads.removed": await cleanDirectUploads(ctx.store.storage) });
       },
     })],
 ];

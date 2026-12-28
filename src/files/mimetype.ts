@@ -521,6 +521,20 @@ function walk(nodes: Node[], raw: Uint8Array, limit: number): Node | null {
   return null;
 }
 
+/** The MimeType a declared type names, by its name or an alias, so mimeIs can compare it; itself when unknown. */
+export function mimeNamed(type: string): MimeType {
+  const want = baseOf(type);
+  const find = (nodes: Node[]): Node | undefined => {
+    for (const n of nodes) {
+      if (baseOf(n.mime) === want || n.aliases?.includes(want)) return n;
+      const child = n.children && find(n.children);
+      if (child) return child;
+    }
+  };
+  const n = find(ROOT);
+  return { mime: n?.mime ?? type, extension: n?.ext ?? "", aliases: n?.aliases ?? [] };
+}
+
 /** mimetype.Detect over the first READ_LIMIT bytes. */
 export function detectBytes(bytes: Uint8Array, limit = READ_LIMIT): MimeType {
   const raw = bytes.subarray(0, limit);
