@@ -1,16 +1,18 @@
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { defineCollection } from "../core/define.ts";
 import { ApiError } from "../core/errors.ts";
 import { registerCollections } from "../core/registry.ts";
 import { createStore } from "../store/mod.ts";
 import { dbWith } from "../testing/mod.ts";
+import { uniqueAsPb } from "./unique.ts";
 
 const un_items = defineCollection({
   slug: "un_items",
   fields: [{ name: "a", type: "text" }, { name: "b", type: "text" }, { name: "c", type: "text" }],
   indexes: [{ fields: ["a", "b"], unique: true }],
 });
-registerCollections(un_items);
+const un_users = defineCollection({ slug: "un_users", auth: true, fields: [] });
+registerCollections(un_items, un_users);
 
 const taken = { code: "validation_not_unique", message: "Value must be unique." };
 
@@ -37,4 +39,16 @@ Deno.test("a unique index over several fields names each of them, on create and 
   const update = await assertRejects(() => items.update(other.id, { b: "1" }), ApiError);
   assertEquals([update.status, update.message, update.data], [400, "Failed to update record.", { a: taken, b: taken }]);
   assertEquals(await items.count(), 2);
+});
+
+Deno.test("the email index of an auth collection, told by SQLite by its name, still names the field", async () => {
+  const db = await dbWith([un_users]);
+  const insert = (id: string) =>
+    db.prepare(
+      `INSERT INTO un_users (id, email, passwordHash, tokenKey, created, updated) VALUES (?, 'a@x.io', '', ?, '', '')`,
+    )
+      .run(id, id);
+  insert("a");
+  const e = assertThrows(() => uniqueAsPb(un_users, "create", () => insert("b")), ApiError);
+  assertEquals([e.status, e.data], [400, { email: taken }]);
 });

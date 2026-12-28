@@ -76,7 +76,7 @@ async function run(c: Context<AppEnv>, ctx: Ctx, requests: InternalRequest[], li
       const col = getCollection(a.collection, ctx.collections);
       if (!col.view) limits.checkCollection(c, col, r.method.toUpperCase(), r.url.split("?")[0], [ACTION[a.method]]);
       const base = {
-        collection: getCollection(a.collection, ctx.collections).slug,
+        collection: col.slug,
         req: ctx.s.makeReq(ctx.store, c.get("user")),
         expand: a.query.get("expand") || undefined,
         fields: a.query.get("fields") || undefined,
@@ -86,7 +86,6 @@ async function run(c: Context<AppEnv>, ctx: Ctx, requests: InternalRequest[], li
         results.push({ body: null, status: 204 });
         continue;
       }
-      const col = getCollection(a.collection, ctx.collections);
       const data = withDirectUploads(ctx, c.get("user"), col, { ...r.body, ...(r.files && formToData(r.files, col)) });
       const body = a.method === "PATCH"
         ? await ctx.s.update({ ...base, id: a.id, data })
