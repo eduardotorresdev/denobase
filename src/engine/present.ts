@@ -10,48 +10,44 @@ import { find, findById, findByIds } from "./read.ts";
 /** What every read and write takes about the record it gives back. */
 export type PresentArgs = Pick<FindArgs, "req" | "overrideAccess" | "showHidden" | "expand" | "fields">;
 
-/**
- * Read pipeline: beforeRead, field afterRead (fills virtuals), afterRead, then field read access and hidden strip.
- * raw is never mutated. With no hooks and no field read access (the common case) nothing is copied until the one
- * sorted output object is built; hidden and email strips skip keys instead of deleting them.
- */
-export async function present(
-  c: CollectionConfig,
-  raw: Doc,
-  opts: PresentArgs,
-  memo?: ExpandMemo,
-): Promise<Doc> {
-  const { req } = opts;
-  const fields = allFields(c);
+/** One record through the read pipeline. */
+export async function present(c: CollectionConfig, raw: Doc, opts: PresentArgs): Promise<Doc> {
+  return finish(c, await readHooks(opts.req, c, raw), opts);
+}
+
+/** beforeRead, field afterRead (fills virtuals), afterRead. raw is never mutated: without hooks it is the answer. */
+async function readHooks(req: Req, c: CollectionConfig, raw: Doc): Promise<Doc> {
   const before = c.hooks?.beforeRead;
   const after = c.hooks?.afterRead;
-  const checkAccess = !bypass(req, opts.overrideAccess);
-  let slow = !!before?.length || !!after?.length;
-  for (let i = 0; !slow && i < fields.length; i++) {
-    const f = fields[i];
-    slow = !!f.hooks?.afterRead?.length || (checkAccess && !!f.access?.read);
+  const fields = allFields(c);
+  if (
+    !before?.length && !after?.length && !fields.some((f) => f.hooks?.afterRead?.length)
+  ) return raw;
+  let doc: Doc = { ...raw };
+  for (const h of before ?? []) doc = (await h({ req, collection: c, doc })) ?? doc;
+  for (const f of fields) {
+    for (const h of f.hooks?.afterRead ?? []) {
+      doc[f.name] = await h({ req, value: doc[f.name], data: doc, originalDoc: raw, operation: "read" });
+    }
   }
-  let doc: Doc = raw;
+  for (const h of after ?? []) doc = (await h({ req, collection: c, doc })) ?? doc;
+  return doc;
+}
+
+/** Field read access and hidden/email strip on the docs the hooks left, then the one sorted output object. */
+async function finish(c: CollectionConfig, doc: Doc, opts: PresentArgs, memo?: ExpandMemo): Promise<Doc> {
+  const { req } = opts;
+  const checkAccess = !bypass(req, opts.overrideAccess);
   let dropped: string[] | undefined;
-  if (slow) {
-    // Hooks and field access see (and may change) a working copy that loses each stripped field as it goes.
-    doc = { ...raw };
-    for (const h of before ?? []) doc = (await h({ req, collection: c, doc })) ?? doc;
-    for (const f of fields) {
-      for (const h of f.hooks?.afterRead ?? []) {
-        doc[f.name] = await h({ req, value: doc[f.name], data: doc, originalDoc: raw, operation: "read" });
-      }
-    }
-    for (const h of after ?? []) doc = (await h({ req, collection: c, doc })) ?? doc;
-    for (const f of fields) {
-      if (isHidden(req, f) && !opts.showHidden) delete doc[f.name];
-      else if (f.access?.read && checkAccess) {
-        const ok = await f.access.read({ req, user: req.user, id: doc.id, doc });
-        if (!ok) delete doc[f.name];
-      }
-    }
-  } else if (!opts.showHidden) {
-    for (const f of fields) if (isHidden(req, f)) (dropped ??= []).push(f.name);
+  const seen = checkAccess && allFields(c).some((f) => f.access?.read) ? { ...doc } : doc;
+  for (const f of allFields(c)) {
+    const gone = isHidden(req, f) && !opts.showHidden
+      ? true
+      : f.access?.read && checkAccess && !(await f.access.read({ req, user: req.user, id: seen.id, doc: seen }));
+    if (!gone) continue;
+    (dropped ??= []).push(f.name);
+    // The next field's rule does not see a field already stripped.
+    if (seen !== doc) delete seen[f.name];
   }
   if (c.auth && !opts.showHidden) {
     const visibility = dropped?.includes("emailVisibility") ? undefined : doc.emailVisibility;
@@ -83,7 +79,7 @@ export async function presentMany(c: CollectionConfig, raws: readonly Doc[], opt
     for (const id of ids) memo.set(`${f.relationTo}|${id}|${expand}`, Promise.resolve(found.get(id as string) ?? null));
   }
   const out: Doc[] = [];
-  for (const raw of raws) out.push(await present(c, raw, opts, memo));
+  for (const raw of raws) out.push(await finish(c, await readHooks(req, c, raw), opts, memo));
   return out;
 }
 

@@ -138,10 +138,17 @@ export interface ChangeManyArgs {
   items: readonly ChangedItem[];
 }
 
+export type AfterChangeHook = (a: HookArgs & { doc: Doc }) => Doc | void | Promise<Doc | void>;
+/** An afterChange hook for some fields: runs on create, and on an update that changed the stored value of one. */
+export interface FieldsChangedHook {
+  fields: readonly string[];
+  run: AfterChangeHook;
+}
+
 export type Hooks = {
   beforeValidate?: ((a: HookArgs) => Record<string, unknown> | void | Promise<Record<string, unknown> | void>)[];
   beforeChange?: ((a: HookArgs) => Record<string, unknown> | void | Promise<Record<string, unknown> | void>)[];
-  afterChange?: ((a: HookArgs & { doc: Doc }) => Doc | void | Promise<Doc | void>)[];
+  afterChange?: (AfterChangeHook | FieldsChangedHook)[];
   /**
    * After every create or update, once per write call with the records it wrote: one item for create and update, all
    * of them for updateMany. It cannot replace the records. A collection whose only after-write work is here (no
@@ -150,7 +157,8 @@ export type Hooks = {
   afterChangeMany?: ((a: ChangeManyArgs) => void | Promise<void>)[];
   beforeRead?: ((a: { req: Req; collection: CollectionConfig; doc: Doc }) => Doc | void | Promise<Doc | void>)[];
   afterRead?: ((a: { req: Req; collection: CollectionConfig; doc: Doc }) => Doc | void | Promise<Doc | void>)[];
-  beforeDelete?: ((a: { req: Req; collection: CollectionConfig; id: string }) => void | Promise<void>)[];
+  /** doc is the record as the delete read it, before any of these hooks ran. */
+  beforeDelete?: ((a: { req: Req; collection: CollectionConfig; id: string; doc: Doc }) => void | Promise<void>)[];
   afterDelete?: ((a: { req: Req; collection: CollectionConfig; id: string; doc: Doc }) => void | Promise<void>)[];
 };
 

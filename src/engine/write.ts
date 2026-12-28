@@ -11,7 +11,7 @@ import { type FileChanges, fileNames, prepareFiles, recordDir } from "./files.ts
 import { applyModifiers } from "./modifiers.ts";
 import { access, bypass, canManage, coll, guarded, locked, writable } from "./access.ts";
 import type { WriteArgs } from "./args.ts";
-import { runCollHooks, runFieldHooks, traceHook } from "./hooks.ts";
+import { guardLoop, runAfterChange, runCollHooks, runFieldHooks, traceHook } from "./hooks.ts";
 import { traced } from "../telemetry/instrument/child.ts";
 import { checkDb, forgetFoundRelations, known, recordId, withDefaults } from "./input.ts";
 import { present } from "./present.ts";
@@ -25,7 +25,12 @@ function traceRecord<T>(op: string, collection: string, id: string | undefined, 
 
 /** Runs beforeValidate -> validate -> beforeChange -> insert -> afterChange inside one tx. */
 export function create(a: WriteArgs): Promise<Doc> {
-  return traceRecord("create", a.collection, undefined, () => createRecord(a));
+  return traceRecord(
+    "create",
+    a.collection,
+    undefined,
+    () => guardLoop(`${a.collection}.create`, false, () => createRecord(a)),
+  );
 }
 
 async function createRecord(a: WriteArgs): Promise<Doc> {
@@ -51,7 +56,8 @@ async function createRecord(a: WriteArgs): Promise<Doc> {
 
 /** PATCH semantics: only sent keys change; validation runs on the merged record. */
 export function update(a: WriteArgs & { id: string }): Promise<Doc> {
-  return traceRecord("update", a.collection, a.id, () => updateRecord(a));
+  const run = () => guardLoop(`${a.collection}.update:${a.id}`, true, () => updateRecord(a));
+  return traceRecord("update", a.collection, a.id, run);
 }
 
 async function updateRecord(a: WriteArgs & { id: string }): Promise<Doc> {
@@ -106,10 +112,7 @@ async function save(
   // PB's FileField uploads before the row is written and deletes the new files if the save or commit fails.
   await storeFiles(req, c, id, files);
   let doc = originalDoc ? sql.update(req.db, c, id, data)! : sql.insert(req.db, c, id, data);
-  const after = c.hooks?.afterChange ?? [];
-  await traceHook(c, "afterChange", after.length, async () => {
-    for (const h of after) doc = (await h({ req, collection: c, operation, data, originalDoc, doc })) ?? doc;
-  });
+  doc = await runAfterChange(c, { req, collection: c, operation, data, originalDoc, doc });
   await afterChangeMany(req, c, operation, [{ data, originalDoc, doc }]);
   notifyChanged({ db: req.db, collection: c, id, action: operation });
   return doc;
@@ -212,7 +215,8 @@ export function updateMany(
 }
 
 export function remove(a: Omit<WriteArgs, "data"> & { id: string }): Promise<void> {
-  return traceRecord("delete", a.collection, a.id, () => removeRecord(a));
+  const run = () => guardLoop(`${a.collection}.delete:${a.id}`, true, () => removeRecord(a));
+  return traceRecord("delete", a.collection, a.id, run);
 }
 
 async function removeRecord(a: Omit<WriteArgs, "data"> & { id: string }): Promise<void> {
@@ -223,7 +227,7 @@ async function removeRecord(a: Omit<WriteArgs, "data"> & { id: string }): Promis
     const doc = await guarded(req, c, "delete", a.id, a.overrideAccess);
     const before = c.hooks?.beforeDelete ?? [];
     await traceHook(c, "beforeDelete", before.length, async () => {
-      for (const h of before) await h({ req, collection: c, id: a.id });
+      for (const h of before) await h({ req, collection: c, id: a.id, doc });
     });
     await notifyDeleting({ db: req.db, collection: c, id: a.id, action: "delete" });
     sql.remove(req.db, c, a.id);
