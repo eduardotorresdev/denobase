@@ -38,6 +38,9 @@ const LOGS: CollectionConfig = {
   ],
 };
 
+/** What counts as a failure in hourly(): the filter of the Logs page's "Errors only". */
+const LOG_ERRORS = "level>=8||data.status>=400";
+
 const MAX_MESSAGE = 8000;
 const DEFAULT_MAX_DATA = 16 << 10;
 /** PB's batch handler: entries are written together, this many or this late at most. */
@@ -114,10 +117,23 @@ export class Logs {
     const pb = compileOver(LOGS, filter);
     const where = pb.where ? `WHERE ${pb.where}` : "";
     const rows = this.db.prepare(
-      `SELECT COUNT("_logs"."id") AS total, strftime('%Y-%m-%d %H:00:00', "_logs"."created") AS date
+      `SELECT COUNT(*) AS total, strftime('%Y-%m-%d %H:00:00', "_logs"."created") AS date
        FROM "_logs" ${pb.joins.join(" ")} ${where} GROUP BY date ORDER BY date`,
     ).all(...pb.joinParams, ...pb.params) as { total: number; date: string }[];
     return rows.map((r) => ({ date: `${r.date}.000Z`, total: Number(r.total) }));
+  }
+
+  /** stats() with each hour's failures beside its total (LOG_ERRORS), in one pass over the logs. */
+  hourly(filter?: string): { date: string; total: number; errors: number }[] {
+    this.flush();
+    const pb = compileOver(LOGS, filter), failed = compileOver(LOGS, LOG_ERRORS);
+    const where = pb.where ? `WHERE ${pb.where}` : "";
+    const rows = this.db.prepare(
+      `SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE ${failed.where}) AS errors,
+         strftime('%Y-%m-%d %H:00:00', "_logs"."created") AS date
+       FROM "_logs" ${pb.joins.join(" ")} ${where} GROUP BY date ORDER BY date`,
+    ).all(...failed.params, ...pb.joinParams, ...pb.params) as { total: number; errors: number; date: string }[];
+    return rows.map((r) => ({ date: `${r.date}.000Z`, total: Number(r.total), errors: Number(r.errors) }));
   }
 
   truncate(): void {

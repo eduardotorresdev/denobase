@@ -96,6 +96,8 @@ export function logsRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     return c.body(null, 204);
   });
   app.get("/api/logs/stats", (c) => c.json(ctx.logs.stats(c.req.query("filter"))));
+  // Ours: PB's stats has no errors, and asking it twice reads every log twice.
+  app.get("/api/logs/stats/hourly", (c) => c.json(ctx.logs.hourly(c.req.query("filter"))));
   app.get("/api/logs/:id", (c) => {
     const log = ctx.logs.get(c.req.param("id"));
     if (!log) throw notFound();
