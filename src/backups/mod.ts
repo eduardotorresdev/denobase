@@ -9,6 +9,7 @@ import { type BlobInfo, type BlobObject, type BlobRange, type BlobStore, FsStora
 import type { S3Config } from "../settings/model.ts";
 import { swapDataDir, TRASH_DIR } from "./restore.ts";
 import { openDb } from "../core/db.ts";
+import { pauseReader, resumeReader } from "../sql/reader.ts";
 import { sweepRestored } from "../queue/table.ts";
 import { withMarker } from "../queue/restore_marker.ts";
 import type { JobCtx } from "../queue/types.ts";
@@ -157,7 +158,14 @@ export class Backups {
       } finally {
         await Deno.remove(zip).catch(() => {});
       }
-      await swapDataDir(this.dataDir, extracted, id);
+      // The reader thread lets go of the old files, and opens none of the new ones: the process restarts on them.
+      await pauseReader(this.db);
+      try {
+        await swapDataDir(this.dataDir, extracted, id);
+      } catch (e) {
+        resumeReader(this.db);
+        throw e;
+      }
     });
     this.onRestored();
   }

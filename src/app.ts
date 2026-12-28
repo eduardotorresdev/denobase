@@ -31,6 +31,7 @@ import { runningJob } from "./queue/context.ts";
 import { ensureJobsTable } from "./queue/table.ts";
 import { ensureNodeTables } from "./queue/nodes.ts";
 import { onExternalCommit, syncExternalCommits } from "./core/coherence.ts";
+import { Reader } from "./sql/reader.ts";
 import { shareRecordEvents } from "./engine/bus.ts";
 import { dbPath } from "./workers/mod.ts";
 import type { Mcp, McpOptions } from "./mcp/types.ts";
@@ -170,6 +171,9 @@ export function createApp(opts: AppOptions): App {
   const requests = new RequestStats(logs.db);
   const tracer = new Tracer(traces, () => settings.traces, opts.role === "serve" ? TRACES_EVERY_MS : 0);
   const role: AppRole = opts.role ?? "app";
+  // Heavy reads leave the thread that serves requests; the other roles serve none.
+  const reader = new Reader();
+  if (role === "serve" || role === "app") { for (const d of [db, logs.db]) reader.attach(d); }
   ensureJobsTable(db);
   ensureNodeTables(logs.db);
   ensureServiceTables(logs.db);
@@ -252,6 +256,7 @@ export function createApp(opts: AppOptions): App {
       }
       // Roots still open (requests and jobs in flight) get DRAIN_MS to finish; what stays open after that is lost.
       await tracer.drain();
+      await reader.close();
       requests.flush();
       logs.flush();
     })();

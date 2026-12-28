@@ -8,6 +8,11 @@ import { nowStamp } from "../core/time.ts";
 import type { Query } from "./query.ts";
 import { prepared } from "../core/db.ts";
 import { traceQuery } from "../telemetry/instrument/store.ts";
+import { traced, traceSettings } from "../telemetry/instrument/child.ts";
+import { currentSpan } from "../telemetry/context.ts";
+import { SpanKind } from "../telemetry/span.ts";
+import { normalizeSql } from "../telemetry/sql.ts";
+import { readAway } from "../sql/reader.ts";
 
 /**
  * The SQLite side of the store: Query AST in, decoded rows out. No hooks, access or validation here; the engine
@@ -36,6 +41,38 @@ type Row = Record<string, unknown>;
 /** Runs sql, kept prepared, under a query span named after its verb (SELECT, INSERT, UPDATE and DELETE have 6 letters). */
 function query(db: DatabaseSync, slug: string, sql: string, params: SQLInputValue[]): Row[] {
   return traceQuery(sql.slice(0, 6), slug, sql, () => prepared(db, sql).all(...params)) as Row[];
+}
+
+/** A value at once, or a promise of it when the reader thread runs the statement: awaited only then. */
+export type Now<T> = T | Promise<T>;
+
+/** query() for a page or a count, whose statement may be heavy enough for the reader thread (src/sql/reader.ts). */
+function read(db: DatabaseSync, c: CollectionConfig, s: Statement): Now<Row[]> {
+  const rows = readAway(db, s.sql, s.params, s.stopsAt);
+  if (!rows) return query(db, c.slug, s.sql, s.params);
+  const parent = currentSpan(), t0 = performance.now();
+  return traced("db.query", {
+    kind: SpanKind.client,
+    attributes: {
+      "db.system.name": "sqlite",
+      "db.operation.name": "SELECT",
+      "db.collection.name": c.slug,
+      "db.query.reader": true,
+    },
+  }, async (span) => {
+    if (span && traceSettings()?.recordDbText) span.setAttribute("db.query.text", normalizeSql(s.sql));
+    const out = await rows;
+    span?.setAttribute("db.response.returned_rows", out.length);
+    parent?.increment("db.statements", 1).increment("db.statements_ms", performance.now() - t0);
+    return out;
+  });
+}
+
+interface Statement {
+  sql: string;
+  params: SQLInputValue[];
+  /** The rows it reads at most, when only its LIMIT decides (no condition, nothing to join or dedupe). */
+  stopsAt?: number;
 }
 
 type RowDecoder = (row: Row) => Doc;
@@ -74,6 +111,8 @@ function body(
   sql: string;
   params: SQLInputValue[];
   distinct: boolean;
+  /** The whole table, as it is. */
+  plain: boolean;
 } {
   const f = fragment(db, c, where);
   const joins = [...new Set([...(pb?.joins ?? []), ...f.joins])].join(" ");
@@ -84,12 +123,12 @@ function body(
     // DISTINCT makes SQLite read and compare every matching row before LIMIT: only for a join that can repeat one (or
     // over a view, whose own rows may repeat).
     distinct: !!f.fansOut || !!pb?.fansOut || (!!c.view && joins.length > 0),
+    plain: !cond && !joins && !c.view,
     params: [...(pb?.joinParams ?? []), ...f.params, ...(pb?.params ?? [])],
   };
 }
 
-/** Rows matching the query. pb carries a compiled PB filter and/or sort (its ORDER BY replaces q.orderBy). */
-export function findMany(db: DatabaseSync, c: CollectionConfig, q: Query = {}, pb?: CompiledQuery): Doc[] {
+function selectMany(db: DatabaseSync, c: CollectionConfig, q: Query, pb?: CompiledQuery): Statement {
   const t = table(c);
   const b = body(db, c, q.where, pb);
   const order = pb?.orderBy || deps.orderByToSql(c, q.orderBy);
@@ -108,11 +147,27 @@ export function findMany(db: DatabaseSync, c: CollectionConfig, q: Query = {}, p
     ? [q.offset]
     : [];
   const sql = `SELECT ${b.distinct ? "DISTINCT " : ""}${t}.* ${b.sql} ${order}${page}`;
-  const rows = query(db, c.slug, sql, [...b.params, ...pageParams]);
+  const stopsAt = b.plain && q.limit !== undefined ? q.limit + (q.offset ?? 0) : undefined;
+  return { sql, params: [...b.params, ...pageParams], stopsAt };
+}
+
+function docs(c: CollectionConfig, rows: Row[]): Doc[] {
   const dec = rowDecoder(c);
   const out = new Array<Doc>(rows.length);
   for (let i = 0; i < rows.length; i++) out[i] = dec(rows[i]);
   return out;
+}
+
+/** Rows matching the query. pb carries a compiled PB filter and/or sort (its ORDER BY replaces q.orderBy). */
+export function findMany(db: DatabaseSync, c: CollectionConfig, q: Query = {}, pb?: CompiledQuery): Doc[] {
+  const s = selectMany(db, c, q, pb);
+  return docs(c, query(db, c.slug, s.sql, s.params));
+}
+
+/** findMany for a caller that can wait: a heavy one runs on the reader thread. */
+export function readMany(db: DatabaseSync, c: CollectionConfig, q: Query = {}, pb?: CompiledQuery): Now<Doc[]> {
+  const rows = read(db, c, selectMany(db, c, q, pb));
+  return rows instanceof Promise ? rows.then((r) => docs(c, r)) : docs(c, rows);
 }
 
 /** PB's cap on the records one back-relation expand brings. */
@@ -161,13 +216,24 @@ function forCount(pb: CompiledQuery | undefined, where?: Where): CompiledQuery |
     : { ...pb, where: pb.count.where };
 }
 
-export function count(db: DatabaseSync, c: CollectionConfig, where?: Where, pb?: CompiledQuery): number {
+function selectCount(db: DatabaseSync, c: CollectionConfig, where?: Where, pb?: CompiledQuery): Statement {
   const b = body(db, c, where, forCount(pb, where));
   // A view may repeat an id (a SELECT the database cannot hold to a key): the total counts ids, as PB's
   // COUNT(DISTINCT id), while the page lists every row it selects.
   const n = b.distinct || (c.view && !uniqueId(c)) ? `COUNT(DISTINCT ${table(c)}."id")` : "COUNT(*)";
-  const sql = `SELECT ${n} AS n ${b.sql}`;
-  return Number(query(db, c.slug, sql, b.params)[0].n);
+  // Counting a whole table steps through an index's pages, not its rows: always light.
+  return { sql: `SELECT ${n} AS n ${b.sql}`, params: b.params, stopsAt: b.plain ? 0 : undefined };
+}
+
+export function count(db: DatabaseSync, c: CollectionConfig, where?: Where, pb?: CompiledQuery): number {
+  const s = selectCount(db, c, where, pb);
+  return Number(query(db, c.slug, s.sql, s.params)[0].n);
+}
+
+/** count for a caller that can wait: a heavy one runs on the reader thread. */
+export function readCount(db: DatabaseSync, c: CollectionConfig, where?: Where, pb?: CompiledQuery): Now<number> {
+  const rows = read(db, c, selectCount(db, c, where, pb));
+  return rows instanceof Promise ? rows.then((r) => Number(r[0].n)) : Number(rows[0].n);
 }
 
 /** One row by id, optionally constrained by an access Where (null when filtered out or missing). */
