@@ -9,10 +9,17 @@ import type { Services } from "../http/services.ts";
 import { onRecordEvent, type RecordEvent } from "../engine/events.ts";
 import { collectionId } from "../core/registry.ts";
 import type { Store } from "../store/mod.ts";
+import { changeData, type RecordChange, Waiting } from "./waiting.ts";
 
 /** PB realtime: 5 min without a message closes the stream; 30 min caps any connection. */
 export const IDLE_TIMEOUT_MS = 5 * 60_000;
 export const MAX_TIMEOUT_MS = 30 * 60_000;
+/** Bytes sent ahead of a client's reading, every event as it came; past them it is behind and events wait, merged. */
+const AHEAD_BYTES = 256 * 1024;
+/** How long a client may stay above the waiting limit: a big transaction takes one that reads well there too. */
+const OVER_MS = 1_000;
+/** How long an event waits for the ones before it: a hook that never ends must not hold the rest for good. */
+const ORDER_WAIT_MS = 1_000;
 
 /** PB tools/subscriptions SubscriptionOptions, parsed from a subscription's ?options= JSON. */
 export interface SubscriptionOptions {
@@ -30,7 +37,8 @@ export interface Client {
   subscriptions: Map<string, SubscriptionOptions>;
   /** Per-client values a subscribe hook keeps for the disconnect hook (PB client.Set/Get). */
   data: Map<string, unknown>;
-  send(name: string, data: string): void;
+  /** change is set for a record's message: while the client is behind, only the newest one per record waits. */
+  send(name: string, data: string, change?: RecordChange): void;
   close(): void;
 }
 
@@ -111,6 +119,16 @@ function frame(clientId: string, name: string, data: string): Uint8Array {
   return encoder.encode(`id:${clientId}\nevent:${name}\ndata:${data}\n\n`);
 }
 
+/** One message to one client: the subscription it answers and the write it tells. */
+type Message = [Client, string, RecordChange];
+
+/** p, or ms if it takes longer. */
+async function atMost(p: Promise<void>, ms: number): Promise<void> {
+  let timer!: ReturnType<typeof setTimeout>;
+  await Promise.race([p, new Promise<void>((r) => Deno.unrefTimer(timer = setTimeout(r, ms)))]);
+  clearTimeout(timer);
+}
+
 /**
  * The subscriptions broker of one app (one db). Listens to record events only while it has clients, and builds
  * each message through the engine as that client, so read rules, afterRead hooks, expand and fields match REST.
@@ -134,10 +152,14 @@ export class Realtime {
     let controller!: ReadableStreamDefaultController<Uint8Array>;
     let idle: ReturnType<typeof setTimeout> | undefined;
     let max: ReturnType<typeof setTimeout> | undefined;
+    let over: ReturnType<typeof setTimeout> | undefined;
+    const waiting = new Waiting();
     const close = () => {
       if (!this.clients.has(id)) return;
       clearTimeout(idle);
       clearTimeout(max);
+      clearTimeout(over);
+      waiting.clear();
       this.unregister(id);
       try {
         controller.close();
@@ -154,7 +176,18 @@ export class Realtime {
       auth: null,
       subscriptions: new Map(),
       data: new Map(),
-      send: (name, data) => {
+      send: (name, data, change) => {
+        if (!this.clients.has(id)) return;
+        if (waiting.size || (controller.desiredSize ?? 0) <= 0) {
+          waiting.push(name, data, change);
+          if (waiting.over) {
+            over ??= setTimeout(() => {
+              over = undefined;
+              if (waiting.over) close();
+            }, OVER_MS);
+          }
+          return;
+        }
         try {
           controller.enqueue(frame(id, name, data));
           resetIdle();
@@ -174,8 +207,15 @@ export class Realtime {
         resetIdle();
         max = setTimeout(close, MAX_TIMEOUT_MS);
       },
+      // The client read something: the next waiting message takes the room.
+      pull: (c) => {
+        const next = waiting.shift();
+        if (!next) return;
+        c.enqueue(frame(id, next.name, next.data));
+        resetIdle();
+      },
       cancel: close,
-    });
+    }, new ByteLengthQueuingStrategy({ highWaterMark: AHEAD_BYTES }));
     return new Response(stream, {
       headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store", "X-Accel-Buffering": "no" },
     });
@@ -320,20 +360,38 @@ export class Realtime {
   }
 
   /** Messages for every client subscribed to the record, built now (for a delete, while the row still exists). */
-  private async messages(e: RecordEvent): Promise<[Client, string, string][]> {
+  private async messages(e: RecordEvent): Promise<Message[]> {
     if (e.db !== this.db) return [];
     // PB matches both the collection name and its id, and keeps the bare "name" topic for backward compatibility.
     const prefixes = [e.collection.slug, collectionId(e.collection)].flatMap((
       n,
     ) => [`${n}/${e.id}?`, `${n}/*?`, `${n}?`]);
-    const out: [Client, string, string][] = [];
+    const out: Message[] = [];
     for (const c of this.clients.values()) {
       for (const [sub, opts] of this.matching(c, prefixes)) {
         const record = await this.render(e, c, opts);
-        if (record) out.push([c, sub, JSON.stringify({ record, action: e.action })]);
+        if (record) out.push([c, sub, { id: e.id, action: e.action, record: JSON.stringify(record) }]);
       }
     }
     return out;
+  }
+
+  /** The last event whose messages have not all left yet. */
+  private sending?: Promise<void>;
+
+  /** Sends an event's messages after those of the events before it, however long each takes to build. */
+  private async deliver(building: Message[] | Promise<Message[]>): Promise<void> {
+    const before = this.sending;
+    const sent = Promise.withResolvers<void>();
+    this.sending = sent.promise;
+    try {
+      const msgs = await building;
+      if (before) await atMost(before, ORDER_WAIT_MS);
+      for (const [c, name, change] of msgs) c.send(name, changeData(change), change);
+    } finally {
+      if (this.sending === sent.promise) this.sending = undefined;
+      sent.resolve();
+    }
   }
 
   private async changed(e: RecordEvent): Promise<void> {
@@ -341,18 +399,16 @@ export class Realtime {
     if (e.action === "update" && e.collection.auth) {
       this.dropAuth(e, this.s.credentials(this.db, e.collection.slug, { id: e.id })?.tokenKey);
     }
-    for (const [c, name, data] of await this.messages(e)) c.send(name, data);
+    await this.deliver(this.messages(e));
   }
 
   private async deleting(e: RecordEvent): Promise<(() => void) | void> {
     if (e.db !== this.db) return;
     const msgs = await this.messages(e);
-    return () => this.deleted(e, msgs);
-  }
-
-  private deleted(e: RecordEvent, msgs: [Client, string, string][]): void {
-    if (e.collection.auth) this.dropAuth(e);
-    for (const [c, name, data] of msgs) c.send(name, data);
+    return () => {
+      if (e.collection.auth) this.dropAuth(e);
+      void this.deliver(msgs);
+    };
   }
 
   /**
@@ -362,18 +418,24 @@ export class Realtime {
   private async deletedElsewhere(e: RecordEvent): Promise<void> {
     if (e.db !== this.db || !e.row) return;
     if (!this.clients.size) return;
-    let msgs: [Client, string, string][] = [];
+    // In its place from now on: the same record created again must reach clients after this.
+    await this.deliver(this.messagesOfGone(e, e.row));
+  }
+
+  private async messagesOfGone(e: RecordEvent, row: Record<string, unknown>): Promise<Message[]> {
+    let msgs: Message[] = [];
     try {
       await tx(this.db, async () => {
-        reinsertRow(this.db, e.collection.slug, e.row!);
+        reinsertRow(this.db, e.collection.slug, row);
         msgs = await this.messages(e);
         throw ROLLBACK;
       });
     } catch (err) {
       // A row that cannot come back (its parent went in the same cascade) has no one left to tell.
-      if (err !== ROLLBACK) return;
+      if (err !== ROLLBACK) return [];
     }
-    this.deleted(e, msgs);
+    if (e.collection.auth) this.dropAuth(e);
+    return msgs;
   }
 
   /**

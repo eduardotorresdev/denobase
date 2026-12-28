@@ -6,6 +6,7 @@ import { createApp } from "../app.ts";
 import { MemoryMailer } from "../auth/mailer.ts";
 import { dbWith, tokenFor } from "../testing/mod.ts";
 import { parseSubscription } from "./mod.ts";
+import { MAX_WAITING } from "./waiting.ts";
 import { tx } from "../core/db.ts";
 import { forbidden } from "../core/errors.ts";
 
@@ -24,7 +25,20 @@ const rt_notas = defineCollection({
   // Like a PB rule `dono = @request.auth.id`: each user sees only their notes.
   access: { read: ({ user }) => (user ? { dono: { equals: user.id } } : false) },
 });
-registerCollections(rt_users, rt_notas);
+/** How many times a rt_avisos record went through the read pipeline. */
+let reads = 0;
+const rt_avisos = defineCollection({
+  slug: "rt_avisos",
+  fields: [{ name: "texto", type: "text" }, { name: "lento", type: "checkbox" }],
+  access: { read: () => true },
+  hooks: {
+    afterRead: [async ({ doc }) => {
+      reads++;
+      if (doc.lento) await new Promise((r) => setTimeout(r, 50));
+    }],
+  },
+});
+registerCollections(rt_users, rt_notas, rt_avisos);
 
 interface Sse {
   id: string;
@@ -71,7 +85,7 @@ function sseReader(res: Response) {
 }
 
 async function setup() {
-  const db = await dbWith([rt_users, rt_notas]);
+  const db = await dbWith([rt_users, rt_notas, rt_avisos]);
   const { http: app, store, realtime } = createApp({ db, mailer: new MemoryMailer() });
   const users = store.collection(rt_users);
   const ana = await users.create({ email: "ana@x.io", password: "12345678", passwordConfirm: "12345678" });
@@ -314,4 +328,78 @@ Deno.test("a disconnect hook runs once when the stream closes, with the client's
   }
   assertEquals(closed, ["v"]);
   assertEquals(t.realtime.clients.has(clientId), false);
+});
+
+/** Fills what is sent ahead of a client that does not read, so that everything after it waits. */
+const fall = (t: Awaited<ReturnType<typeof setup>>) =>
+  t.realtime.publish("cheio", "x".repeat(300 * 1024), { access: "everyone" });
+
+Deno.test("an event that is quick to build does not overtake an earlier one", async () => {
+  const t = await setup();
+  const c = await t.connect();
+  await t.call("POST", "/api/realtime", { clientId: c.clientId, subscriptions: ["rt_avisos/*"] });
+  await tx(t.db, async () => {
+    await t.store.collection(rt_avisos).create({ texto: "um", lento: true });
+    await t.store.collection(rt_avisos).create({ texto: "dois" });
+  });
+  const texts = [await c.sse.next(), await c.sse.next()].map((m) => (m!.data as { record: Doc }).record.texto);
+  assertEquals(texts, ["um", "dois"]);
+  await c.sse.cancel();
+});
+
+Deno.test("a client that is behind gets the newest state of each record, and every custom message", async () => {
+  const t = await setup();
+  const c = await t.connect();
+  await t.call("POST", "/api/realtime", { clientId: c.clientId, subscriptions: ["cheio", "painel", "rt_avisos/*"] });
+  await fall(t);
+  const avisos = t.store.collection(rt_avisos);
+  const a = await avisos.create({ texto: "1" });
+  await avisos.update(a.id, { texto: "2" });
+  const last = await avisos.update(a.id, { texto: "3" });
+  for (const n of [1, 1]) await t.realtime.publish("painel", n, { access: "everyone" });
+  // Deliveries are not awaited by the write; let them reach the queue before reading.
+  await new Promise((r) => setTimeout(r, 50));
+  assertEquals((await c.sse.next())!.event, "cheio");
+  assertEquals((await c.sse.next())!.data, { record: last, action: "create" });
+  assertEquals([(await c.sse.next())!.data, (await c.sse.next())!.data], [1, 1]);
+  await avisos.delete(a.id);
+  assertEquals(((await c.sse.next())!.data as { action: string }).action, "delete");
+  await c.sse.cancel();
+});
+
+Deno.test("a client that stays over the limit is disconnected; one that reads through a burst is not", async () => {
+  const t = await setup();
+  const [slow, fast] = [await t.connect(), await t.connect()];
+  for (const c of [slow, fast]) {
+    await t.call("POST", "/api/realtime", { clientId: c.clientId, subscriptions: ["cheio", "painel"] });
+  }
+  await fall(t);
+  for (let i = 0; i <= MAX_WAITING; i++) await t.realtime.publish("painel", i, { access: "everyone" });
+  assertEquals(t.realtime.clients.has(slow.clientId), true);
+  assertEquals((await fast.sse.next())!.event, "cheio");
+  for (let i = 0; i <= MAX_WAITING; i++) assertEquals((await fast.sse.next())!.data, i);
+  for (let i = 0; i < 300 && t.realtime.clients.has(slow.clientId); i++) await new Promise((r) => setTimeout(r, 10));
+  assertEquals([...t.realtime.clients.keys()], [fast.clientId]);
+  await fast.sse.cancel();
+  await slow.sse.cancel();
+});
+
+Deno.test("close() ends a client that is behind at once and drops what waited for it", async () => {
+  const t = await setup();
+  const res = await t.app.request("/api/realtime");
+  const [client] = t.realtime.clients.values();
+  t.realtime.setSubscriptions(client, null, ["cheio", "painel"]);
+  await fall(t);
+  // Over the limit too, so its timer is running: the test's sanitizer sees any that is left.
+  for (let i = 0; i <= MAX_WAITING; i++) await t.realtime.publish("painel", i, { access: "everyone" });
+  t.realtime.close();
+  assertEquals(t.realtime.clients.size, 0);
+  client.send("painel", "tarde");
+  // What had left before (PB_CONNECT and the big one) is all there is to read, then the end.
+  const reader = res.body!.getReader();
+  let chunks = 0;
+  while (!(await reader.read()).done) chunks++;
+  assertEquals(chunks, 2);
+  const later = (await t.app.request("/api/realtime")).body!.getReader();
+  assertEquals((await later.read()).done, true);
 });
