@@ -48,6 +48,10 @@ export function ensureJobsTable(db: DatabaseSync): void {
     CREATE UNIQUE INDEX IF NOT EXISTS _jobs_dedupe ON _jobs (dedupe) WHERE dedupe IS NOT NULL AND status IN ('pending', 'running');
     CREATE UNIQUE INDEX IF NOT EXISTS _jobs_idem ON _jobs (idem) WHERE idem IS NOT NULL;
     CREATE INDEX IF NOT EXISTS _jobs_claim ON _jobs (queue, status, priority, runAt);
+    CREATE INDEX IF NOT EXISTS _jobs_next ON _jobs (queue, isolate, priority DESC, runAt) WHERE status = 'pending';
+    CREATE INDEX IF NOT EXISTS _jobs_due ON _jobs (queue, runAt) WHERE status = 'pending';
+    CREATE INDEX IF NOT EXISTS _jobs_deadline ON _jobs (queue, expiresAt) WHERE status = 'pending' AND expiresAt IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS _jobs_running ON _jobs (queue, leaseUntil) WHERE status = 'running';
     CREATE INDEX IF NOT EXISTS _jobs_schedule ON _jobs (schedule, created) WHERE schedule IS NOT NULL;
     CREATE INDEX IF NOT EXISTS _jobs_finished ON _jobs (status, finished);
     CREATE TABLE IF NOT EXISTS _queue_schedules (
@@ -219,22 +223,62 @@ export interface ClaimFilter {
 const attempt = (a: Omit<JobAttempt, "n">) => JSON.stringify(a);
 
 /**
+ * The job a claim takes next. One branch per status, each on its own partial index: the pending one stops at the first
+ * row of _jobs_next, already in claim order (`+runAt` keeps the planner off _jobs_due, which would read and sort every
+ * due job).
+ */
+function nextJob(f: ClaimFilter, now: number): { sql: string; params: SQLInputValue[] } {
+  const iso = f.queue === "normal" ? ` AND isolate = ${f.isolate ? 1 : 0}` : "";
+  const mine = `queue = ? AND name IN (SELECT value FROM json_each(?))${iso}`;
+  const names = JSON.stringify(f.names);
+  return {
+    sql: `SELECT id FROM (
+            SELECT * FROM (
+              SELECT id, priority, runAt FROM _jobs
+              WHERE ${mine} AND status = 'pending' AND +runAt <= ? AND (expiresAt IS NULL OR expiresAt > ?)
+              ORDER BY priority DESC, runAt LIMIT 1)
+            UNION ALL
+            SELECT id, priority, runAt FROM _jobs WHERE ${mine} AND status = 'running' AND leaseUntil < ? AND cancel = 0)
+          ORDER BY priority DESC, runAt LIMIT 1`,
+    params: [f.queue, names, now, now, f.queue, names, now],
+  };
+}
+
+/**
+ * Whether the queue holds anything a claim could take or its sweep could end, whoever can run it: three index seeks
+ * and no write lock, so an idle poll costs nothing and jobs scheduled for later are never read.
+ */
+function stirring(db: DatabaseSync, queue: QueueName, now: number): boolean {
+  const r = prepared(
+    db,
+    `SELECT EXISTS (SELECT 1 FROM _jobs WHERE queue = ? AND status = 'pending' AND runAt <= ?)
+       OR EXISTS (SELECT 1 FROM _jobs WHERE queue = ? AND status = 'pending' AND expiresAt IS NOT NULL AND expiresAt <= ?)
+       OR EXISTS (SELECT 1 FROM _jobs WHERE queue = ? AND status = 'running' AND leaseUntil < ?) AS yes`,
+  ).get(queue, now, queue, now, queue, now) as { yes: number };
+  return r.yes === 1;
+}
+
+/** Whether a claim with this filter would find a job now (the supervisor brings its executor up for it). */
+export function claimable(db: DatabaseSync, f: ClaimFilter, now: number): boolean {
+  if (!f.names.length || !stirring(db, f.queue, now)) return false;
+  const { sql, params } = nextJob(f, now);
+  return prepared(db, sql).get(...params) !== undefined;
+}
+
+/**
  * Makes terminal what can no longer be claimed, then takes the most urgent claimable job (or one whose lease
  * lapsed) under a fresh lease token. Runs in one BEGIN IMMEDIATE: SQLite serializes writers, so two nodes never take
  * the same job. Returns null when there is nothing to take.
  */
 export function claimJob(db: DatabaseSync, f: ClaimFilter, node: string, now: number): JobRow | null {
-  return f.names.length ? txSync(db, () => claimLocked(db, f, node, now)) : null;
+  return f.names.length && stirring(db, f.queue, now) ? txSync(db, () => claimLocked(db, f, node, now)) : null;
 }
 
 /** claimJob's body, for a caller already inside a transaction (inline runs go through tx()). */
 export function claimLocked(db: DatabaseSync, f: ClaimFilter, node: string, now: number): JobRow | null {
   if (!f.names.length) return null;
-  const names = JSON.stringify(f.names);
   sweep(db, f.queue, now, f.deaths);
-  const iso = f.queue === "normal" ? ` AND isolate = ${f.isolate ? 1 : 0}` : "";
-  const mine = `queue = ? AND name IN (SELECT value FROM json_each(?))${iso}`;
-  // One branch per status: an OR across them lets _jobs_claim seek by queue only, reading every finished job.
+  const { sql, params } = nextJob(f, now);
   return rowOf(
     prepared(
       db,
@@ -245,14 +289,9 @@ export function claimLocked(db: DatabaseSync, f: ClaimFilter, node: string, now:
            'n', attempts, 'node', COALESCE(node, ''), 'start', COALESCE(started, 0), 'end', leaseUntil,
            'ok', json('false'), 'error', 'Its lease lapsed (the node stopped answering).', 'code', 'lease_expired'))
            ELSE history END
-       WHERE id = (SELECT id FROM (
-                     SELECT id, priority, runAt FROM _jobs
-                     WHERE ${mine} AND status = 'pending' AND runAt <= ? AND (expiresAt IS NULL OR expiresAt > ?)
-                     UNION ALL
-                     SELECT id, priority, runAt FROM _jobs WHERE ${mine} AND status = 'running' AND leaseUntil < ? AND cancel = 0)
-                   ORDER BY priority DESC, runAt LIMIT 1)
+       WHERE id = (${sql})
        RETURNING *`,
-    ).get(crypto.randomUUID(), node, now, now, now, f.queue, names, now, now, f.queue, names, now),
+    ).get(crypto.randomUUID(), node, now, now, now, ...params),
   );
 }
 
@@ -612,19 +651,20 @@ export function goodSlot(db: DatabaseSync, schedule: string): number | null {
 
 /** The numbers of /api/queue/health, per queue. */
 export function queueStats(db: DatabaseSync, now: number) {
-  const count = (cond: string, as: string) => `COALESCE(SUM(${cond}), 0) AS ${as}`;
+  // Live jobs from their own indexes, finished ones only of the last hour (`+queue` keeps the planner on the finish
+  // time): the rest of the table is never read, however long the retention is.
   const stats = db.prepare(
-    `SELECT ${count("status = 'pending'", "pending")},
-       ${count("status = 'pending' AND runAt <= :now", "due")},
-       ${count("status = 'pending' AND runAt > :now", "scheduled")},
-       ${count("status = 'running'", "running")},
-       :now - MIN(CASE WHEN status = 'pending' AND runAt <= :now THEN runAt END) AS oldestPendingMs,
-       ${count("status = 'running' AND leaseUntil < :now", "expiredLeases")},
-       ${count("status = 'done' AND finished >= :now - 300000", "done5m")},
-       ${count("status = 'failed' AND finished >= :now - 300000", "failed5m")},
-       ${count("status = 'done' AND finished >= :now - 3600000", "done1h")},
-       ${count("status = 'failed' AND finished >= :now - 3600000", "failed1h")}
-     FROM _jobs WHERE queue = :queue`,
+    `SELECT pending, due, scheduled, running, oldestPendingMs, expiredLeases, done5m, failed5m, done1h, failed1h FROM
+     (SELECT COUNT(*) AS pending, COUNT(*) FILTER (WHERE runAt <= :now) AS due,
+        COUNT(*) FILTER (WHERE runAt > :now) AS scheduled,
+        :now - MIN(runAt) FILTER (WHERE runAt <= :now) AS oldestPendingMs
+      FROM _jobs WHERE queue = :queue AND status = 'pending'),
+     (SELECT COUNT(*) AS running, COUNT(*) FILTER (WHERE leaseUntil < :now) AS expiredLeases
+      FROM _jobs WHERE queue = :queue AND status = 'running'),
+     (SELECT COUNT(*) FILTER (WHERE status = 'done' AND finished >= :now - 300000) AS done5m,
+        COUNT(*) FILTER (WHERE status = 'failed' AND finished >= :now - 300000) AS failed5m,
+        COUNT(*) FILTER (WHERE status = 'done') AS done1h, COUNT(*) FILTER (WHERE status = 'failed') AS failed1h
+      FROM _jobs WHERE +queue = :queue AND status IN ('done', 'failed') AND finished >= :now - 3600000)`,
   );
   return Object.fromEntries(
     ["normal", "heavy"].map((queue) => [queue, { ...stats.get({ now, queue }) } as Record<string, number | null>]),

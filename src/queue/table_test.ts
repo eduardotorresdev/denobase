@@ -5,7 +5,9 @@ import {
   ack,
   cancelById,
   cancelByKey,
+  claimable,
   claimById,
+  type ClaimFilter,
   claimJob,
   claimLocked,
   Conflict,
@@ -20,6 +22,7 @@ import {
   nack,
   type NewJob,
   type Owner,
+  queueStats,
   release,
   releaseKey,
   removeJob,
@@ -281,21 +284,118 @@ Deno.test("history keeps the newest HISTORY_MAX attempts and counts the dropped 
   assertEquals([r.history[0].error, r.history.at(-1)!.error], ["stop 7", `stop ${stops - 1}`]);
 });
 
-Deno.test("claim seeks _jobs_claim by queue and status, never reading the finished jobs", () => {
-  const d = db();
+/** The statements `fn` prepares whose text matches, each with its query plan. */
+function plansOf(d: DatabaseSync, fn: () => void, match: RegExp): string[][] {
   const seen: string[] = [];
   const prepare = d.prepare.bind(d);
   d.prepare = (sql) => (seen.push(sql), prepare(sql));
-  take(d);
-  take(d, T, "heavy");
-  const claims = seen.filter((sql) => sql.includes("RETURNING *"));
-  assertEquals(claims.length, 2);
-  for (const sql of claims) {
-    const plan = prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map((r) => String(r.detail));
-    const seeks = plan.filter((l) => l.includes("_jobs_claim"));
-    assertEquals(seeks.length, 2, plan.join("\n"));
-    assert(seeks.every((l) => l.includes("(queue=? AND status=?")), plan.join("\n"));
+  try {
+    fn();
+  } finally {
+    d.prepare = prepare;
   }
+  return seen.filter((sql) => match.test(sql))
+    .map((sql) => prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map((r) => String(r.detail)));
+}
+
+for (const stats of ["without planner stats", "with stats of a full queue"]) {
+  Deno.test(`claim seeks the live jobs' partial indexes, in claim order, ${stats}`, () => {
+    const d = db();
+    // Something due, or the claim ends at its first look.
+    for (let i = 0; i < 200; i++) insertJob(d, job({ queue: i % 2 ? "normal" : "heavy" }), T);
+    if (stats.startsWith("with ")) d.exec("ANALYZE");
+    const plans = plansOf(d, () => (take(d), take(d, T, "heavy")), /RETURNING \*/);
+    assertEquals(plans.length, 2);
+    for (const plan of plans) {
+      const text = plan.join("\n");
+      const reads = plan.filter((l) => /(SEARCH|SCAN) _jobs/.test(l));
+      assert(reads.every((l) => l.startsWith("SEARCH")), text);
+      assert(reads.some((l) => l.includes("_jobs_running (queue=? AND leaseUntil<?)")), text);
+    }
+    const [normal] = plans;
+    assert(normal.some((l) => l.includes("_jobs_next (queue=? AND isolate=?)")), normal.join("\n"));
+    // One sort, of the two branches' winners: the waiting jobs come out of the index already in order.
+    assertEquals(normal.filter((l) => l.includes("TEMP B-TREE")).length, 1, normal.join("\n"));
+  });
+}
+
+Deno.test("with nothing due, a claim takes no write lock and reads no job scheduled for later", () => {
+  const d = db();
+  for (let i = 0; i < 20; i++) insertJob(d, job({ runAt: T + 5_000 }), T);
+  const exec = d.exec.bind(d);
+  const seen: string[] = [];
+  d.exec = (sql) => (seen.push(sql), exec(sql));
+  const [plan] = plansOf(d, () => assertEquals(take(d), null), /AS yes/);
+  assertEquals(seen.filter((sql) => /BEGIN/i.test(sql)), []);
+  for (const seek of ["_jobs_due (queue=? AND runAt<?)", "_jobs_deadline (queue=?", "_jobs_running (queue=?"]) {
+    assert(plan.some((l) => l.includes(seek)), plan.join("\n"));
+  }
+  d.exec = exec;
+  assert(take(d, T + 5_000));
+});
+
+Deno.test("claimable tells what a claim would find: its names, its quarantine, its hour", () => {
+  const d = db();
+  const f: ClaimFilter = { queue: "normal", names: ["j"], isolate: false };
+  insertJob(d, job({ name: "other" }), T);
+  insertJob(d, job({ runAt: T + 5_000 }), T);
+  insertJob(d, job({ expiresAt: T - 1 }), T);
+  assertEquals(claimable(d, f, T), false);
+  assertEquals(claimable(d, { ...f, names: [] }, T), false);
+  assertEquals(claimable(d, f, T + 5_000), true);
+  const r = take(d, T + 5_000)!;
+  assertEquals(claimable(d, f, T + 5_000), false);
+  // Its lease lapses: another try to run.
+  assertEquals(claimable(d, f, T + 60_000), true);
+  requeue(d, own(r), "crashed", out, T + 60_000, true);
+  assertEquals([claimable(d, f, T + 60_000), claimable(d, { ...f, isolate: true }, T + 60_000)], [false, true]);
+});
+
+Deno.test("queueStats counts as one pass over the whole table would, and reads finished jobs by their time", () => {
+  const d = db();
+  const one = <V>(a: V[]) => a[Math.floor(Math.random() * a.length)];
+  const insert = d.prepare(
+    `INSERT INTO _jobs (id, queue, name, status, runAt, leaseUntil, finished, maxAttempts, backoffMs, timeoutMs,
+       leaseMs, created, updated) VALUES (?, ?, 'j', ?, ?, ?, ?, 1, 0, 0, 0, 0, 0)`,
+  );
+  const now = 10_000_000;
+  const count = (c: string, as: string) => `COALESCE(SUM(${c}), 0) AS ${as}`;
+  const whole = d.prepare(
+    `SELECT ${count("status = 'pending'", "pending")},
+       ${count("status = 'pending' AND runAt <= :now", "due")},
+       ${count("status = 'pending' AND runAt > :now", "scheduled")},
+       ${count("status = 'running'", "running")},
+       :now - MIN(CASE WHEN status = 'pending' AND runAt <= :now THEN runAt END) AS oldestPendingMs,
+       ${count("status = 'running' AND leaseUntil < :now", "expiredLeases")},
+       ${count("status = 'done' AND finished >= :now - 300000", "done5m")},
+       ${count("status = 'failed' AND finished >= :now - 300000", "failed5m")},
+       ${count("status = 'done' AND finished >= :now - 3600000", "done1h")},
+       ${count("status = 'failed' AND finished >= :now - 3600000", "failed1h")}
+     FROM _jobs WHERE queue = :queue`,
+  );
+  const check = () => {
+    const got = queueStats(d, now);
+    // As text: the order of the keys is part of the answer.
+    for (const queue of ["normal", "heavy"]) {
+      assertEquals(JSON.stringify(got[queue]), JSON.stringify(whole.get({ now, queue })));
+    }
+  };
+  check();
+  for (let i = 0; i < 600; i++) {
+    const status = one(["pending", "running", "done", "failed", "canceled"]);
+    const live = status === "pending" || status === "running";
+    insert.run(
+      `s${i}`,
+      one(["normal", "heavy"]),
+      status,
+      now + one([-9_000, -1, 0, 1, 9_000]),
+      status === "running" ? now + one([-1, 0, 1]) : null,
+      live ? null : now - one([0, 299_999, 300_000, 300_001, 3_600_000, 3_600_001]),
+    );
+  }
+  check();
+  const [plan] = plansOf(d, () => queueStats(d, now), /oldestPendingMs/);
+  assert(plan.some((l) => l.includes("_jobs_finished (status=? AND finished>?)")), plan.join("\n"));
 });
 
 Deno.test("claim picks the same job as the single OR query it replaced, in random queues", () => {
