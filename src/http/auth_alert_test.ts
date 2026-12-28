@@ -2,6 +2,7 @@ import { assertEquals, assertStringIncludes } from "@std/assert";
 import { createApp } from "../app.ts";
 import { type Mail, MemoryMailer } from "../auth/mailer.ts";
 import { ensureAuthOriginsTable } from "../auth/alert.ts";
+import { openDb } from "../core/db.ts";
 import { defineCollection } from "../core/define.ts";
 import { registerCollections } from "../core/registry.ts";
 import { superusers } from "../core/superusers.ts";
@@ -107,6 +108,19 @@ Deno.test("login alert: a provider that never answers does not hold the login", 
     new Promise((r) => setTimeout(() => r("timeout"), 2_000)),
   ]);
   assertEquals([answered, mailer.pending, t.origins()], [200, 1, 2]);
+});
+
+Deno.test("login alert: the owner's origins are found by index, on databases that already hold repeated ones too", () => {
+  const db = openDb();
+  ensureAuthOriginsTable(db);
+  db.exec("DROP INDEX _authOrigins_owner");
+  for (const id of ["a", "b"]) {
+    db.prepare(`INSERT INTO _authOrigins VALUES (?, 'aa_users', 'ana', 'same', '', '')`).run(id);
+  }
+  ensureAuthOriginsTable(db);
+  const plan = db.prepare(`EXPLAIN QUERY PLAN SELECT id FROM _authOrigins WHERE collectionRef = ? AND recordRef = ?`)
+    .all("aa_users", "ana");
+  assertStringIncludes(String(plan[0].detail), "USING INDEX _authOrigins_owner");
 });
 
 Deno.test("superusers have the login alert on by default, as PB", () => {
