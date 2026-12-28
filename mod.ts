@@ -17,7 +17,6 @@ export {
   findById,
   type ListResult,
   makeReq,
-  overrideDeps,
   type QueryArgs,
   remove,
   update,

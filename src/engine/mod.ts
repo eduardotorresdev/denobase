@@ -23,7 +23,6 @@ export { create, remove, update, updateMany } from "./write.ts";
 export { removeWhere, updateWhere } from "./many.ts";
 export { upsert } from "./upsert.ts";
 export { validate } from "./validate.ts";
-export { overrideDeps } from "./deps.ts";
 
 /** Builds a Req over the app's store; isSuperuser derived from user.collection === "_superusers". */
 export function makeReq(store: Store, user: Req["user"] = null): Req {

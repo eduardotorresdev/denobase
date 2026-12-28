@@ -1,5 +1,7 @@
 import type { CollectionConfig, Field, Where, WhereOp } from "../core/types.ts";
+import { AUTH_FIELDS } from "../core/auth_fields.ts";
 import { badRequest } from "../core/errors.ts";
+import { likePattern } from "./pbfilter.ts";
 import { isMany, quoteIdent } from "../schema/mod.ts";
 import { type SearchNarrowing, searchSql } from "./search.ts";
 
@@ -29,16 +31,11 @@ interface Ctx {
   search?: SearchNarrowing;
 }
 
-/** Implicit columns every table has, plus auth columns; hidden auth columns are deliberately absent. */
+/** Implicit columns every table has. */
 const SYSTEM_FIELDS: Field[] = [
   { name: "id", type: "text" },
   { name: "created", type: "date" },
   { name: "updated", type: "date" },
-];
-const AUTH_FIELDS: Field[] = [
-  { name: "email", type: "email" },
-  { name: "emailVisibility", type: "checkbox" },
-  { name: "verified", type: "checkbox" },
 ];
 
 const COMPARE: Record<string, string> = {
@@ -175,12 +172,6 @@ function toParam(f: Field, v: unknown): Param {
   }
   if (typeof v === "string") return v;
   return JSON.stringify(v);
-}
-
-function likePattern(v: unknown): string {
-  const s = String(v ?? "");
-  // PB rule: a value with % is a caller-supplied pattern; otherwise match as substring with wildcards escaped.
-  return s.includes("%") ? s : `%${s.replace(/[\\%_]/g, (m) => "\\" + m)}%`;
 }
 
 function push(ctx: Ctx, p: Param): string {

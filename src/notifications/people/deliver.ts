@@ -1,6 +1,6 @@
 import type { App } from "../../app.ts";
 import type { AuthUser } from "../../core/types.ts";
-import { escapeHtml } from "../email/provider.ts";
+import { escapeHtml } from "../../core/html.ts";
 import type { Notifications } from "../registry.ts";
 import { GONE, isUnknown, type RouteSpec } from "../route.ts";
 import type { Channel } from "../types.ts";

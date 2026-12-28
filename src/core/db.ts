@@ -71,7 +71,7 @@ const MATH_FUNCTIONS: Record<string, (x: number) => number> = {
 };
 
 /** Connections already given the functions: every store registers them, so the check must be cheap. */
-const comFuncoes = new WeakSet<DatabaseSync>();
+const withFunctions = new WeakSet<DatabaseSync>();
 
 /**
  * Registers the math functions the SQLite bundled with Deno lacks (built without SQLITE_ENABLE_MATH_FUNCTIONS), so
@@ -79,8 +79,8 @@ const comFuncoes = new WeakSet<DatabaseSync>();
  * Also registers fold(), which the text-match operators compile to.
  */
 export function ensureMathFunctions(db: DatabaseSync): void {
-  if (comFuncoes.has(db)) return;
-  comFuncoes.add(db);
+  if (withFunctions.has(db)) return;
+  withFunctions.add(db);
   for (const [name, fn] of Object.entries(MATH_FUNCTIONS)) {
     try {
       db.prepare(`SELECT ${name}(0)`).get();

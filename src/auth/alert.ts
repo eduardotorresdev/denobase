@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import { type Mailer, sendInBackground } from "./mailer.ts";
 import { newId } from "../core/db.ts";
+import { escapeHtml } from "../core/html.ts";
 import { nowStamp } from "../core/time.ts";
 import { quoteIdent } from "./jwt.ts";
 import { isAuthCollection } from "../core/registry.ts";
@@ -19,10 +20,6 @@ export function ensureAuthOriginsTable(db: DatabaseSync): void {
   // Every login with authAlert reads its owner's rows. Not unique: two logins at once may have left a repeated origin.
   db.exec(`CREATE INDEX IF NOT EXISTS _authOrigins_owner ON _authOrigins (collectionRef, recordRef)`);
 }
-
-const escapeHtml = (s: string) =>
-  s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&#34;")
-    .replaceAll("'", "&#39;");
 
 export interface AuthAlertInput {
   collection: string;

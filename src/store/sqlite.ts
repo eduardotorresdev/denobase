@@ -1,12 +1,12 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { CollectionConfig, Doc, Field, Where } from "../core/types.ts";
-import { andWhere, type CompiledQuery, searchOf, type SortField, type SqlFragment } from "../query/mod.ts";
-import { decoderFor, fromDb, isMany, quoteIdent } from "../schema/mod.ts";
-import { deps } from "../engine/deps.ts";
+import { andWhere, type CompiledQuery, searchOf, type SortField, type SqlFragment, whereToSql } from "../query/mod.ts";
+import { decoderFor, fromDb, isMany, quoteIdent, tableName, toDb } from "../schema/mod.ts";
 import { perSchema, storedFields } from "../engine/fields.ts";
 import { nowStamp } from "../core/time.ts";
-import { type AggregateFields, type AggregateRow, AGGREGATES, type Query } from "./query.ts";
+import { type AggregateFields, type AggregateRow, AGGREGATES, orderByToSql, type Query } from "./query.ts";
 import { prepared } from "../core/db.ts";
+import { collections } from "../core/registry.ts";
 import { traceQuery } from "../telemetry/instrument/store.ts";
 import { traced, traceSettings } from "../telemetry/instrument/child.ts";
 import { currentSpan } from "../telemetry/context.ts";
@@ -27,13 +27,11 @@ function isEmpty(w?: Where): boolean {
 }
 
 function fragment(db: DatabaseSync, c: CollectionConfig, where?: Where): SqlFragment {
-  return isEmpty(where)
-    ? { sql: "", params: [], joins: [] }
-    : deps.whereToSql(c, where!, deps.collections(), searchOf(db));
+  return isEmpty(where) ? { sql: "", params: [], joins: [] } : whereToSql(c, where!, collections, searchOf(db));
 }
 
 function table({ slug }: { slug: string }): string {
-  return quoteIdent(deps.tableName(slug));
+  return quoteIdent(tableName(slug));
 }
 
 type Row = Record<string, unknown>;
@@ -87,11 +85,7 @@ function compileDecoder(c: CollectionConfig, decoderOf: (f: Field) => (v: unknow
   return new Function("fns", `return (row) => ({ ${props.join(", ")} });`)(stored.map(decoderOf));
 }
 
-const schemaDecoder = perSchema((c) => compileDecoder(c, decoderFor));
-
-/** The engine tests' own deps.fromDb is compiled each time: it may change with the schema standing still. */
-const rowDecoder = (c: CollectionConfig): RowDecoder =>
-  deps.fromDb === fromDb ? schemaDecoder(c) : compileDecoder(c, (f) => (v) => deps.fromDb(f, v));
+const rowDecoder = perSchema((c) => compileDecoder(c, decoderFor));
 
 /** A stored row as a record: id, created, updated, then every stored field in config order, PB zero values. */
 export function decode(c: CollectionConfig, row: Row): Doc {
@@ -131,7 +125,7 @@ function body(
 function selectMany(db: DatabaseSync, c: CollectionConfig, q: Query, pb?: CompiledQuery): Statement {
   const t = table(c);
   const b = body(db, c, q.where, pb);
-  const order = pb?.orderBy || deps.orderByToSql(c, q.orderBy);
+  const order = pb?.orderBy || orderByToSql(c, q.orderBy);
   // A whole-number LIMIT goes in the SQL text: bound as a parameter it costs SQLite ~25 us more per statement (a
   // findOne by id went from 10 to 37 us), and the distinct limits a program uses are few (1, the page sizes), so the
   // statement cache stays small. OFFSET varies with the page and stays bound.
@@ -236,7 +230,7 @@ export function countPointingAt(
 export function uniqueId(c: CollectionConfig): boolean {
   const q = c.view;
   if (!q) return true;
-  if (q.sql !== undefined || deps.collections().find((x) => x.slug === q.from)?.view) return false;
+  if (q.sql !== undefined || collections.find((x) => x.slug === q.from)?.view) return false;
   if (Object.values(q.select).some((v) => (typeof v === "string" ? v : v.path ?? "").includes("."))) return false;
   return q.groupBy?.length ? q.groupBy.length === 1 && q.groupBy[0] === q.select.id : q.select.id === "id";
 }
@@ -309,12 +303,12 @@ export function aggregate(
   const cell = (r: Row, name: string) => r[alias.get(name)!.slice(1, -1)];
   const decoded = (r: Row): AggregateRow => {
     const out: AggregateRow = { count: Number(cell(r, "count")) };
-    for (const f of q.groupBy) out[f.name] = deps.fromDb(f, cell(r, f.name));
+    for (const f of q.groupBy) out[f.name] = fromDb(f, cell(r, f.name));
     for (const fn of AGGREGATES) {
       if (!q.fields[fn].length) continue;
       out[fn] = Object.fromEntries(q.fields[fn].map((f) => {
         const v = cell(r, `${fn}.${f.name}`);
-        return [f.name, v === null || fn === "sum" || fn === "avg" ? v : deps.fromDb(f, v)];
+        return [f.name, v === null || fn === "sum" || fn === "avg" ? v : fromDb(f, v)];
       })) as Record<string, number>;
     }
     return out;
@@ -329,7 +323,7 @@ export function findOne(db: DatabaseSync, c: CollectionConfig, id: string, where
 }
 
 function columns(c: CollectionConfig, data: Record<string, unknown>): [Field, SQLInputValue][] {
-  return storedFields(c).filter((f) => f.name in data).map((f) => [f, deps.toDb(f, data[f.name]) as SQLInputValue]);
+  return storedFields(c).filter((f) => f.name in data).map((f) => [f, toDb(f, data[f.name]) as SQLInputValue]);
 }
 
 /** Inserts the row and returns it as stored (RETURNING *: no read after the write). */
@@ -364,28 +358,28 @@ export function updateMany(
 ): Map<string, Doc> {
   const out = new Map<string, Doc>();
   const now = nowStamp();
-  const grupos = new Map<string, { names: string[]; values: SQLInputValue[][] }>();
+  const groups = new Map<string, { names: string[]; values: SQLInputValue[][] }>();
   for (const r of rows) {
     const cols = columns(c, r.data);
     const key = cols.map(([f]) => f.name).join("\u0000");
-    let g = grupos.get(key);
-    if (!g) grupos.set(key, g = { names: cols.map(([f]) => f.name), values: [] });
+    let g = groups.get(key);
+    if (!g) groups.set(key, g = { names: cols.map(([f]) => f.name), values: [] });
     g.values.push([r.id, ...cols.map(([, v]) => v)]);
   }
-  for (const { names, values } of grupos.values()) {
-    const porLinha = names.length + 1;
-    const linhas = Math.max(1, Math.floor((VARS_PER_STATEMENT - 1) / porLinha));
+  for (const { names, values } of groups.values()) {
+    const perRow = names.length + 1;
+    const perStatement = Math.max(1, Math.floor((VARS_PER_STATEMENT - 1) / perRow));
     const cte = ['"id"', ...names.map(quoteIdent)].join(", ");
     const sets = ['"updated" = ?', ...names.map((n) => `${quoteIdent(n)} = v.${quoteIdent(n)}`)].join(", ");
-    const tupla = `(${Array(porLinha).fill("?").join(", ")})`;
-    for (let i = 0; i < values.length; i += linhas) {
-      const fatia = values.slice(i, i + linhas);
-      const sql = `WITH v(${cte}) AS (VALUES ${Array(fatia.length).fill(tupla).join(", ")}) ` +
+    const tuple = `(${Array(perRow).fill("?").join(", ")})`;
+    for (let i = 0; i < values.length; i += perStatement) {
+      const slice = values.slice(i, i + perStatement);
+      const sql = `WITH v(${cte}) AS (VALUES ${Array(slice.length).fill(tuple).join(", ")}) ` +
         `UPDATE ${table(c)} SET ${sets} FROM v WHERE ${table(c)}."id" = v."id" RETURNING *`;
       // Not the statement cache: the row count makes each text different. The VALUES come first in the text, so
       // their parameters too.
-      const lidas = traceQuery("UPDATE", c.slug, sql, () => db.prepare(sql).all(...fatia.flat(), now));
-      for (const row of lidas) out.set(String(row.id), decode(c, row as Record<string, unknown>));
+      const written = traceQuery("UPDATE", c.slug, sql, () => db.prepare(sql).all(...slice.flat(), now));
+      for (const row of written) out.set(String(row.id), decode(c, row as Record<string, unknown>));
     }
   }
   return out;
@@ -423,13 +417,13 @@ export function exists(db: DatabaseSync, c: CollectionConfig, id: string): boole
 /** Whether another row already holds value in field (the unique check validate() cannot see). */
 export function taken(db: DatabaseSync, c: CollectionConfig, f: Field, value: unknown, exceptId: string): boolean {
   const sql = `SELECT 1 FROM ${table(c)} WHERE ${quoteIdent(f.name)} = ? AND "id" != ? LIMIT 1`;
-  return query(db, c.slug, sql, [deps.toDb(f, value) as SQLInputValue, exceptId]).length > 0;
+  return query(db, c.slug, sql, [toDb(f, value) as SQLInputValue, exceptId]).length > 0;
 }
 
 /** The id of a row holding value in the column, for a column with a unique index. */
 export function idBy(db: DatabaseSync, c: CollectionConfig, f: Field, value: unknown): string | undefined {
   const sql = `SELECT "id" FROM ${table(c)} WHERE ${quoteIdent(f.name)} = ? LIMIT 1`;
-  return query(db, c.slug, sql, [deps.toDb(f, value) as SQLInputValue])[0]?.id as string | undefined;
+  return query(db, c.slug, sql, [toDb(f, value) as SQLInputValue])[0]?.id as string | undefined;
 }
 
 /**

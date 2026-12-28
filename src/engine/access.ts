@@ -2,13 +2,12 @@ import { type AccessArgs, type CollectionConfig, type Doc, LOCKED, type Req, typ
 import { badRequest, forbidden, notFound } from "../core/errors.ts";
 import { getCollection } from "../core/registry.ts";
 import * as sql from "../store/sqlite.ts";
-import { deps } from "./deps.ts";
 import { ensureSingleton } from "./singleton.ts";
 
 /** Collection rules (PB list/view/create/update/delete/manage rules as fns) and rule-guarded row loads. */
 
 export function coll(slug: string): CollectionConfig {
-  return getCollection(slug, deps.collections());
+  return getCollection(slug);
 }
 export const bypass = (req: Req, override?: boolean) => !!override || req.isSuperuser;
 

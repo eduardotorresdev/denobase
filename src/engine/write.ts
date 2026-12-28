@@ -5,7 +5,7 @@ import { badRequest, notFound } from "../core/errors.ts";
 import { afterCommit, afterRollback, writeTx } from "../core/db.ts";
 import * as sql from "../store/sqlite.ts";
 import { isMany } from "../schema/mod.ts";
-import { deps } from "./deps.ts";
+import { collections } from "../core/registry.ts";
 import { allFields } from "./fields.ts";
 import { validate } from "./validate.ts";
 import { authInput } from "./auth.ts";
@@ -247,7 +247,7 @@ async function afterChangeMany(
  * hooks, no afterChange, no field hooks, no auth or file handling) and no id repeats (a repeat chains on the previous
  * write). What runs after the write is afterChangeMany, once, with every record.
  */
-function emConjunto(c: CollectionConfig, items: readonly { id: string; data: Record<string, unknown> }[]): boolean {
+function fitsSet(c: CollectionConfig, items: readonly { id: string; data: Record<string, unknown> }[]): boolean {
   const h = c.hooks ?? {};
   if (c.auth || h.beforeValidate?.length || h.beforeChange?.length || h.afterChange?.length) return false;
   for (const f of allFields(c)) {
@@ -262,13 +262,13 @@ function emConjunto(c: CollectionConfig, items: readonly { id: string; data: Rec
  * the merged record, unique and relation checks), then every row is written by one statement and afterChangeMany
  * runs once with all of them. Any item failing fails the whole call before anything is written.
  */
-async function updateEmConjunto(
+async function updateAsSet(
   c: CollectionConfig,
   req: Req,
   items: readonly { id: string; data: Record<string, unknown> }[],
   originals: Map<string, Doc>,
 ): Promise<void> {
-  const prontos: { id: string; data: Record<string, unknown>; original: Doc }[] = [];
+  const ready: { id: string; data: Record<string, unknown>; original: Doc }[] = [];
   for (const it of items) {
     const original = originals.get(it.id);
     if (!original) throw notFound();
@@ -276,12 +276,12 @@ async function updateEmConjunto(
     const errs = {};
     validate(c, { ...original, ...data }, "update", errs);
     checkDb(req, c, data, "update", it.id, original);
-    prontos.push({ id: it.id, data, original });
+    ready.push({ id: it.id, data, original });
   }
-  const docs = sql.updateMany(req.db, c, prontos);
-  const changed: ChangedItem[] = prontos.map((p) => ({ data: p.data, originalDoc: p.original, doc: docs.get(p.id)! }));
+  const docs = uniqueAsPb(c, "update", () => sql.updateMany(req.db, c, ready));
+  const changed: ChangedItem[] = ready.map((p) => ({ data: p.data, originalDoc: p.original, doc: docs.get(p.id)! }));
   await afterChangeMany(req, c, "update", changed);
-  for (const p of prontos) notifyChanged({ db: req.db, collection: c, id: p.id, action: "update" });
+  for (const p of ready) notifyChanged({ db: req.db, collection: c, id: p.id, action: "update" });
 }
 
 /** Ids per read below SQLite's variable cap. */
@@ -314,7 +314,7 @@ export function updateMany(
         const where = { id: { in: ids.slice(i, i + ORIGINALS_PER_READ) } };
         for (const d of sql.findMany(req.db, c, { where })) originals.set(d.id, d);
       }
-      if (emConjunto(c, a.items)) return await updateEmConjunto(c, req, a.items, originals);
+      if (fitsSet(c, a.items)) return await updateAsSet(c, req, a.items, originals);
       for (const it of a.items) {
         const original = originals.get(it.id);
         if (!original) throw notFound();
@@ -389,7 +389,7 @@ type RelationField = Extract<Field, { type: "relationship" }>;
 
 /** Every stored relation pointing at c, in PB's order: by collection name, then as declared. */
 function relationsTo(c: CollectionConfig): { from: CollectionConfig; field: RelationField }[] {
-  return deps.collections().filter((x) => !x.view).sort((a, b) => a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0)
+  return collections.filter((x) => !x.view).sort((a, b) => a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0)
     .flatMap((from) =>
       from.fields.filter((f): f is RelationField => f.type === "relationship" && f.relationTo === c.slug && !f.virtual)
         .map((field) => ({ from, field }))

@@ -1,3 +1,4 @@
+import { escapeHtml } from "../../core/html.ts";
 import type { Mailer } from "../../auth/mailer.ts";
 import type { NotificationMessage, Provider, ProviderStatus, SendResult } from "../types.ts";
 
@@ -30,8 +31,4 @@ export class EmailProvider implements Provider {
   status(): ProviderStatus {
     return { state: "connected" };
   }
-}
-
-export function escapeHtml(s: string): string {
-  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 }

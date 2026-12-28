@@ -1,13 +1,5 @@
+import { AUTH_FIELDS } from "../core/auth_fields.ts";
 import type { CollectionConfig, Doc, Field } from "../core/types.ts";
-
-/** Auth columns are implicit in configs (CONTRACTS invariant); modelled as fields so one code path handles them. */
-const AUTH_FIELDS: Field[] = [
-  { name: "email", type: "email", required: true, unique: true },
-  { name: "passwordHash", type: "text", hidden: true },
-  { name: "tokenKey", type: "text", hidden: true },
-  { name: "emailVisibility", type: "checkbox" },
-  { name: "verified", type: "checkbox" },
-];
 
 /** Never exported, not even to superusers (PB always drops password and tokenKey). */
 export const SECRET_FIELDS = new Set(["passwordHash", "tokenKey"]);

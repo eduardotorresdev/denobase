@@ -1,4 +1,5 @@
 import { type CollectionConfig, type Field, LOCKED } from "../core/types.ts";
+import { AUTH_FIELDS } from "../core/auth_fields.ts";
 import { ApiError, badRequest } from "../core/errors.ts";
 import { isMany, quoteIdent } from "../schema/mod.ts";
 import { type SearchNarrowing, searchSql } from "./search.ts";
@@ -174,14 +175,6 @@ const PLAIN_AUTH_FIELDS = new Set(["id", "collectionId", "collectionName", "emai
 const MODIFIERS = new Set(["isset", "each", "length", "lower", "changed"]);
 
 const NORMALIZED: Record<string, string> = { null: "NULL", true: "1", false: "0" };
-
-const AUTH_FIELDS: Field[] = [
-  { name: "email", type: "email" },
-  { name: "emailVisibility", type: "checkbox" },
-  { name: "verified", type: "checkbox" },
-  { name: "passwordHash", type: "text", hidden: true },
-  { name: "tokenKey", type: "text", hidden: true },
-];
 
 /** PB collection.Fields: implicit id/created/updated (a view only has what it selects) and auth fields. */
 function fieldsOf(c: CollectionConfig): Field[] {

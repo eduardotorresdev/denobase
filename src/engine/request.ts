@@ -1,10 +1,16 @@
 import { type CollectionConfig, LOCKED, type Req } from "../core/types.ts";
 import { badRequest, forbidden } from "../core/errors.ts";
-import { collectionId, getCollection } from "../core/registry.ts";
-import { type CompiledQuery, type RequestInfo, searchOf, type SortField, whereToSqlAt } from "../query/mod.ts";
+import { collectionId, collections, getCollection } from "../core/registry.ts";
+import {
+  type CompiledQuery,
+  compilePb,
+  type RequestInfo,
+  searchOf,
+  type SortField,
+  whereToSqlAt,
+} from "../query/mod.ts";
 import { quoteIdent } from "../schema/mod.ts";
 import type { Query } from "../store/query.ts";
-import { deps } from "./deps.ts";
 import { SECRET_FIELDS } from "./fields.ts";
 import { access, bypass } from "./access.ts";
 import type { FindArgs } from "./args.ts";
@@ -17,7 +23,7 @@ function authInfo(req: Req): RequestInfo["auth"] {
   if (!u) return null;
   const record: Record<string, unknown> = { ...u.record, id: u.id, collectionName: u.collection };
   for (const k of SECRET_FIELDS) delete record[k];
-  const c = deps.collections().find((x) => x.slug === u.collection);
+  const c = collections.find((x) => x.slug === u.collection);
   if (c) record.collectionId = collectionId(c);
   return { collection: u.collection, record };
 }
@@ -84,7 +90,7 @@ export async function compileRead(
   allowHidden: boolean,
 ): Promise<CompiledQuery | undefined> {
   if (input.filter === undefined && !input.sort?.length) return undefined;
-  const all = deps.collections();
+  const all = collections;
   const findCollection = (nameOrId: string) => {
     try {
       return getCollection(nameOrId, all);
@@ -93,7 +99,7 @@ export async function compileRead(
     }
   };
   const search = searchOf(req.db);
-  const pb = deps.compilePb(c, input, { collections: all, findCollection, request, allowHidden, search });
+  const pb = compilePb(c, input, { collections: all, findCollection, request, allowHidden, search });
   for (const [i, rj] of pb.ruleJoins.entries()) {
     const r = await access(rj.collection, "read", { req, user: req.user });
     if (r === true) continue;

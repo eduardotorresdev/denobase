@@ -1,3 +1,4 @@
+import { AUTH_FIELDS } from "../core/auth_fields.ts";
 import type { CollectionConfig, Field } from "../core/types.ts";
 
 /** Column as stored; hasMany relationship/select are JSON text columns, like PB. */
@@ -60,13 +61,7 @@ export function fieldToColumn(field: FieldShape): ColumnDef | null {
   return col;
 }
 
-const AUTH_COLUMNS: ColumnDef[] = [
-  { name: "email", sqlType: "TEXT", notNull: true, unique: true },
-  { name: "passwordHash", sqlType: "TEXT", notNull: true, unique: false },
-  { name: "tokenKey", sqlType: "TEXT", notNull: true, unique: false },
-  { name: "emailVisibility", sqlType: "INTEGER", notNull: true, unique: false },
-  { name: "verified", sqlType: "INTEGER", notNull: true, unique: false },
-];
+const AUTH_COLUMNS: ColumnDef[] = AUTH_FIELDS.map((f) => ({ ...fieldToColumn(f)!, notNull: true }));
 
 /** Implicit auth columns; migrate up adds any an older database lacks (they are not in snapshots). */
 export function authColumns(): ColumnDef[] {
