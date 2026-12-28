@@ -2,6 +2,7 @@ import type { Context, Hono } from "hono";
 import type { AppEnv, Ctx } from "./app.ts";
 import { ApiError, badRequest } from "../core/errors.ts";
 import { getCollection } from "../core/registry.ts";
+import type { RateLimits } from "./rate_limit.ts";
 import { filterParams } from "../engine/request.ts";
 import { digits, required, validate } from "./form.ts";
 import { requestHeaders } from "./routes.ts";
@@ -10,7 +11,7 @@ import { requestHeaders } from "./routes.ts";
 
 const names = (v: string | undefined) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 
-export function readRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
+export function readRoutes(app: Hono<AppEnv>, ctx: Ctx, limits: RateLimits): void {
   const { s } = ctx;
   app.get("/api/collections/:c/aggregate", async (c) => {
     const q = c.req.query();
@@ -57,7 +58,7 @@ export function readRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     }, "Invalid query request data.");
     const results: Results = new Map();
     // One after the other: a read may use what any before it brought.
-    for (const [name, read] of reads) results.set(name, await answer(c, ctx, read, results));
+    for (const [name, read] of reads) results.set(name, await answer(c, ctx, limits, read, results));
     return c.json(Object.fromEntries(results));
   });
 }
@@ -66,9 +67,9 @@ const MAX_READS = 20;
 type Results = Map<string, { status: number; body: unknown }>;
 
 /** The status and body the read's own GET would answer; a failed one does not stop the others. */
-async function answer(c: Context<AppEnv>, ctx: Ctx, read: unknown, results: Results) {
+async function answer(c: Context<AppEnv>, ctx: Ctx, limits: RateLimits, read: unknown, results: Results) {
   try {
-    return { status: 200, body: await run(c, ctx, read, results) };
+    return { status: 200, body: await run(c, ctx, limits, read, results) };
   } catch (e) {
     if (!(e instanceof ApiError)) console.error(e);
     const error = e instanceof ApiError ? e : new ApiError(500, "Something went wrong while processing your request.");
@@ -80,7 +81,7 @@ async function answer(c: Context<AppEnv>, ctx: Ctx, read: unknown, results: Resu
 const ONE = ["collection", "id", "expand", "fields", "count"];
 const LIST = ["collection", "filter", "sort", "page", "perPage", "skipTotal", "expand", "fields", "count"];
 
-function run(c: Context<AppEnv>, ctx: Ctx, read: unknown, results: Results): Promise<unknown> {
+function run(c: Context<AppEnv>, ctx: Ctx, limits: RateLimits, read: unknown, results: Results): Promise<unknown> {
   if (!read || typeof read !== "object" || Array.isArray(read)) throw badRequest("Invalid read.");
   const allowed = "id" in read ? ONE : LIST;
   const q: Record<string, string> = {};
@@ -92,14 +93,19 @@ function run(c: Context<AppEnv>, ctx: Ctx, read: unknown, results: Results): Pro
     q[k] = String(v);
   }
   const { s } = ctx;
+  const col = getCollection(q.collection ?? "", ctx.collections);
+  // Each read counts as the GET it stands for: twenty in one request would go around the collection's rule.
+  const one = q.id !== undefined;
+  const path = `/api/collections/${q.collection}/records${one ? `/${q.id}` : ""}`;
+  limits.checkCollection(c, col, "GET", path, [one ? "view" : "list"]);
   const base = {
-    collection: getCollection(q.collection ?? "", ctx.collections).slug,
+    collection: col.slug,
     req: s.makeReq(ctx.store, c.get("user")),
     expand: q.expand || undefined,
     fields: q.fields || undefined,
     count: q.count || undefined,
   };
-  if (q.id !== undefined) {
+  if (one) {
     const from = /^\{:(\w[\w.]*)\}$/.exec(q.id);
     const id = from ? lookup(results, from[1]) : q.id;
     if (typeof id !== "string") throw badRequest(`{:${from![1]}} is not an id.`);

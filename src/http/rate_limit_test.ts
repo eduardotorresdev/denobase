@@ -127,3 +127,12 @@ Deno.test("rate limits: each request of a batch counts, and one over the limit r
   // The plain route has its own count, as in PB.
   assertEquals((await t.call("POST", "/api/collections/rl_posts/records", { body: { nome: "b" } })).status, 200);
 });
+
+Deno.test("rate limits: the reads of a POST /api/query and an aggregate count as the lists they are", async () => {
+  const t = await setup([rule("rl_posts:list", 2)]);
+  const read = { collection: "rl_posts" };
+  const r = await t.call("POST", "/api/query", { body: { a: read, b: read, c: read } });
+  assertEquals([r.json.a.status, r.json.b.status, r.json.c.status], [200, 200, 429]);
+  const totals = () => t.call("GET", "/api/collections/rl_posts/aggregate").then((x) => x.status);
+  assertEquals(await t.statuses(3, totals), [200, 200, 429]);
+});

@@ -161,7 +161,7 @@ export function createHttp(ctx: Ctx): Hono<AppEnv> {
   });
   app.notFound((c) => c.json(new ApiError(404, "The requested resource wasn't found.").toJSON(), 404));
   recordRoutes(app, ctx);
-  readRoutes(app, ctx);
+  readRoutes(app, ctx, limits);
   authRoutes(app, ctx);
   authFlowRoutes(app, ctx);
   guestRoutes(app, ctx);

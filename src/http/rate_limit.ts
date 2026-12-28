@@ -38,6 +38,8 @@ function actionOf(method: string, path: string): { collection: string; route: st
     tags[0] ? { collection: decoded(m[2]), route: `${verb} ${route}`, tags: tags as string[] } : null;
   if (m[1] === "files") return of("file", [verb === "GET" && /^[^/]+\/[^/]+$/.test(rest) ? "file" : undefined]);
   if (rest === "records") return of("records", [LIST_TAGS[verb]]);
+  // Denobase only: totals read the rows a list reads.
+  if (rest === "aggregate") return of("aggregate", [verb === "GET" ? "list" : undefined]);
   if (/^records\/[^/]+$/.test(rest)) return of("records/:id", [RECORD_TAGS[verb]]);
   return of(rest, AUTH_TAGS[`${verb} ${rest}`] ?? []);
 }
@@ -86,7 +88,8 @@ export class RateLimits {
     await next();
   };
 
-  /** PB checkCollectionRateLimit; a batch calls it for each of its requests, which count apart from the plain ones. */
+  /** PB checkCollectionRateLimit; a batch and a POST /api/query call it for each of their requests, which count apart
+   * from the plain ones. */
   checkCollection(
     c: Context<AppEnv>,
     col: CollectionConfig,
