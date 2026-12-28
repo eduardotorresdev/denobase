@@ -3,6 +3,7 @@ import { badRequest, forbidden, notFound } from "../core/errors.ts";
 import { getCollection } from "../core/registry.ts";
 import * as sql from "../store/sqlite.ts";
 import { deps } from "./deps.ts";
+import { ensureSingleton } from "./singleton.ts";
 
 /** Collection rules (PB list/view/create/update/delete/manage rules as fns) and rule-guarded row loads. */
 
@@ -70,6 +71,7 @@ export async function guarded(
     if (r === false) throw notFound();
     if (r !== true) where = r;
   }
+  await ensureSingleton(req, c, id);
   const doc = sql.findOne(req.db, c, id, where);
   if (!doc) throw notFound();
   return doc;

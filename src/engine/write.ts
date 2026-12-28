@@ -15,6 +15,7 @@ import { guardLoop, runAfterChange, runCollHooks, runFieldHooks, traceHook } fro
 import { traced } from "../telemetry/instrument/child.ts";
 import { checkDb, forgetFoundRelations, known, recordId, withDefaults } from "./input.ts";
 import { present } from "./present.ts";
+import { ensureSingleton, refuseSingletonDelete } from "./singleton.ts";
 import { uniqueAsPb } from "./unique.ts";
 
 /** `record.<op> <collection>` span around a write pipeline. */
@@ -202,6 +203,7 @@ export function updateMany(
         for (const it of a.items) await updateRecord({ ...a, id: it.id, data: it.data });
         return;
       }
+      await ensureSingleton(req, c);
       const ids = [...new Set(a.items.map((it) => it.id))];
       const originals = new Map<string, Doc>();
       for (let i = 0; i < ids.length; i += ORIGINALS_PER_READ) {
@@ -227,6 +229,7 @@ export function remove(a: Omit<WriteArgs, "data"> & { id: string }): Promise<voi
 async function removeRecord(a: Omit<WriteArgs, "data"> & { id: string }): Promise<void> {
   const c = coll(a.collection);
   writable(c);
+  refuseSingletonDelete(c, a.id);
   const req = a.req;
   return await writeTx(req.db, async () => {
     const doc = await guarded(req, c, "delete", a.id, a.overrideAccess);

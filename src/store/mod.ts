@@ -3,6 +3,7 @@ import type { AuthUser, CollectionConfig, Doc } from "../core/types.ts";
 import type { InferInput, InferRecord } from "../core/infer.ts";
 import { notFound } from "../core/errors.ts";
 import { ensureMathFunctions } from "../core/db.ts";
+import { SINGLETON_ID } from "../core/singleton.ts";
 import * as engine from "../engine/mod.ts";
 import { type Query, QueryBuilder } from "./query.ts";
 import { type BlobStore, MemoryStorage } from "../files/storage.ts";
@@ -32,6 +33,14 @@ export interface CollectionStore<R, I = Partial<R>> {
   delete(id: string): Promise<void>;
 }
 
+/** The one record of a defineSingleton collection, without its id. */
+export interface SingletonStore<R, I = Partial<R>> {
+  readonly collection: CollectionConfig;
+  /** The record, created from the defaults if it is not there yet. */
+  get(): Promise<R>;
+  update(data: Partial<I>): Promise<R>;
+}
+
 /** The app's record store: created once at the root and injected (req.store, createApp, beforeServe, factories). */
 export interface Store {
   readonly db: DatabaseSync;
@@ -40,6 +49,9 @@ export interface Store {
   /** Typed by the config; by slug the records are untyped Docs. */
   collection<C extends CollectionConfig>(c: C): CollectionStore<InferRecord<C>, InferInput<C>>;
   collection(slug: string): CollectionStore<Doc, Record<string, unknown>>;
+  /** The record of a defineSingleton collection; any other collection is an Error. */
+  singleton<C extends CollectionConfig & { singleton: true }>(c: C): SingletonStore<InferRecord<C>, InferInput<C>>;
+  singleton(slug: string): SingletonStore<Doc, Record<string, unknown>>;
   /** The same store acting as user, with its access rules (null = guest). */
   as(user: AuthUser | null): Store;
 }
@@ -79,13 +91,21 @@ function bind(root: Store, db: DatabaseSync, storage: BlobStore, user: AuthUser 
       delete: (id) => engine.remove({ collection: slug, req: req(), id, overrideAccess: system }),
     };
   };
+  const singleton = (c: CollectionConfig): SingletonStore<Doc, Record<string, unknown>> => {
+    if (!c.singleton) throw new Error(`collection "${c.slug}" is not a singleton`);
+    const records = collection(c);
+    return {
+      collection: c,
+      get: () => records.get(SINGLETON_ID),
+      update: (data) => records.update(SINGLETON_ID, data),
+    };
+  };
+  const config = (c: CollectionConfig | string) => typeof c === "string" ? engine.collectionBySlug(c) : c;
   return {
     db,
     storage,
-    collection:
-      ((c: CollectionConfig | string) => collection(typeof c === "string" ? engine.collectionBySlug(c) : c)) as Store[
-        "collection"
-      ],
+    collection: ((c: CollectionConfig | string) => collection(config(c))) as Store["collection"],
+    singleton: ((c: CollectionConfig | string) => singleton(config(c))) as Store["singleton"],
     as: (u) => bind(root, db, storage, u, false),
   };
 }

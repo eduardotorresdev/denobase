@@ -205,6 +205,8 @@ export interface CollectionConfig {
    * create (PB's empty autogeneratePattern).
    */
   id?: IdConfig;
+  /** One record only, with a fixed id, made from the defaults on first use: set by defineSingleton. */
+  singleton?: true;
   /** Records older than this are deleted by the hourly cleanup job. */
   expire?: ExpireConfig;
 }

@@ -1,6 +1,7 @@
 import type { CollectionConfig, Doc, IdConfig, Req } from "../core/types.ts";
 import { newId, txState } from "../core/db.ts";
 import * as sql from "../store/sqlite.ts";
+import { singletonId } from "./singleton.ts";
 import { allFields, perSchema, storedFields } from "./fields.ts";
 import { failed } from "./validate.ts";
 
@@ -16,6 +17,7 @@ const DEFAULT_ID: IdConfig = { min: 15, max: 15, pattern: /^[a-z0-9]+$/, autogen
  * already taken is pk_invalid, like PB's check.
  */
 export function recordId(req: Req, c: CollectionConfig, raw: unknown, override?: boolean): string {
+  if (c.singleton) return singletonId(req, c, raw);
   const rule = c.id ?? DEFAULT_ID;
   const bad = (code: string, message: string) => failed("create", { id: { code, message } });
   if (raw === undefined || raw === null || raw === "") {

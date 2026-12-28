@@ -4,6 +4,7 @@ import * as sql from "../store/sqlite.ts";
 import { access, bypass, coll, guarded, readWhere } from "./access.ts";
 import type { ByIdArgs, FindArgs, ListResult, QueryArgs } from "./args.ts";
 import { presentMany } from "./present.ts";
+import { ensureSingleton } from "./singleton.ts";
 import { traced } from "../telemetry/instrument/child.ts";
 import { checkRuleFields, compileRead, requestInfo, sortFields } from "./request.ts";
 
@@ -18,6 +19,7 @@ async function list(a: FindArgs): Promise<ListResult> {
   const c = coll(a.collection);
   // PB: a nil ListRule is 403; a rule that matches nothing is just an empty page.
   const accessWhere = await readWhere(a.req, c, a.overrideAccess);
+  await ensureSingleton(a.req, c);
   const info = requestInfo(a);
   checkRuleFields(a.req, info, a.overrideAccess);
   // PB's realtime filter resolver never allows hidden fields, not even for superusers.
@@ -42,6 +44,7 @@ export async function query(a: QueryArgs): Promise<Doc[]> {
   const c = coll(a.collection);
   const q = a.query ?? {};
   const where = andWhere(q.where, await readWhere(a.req, c, a.overrideAccess));
+  await ensureSingleton(a.req, c);
   // Sorting goes through the PB compiler so relation paths join like PB sort does.
   const pb = await compileRead(a.req, c, { sort: sortFields(q) }, null, bypass(a.req, a.overrideAccess));
   const raws = sql.findMany(a.req.db, c, { ...q, where }, pb);
@@ -50,7 +53,9 @@ export async function query(a: QueryArgs): Promise<Doc[]> {
 
 export async function count(a: Omit<QueryArgs, "expand" | "showHidden">): Promise<number> {
   const c = coll(a.collection);
-  return sql.count(a.req.db, c, andWhere(a.query?.where, await readWhere(a.req, c, a.overrideAccess)));
+  const where = andWhere(a.query?.where, await readWhere(a.req, c, a.overrideAccess));
+  await ensureSingleton(a.req, c);
+  return sql.count(a.req.db, c, where);
 }
 
 /** 404 when missing or filtered out by access (PB hides existence). */
