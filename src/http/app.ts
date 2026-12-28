@@ -11,6 +11,7 @@ import type { Realtime } from "../realtime/mod.ts";
 import type { Settings } from "../settings/mod.ts";
 import { batchRoutes } from "./batch.ts";
 import { RateLimits } from "./rate_limit.ts";
+import { guestRoutes } from "./guests.ts";
 import { authFlowRoutes } from "./auth_flows.ts";
 import { fileRoutes } from "./files.ts";
 import { settingsRoutes } from "./settings.ts";
@@ -156,6 +157,7 @@ export function createHttp(ctx: Ctx): Hono<AppEnv> {
   recordRoutes(app, ctx);
   authRoutes(app, ctx);
   authFlowRoutes(app, ctx);
+  guestRoutes(app, ctx);
   realtimeRoutes(app, ctx);
   healthRoutes(app);
   batchRoutes(app, ctx, limits);

@@ -1,6 +1,8 @@
 import type { CollectionConfig, Doc } from "../core/types.ts";
 import { hashPassword, newTokenKey, verifyPassword } from "../auth/password.ts";
 import { failed } from "./validate.ts";
+import { guestsAllowed, isGuest } from "./fields.ts";
+import { badRequest } from "../core/errors.ts";
 
 export const MIN_PASSWORD = 8;
 
@@ -16,6 +18,7 @@ export async function authInput(
   override: boolean,
   original?: Doc,
   manage = override,
+  guest = false,
 ): Promise<Record<string, unknown>> {
   if (!c.auth) return input;
   const { password, passwordConfirm, oldPassword, ...data } = input;
@@ -23,8 +26,10 @@ export async function authInput(
     delete data.passwordHash;
     delete data.tokenKey;
   }
+  // Checked on the row the transaction read, so of two upgrades at once only the first one passes.
+  if (guest && op === "update" && !isGuest(c, original)) throw badRequest("The account is not a guest.");
   const sent = password !== undefined && password !== "";
-  if (op === "create" && !sent && !data.passwordHash) {
+  if (op === "create" && !sent && !data.passwordHash && !(guest && guestsAllowed(c))) {
     throw failed(op, { password: { code: "validation_required", message: "Cannot be blank." } });
   }
   if (sent) {

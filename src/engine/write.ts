@@ -39,7 +39,10 @@ async function createRecord(a: WriteArgs): Promise<Doc> {
   const req = a.req;
   return await writeTx(req.db, async () => {
     const manage = !!c.auth && await canManage(c, { req, user: req.user, data: a.data }, a.overrideAccess);
-    const input = applyModifiers(c, await authInput(c, a.data, "create", !!a.overrideAccess, undefined, manage));
+    const input = applyModifiers(
+      c,
+      await authInput(c, a.data, "create", !!a.overrideAccess, undefined, manage, a.guest),
+    );
     const data = withDefaults(c, known(c, input));
     if (!bypass(req, a.overrideAccess)) {
       // A Where makes no sense for a row that does not exist yet, so only true allows.
@@ -73,8 +76,10 @@ async function updateRecord(a: WriteArgs & { id: string }): Promise<Doc> {
 /** The update pipeline from the read original on: hooks, validation, the write, afterChange and realtime. */
 async function applyUpdate(c: CollectionConfig, req: Req, a: WriteArgs & { id: string }, original: Doc): Promise<Doc> {
   let data = known(c, a.data);
-  const manage = !!c.auth && await canManage(c, { req, user: req.user, id: a.id, data }, a.overrideAccess);
-  const input = await authInput(c, { ...a.data, ...data }, "update", !!a.overrideAccess, original, manage);
+  // A guest being upgraded sets its own first email and password.
+  const manage = !!c.auth &&
+    (!!a.guest || await canManage(c, { req, user: req.user, id: a.id, data }, a.overrideAccess));
+  const input = await authInput(c, { ...a.data, ...data }, "update", !!a.overrideAccess, original, manage, a.guest);
   data = known(c, applyModifiers(c, input, original));
   if (!bypass(req, a.overrideAccess)) {
     for (const f of allFields(c)) {

@@ -180,6 +180,11 @@ export interface AuthConfig {
   authAlert?: { enabled: boolean };
   /** PB manageRule: who may set email/verified directly and change a password without oldPassword. */
   manage?: AccessFn;
+  /**
+   * Accounts without email or password (POST auth-as-guest), which become normal ones in place, same id
+   * (POST upgrade-guest). Off by default. `maxPerHour`: how many one IP may create, 60 when unset.
+   */
+  guest?: boolean | { maxPerHour?: number };
 }
 
 export interface CollectionConfig {
