@@ -1,4 +1,4 @@
-import { txSync } from "../core/db.ts";
+import { prepared, txSync } from "../core/db.ts";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { CollectionConfig } from "../core/types.ts";
 import { stamp } from "../core/time.ts";
@@ -38,7 +38,7 @@ export type TraceQuery = string | { filter?: string; since?: string };
 const ATTR_KEY = /^[a-z0-9_]+(\.[a-z0-9_]+)*$/i;
 
 /** Row ceiling of _spans whatever maxDays says: the cleanup job trims the oldest beyond it. */
-export const MAX_SPAN_ROWS = 1_000_000;
+export const MAX_SPAN_ROWS = 200_000;
 
 /** attributes and events each keep at most this much JSON; past it only the marker stays. */
 export const MAX_JSON = 8 << 10;
@@ -240,22 +240,27 @@ export class Spans {
   }
 
   /** Whole traces in one transaction: rootName is copied onto every span so a filter on it finds the children. */
-  insertMany(spans: SpanRecord[]): void {
-    if (!spans.length) return;
+  insertMany(spans: SpanRecord[], unsampled: SpanRecord[] = []): void {
+    if (!spans.length && !unsampled.length) return;
     const rootName = new Map<string, string>();
     for (const s of spans) if (s.root) rootName.set(s.traceId, s.name);
-    const stmt = this.db.prepare(
+    const stmt = prepared(
+      this.db,
       `INSERT OR REPLACE INTO _spans (id, "traceId", "parentId", name, kind, status, start, duration, root,
        "rootName", attributes, events, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const acc = new Map<string, Rollup>();
+    const at = (s: SpanRecord) => stamp(new Date(Math.floor(s.start / 1000)));
+    // Every root counts, sampled or not: failed and slow traces are always kept, so the figures of the kept ones alone
+    // would read worse than the app is. The admin UI's own requests stay out (ADMIN_UI_ATTR, set by the middleware).
+    for (const s of [...spans, ...unsampled]) {
+      if (s.root && !s.attributes?.[ADMIN_UI_ATTR]) {
+        roll(acc, at(s).slice(0, 13), s.name.slice(0, 500), s.status, s.duration);
+      }
+    }
     txSync(this.db, () => {
       for (const s of spans) {
-        const created = stamp(new Date(Math.floor(s.start / 1000)));
-        // The admin UI's own requests stay out of the home's figures (ADMIN_UI_ATTR, set by the HTTP middleware).
-        if (s.root && !s.attributes?.[ADMIN_UI_ATTR]) {
-          roll(acc, created.slice(0, 13), s.name.slice(0, 500), s.status, s.duration);
-        }
+        const created = at(s);
         stmt.run(
           s.id,
           s.traceId,
@@ -456,7 +461,7 @@ export class Spans {
     this.db.exec(`DELETE FROM _spans; DELETE FROM _spans_hourly`);
   }
 
-  /** Run by the __denobaseTracesCleanup__ job, in batches that release the write lock between them. */
+  /** Run by the __denobaseCleanup__ job, in batches that release the write lock between them. */
   async deleteOlderThan(date: Date): Promise<void> {
     await deleteInBatches(this.db, "_spans", "created <= ?", [stamp(date)]);
     this.#dropHoursBefore(stamp(date).slice(0, 13));

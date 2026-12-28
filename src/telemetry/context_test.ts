@@ -9,7 +9,10 @@ import { defaultSettings } from "../settings/defaults.ts";
 
 function tracer() {
   const out: SpanRecord[] = [];
-  const t = new Tracer({ insertMany: (s) => void out.push(...s) }, () => defaultSettings().traces);
+  const t = new Tracer(
+    { insertMany: (s) => void out.push(...s) },
+    () => ({ ...defaultSettings().traces, sampleRatio: 1, minDurationMs: 0 }),
+  );
   return { t, out: () => (t.flush(), out) };
 }
 

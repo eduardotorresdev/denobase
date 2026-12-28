@@ -9,7 +9,8 @@ import { tracedFetch } from "./instrument/fetch.ts";
 
 /** What a Tracer writes finished traces to (Spans on the auxiliary db, or a list in tests). */
 export interface SpanStore {
-  insertMany(spans: SpanRecord[]): void;
+  /** unsampled: roots of traces not kept, which still count in the hourly figures. */
+  insertMany(spans: SpanRecord[], unsampled?: SpanRecord[]): void;
 }
 
 /** Spans waiting for the flush beyond this are dropped and counted: tracing never grows memory without bound. */
@@ -18,6 +19,8 @@ export const MAX_PENDING = 10_000;
 export const FLUSH_BATCH = 500;
 /** A batch the busy auxiliary db refused is written again this much later, up to WRITE_TRIES times in all. */
 export const RETRY_MS = 1_000;
+/** How long a serve gathers finished traces before it writes them together. */
+export const TRACES_EVERY_MS = 1_000;
 export const WRITE_TRIES = 3;
 /** How long terminate() waits for roots still open (requests, jobs in flight) before the last flush. */
 export const DRAIN_MS = 2000;
@@ -91,6 +94,7 @@ export class Tracer implements TraceSink {
   /** Spans lost to the pending limit since start. */
   dropped = 0;
   readonly #pending: SpanRecord[] = [];
+  #unsampled: SpanRecord[] = [];
   #timer: ReturnType<typeof setTimeout> | undefined;
   /** Busy refusals of the batch now at the head of the pending ones. */
   #tries = 0;
@@ -98,7 +102,8 @@ export class Tracer implements TraceSink {
   #inflight = 0;
   #closed = false;
 
-  constructor(readonly store: SpanStore, readonly cfg: () => TraceSettings) {}
+  /** everyMs: how long a finished trace may wait for the batch it is written in (a serve). */
+  constructor(readonly store: SpanStore, readonly cfg: () => TraceSettings, readonly everyMs = 0) {}
 
   settings(): TraceSettings {
     return this.cfg();
@@ -168,9 +173,14 @@ export class Tracer implements TraceSink {
       sampled: trace.sampled,
       rootStatus: root.status,
       hasError: trace.hasError,
+      hasSlowQuery: trace.spans.some((s) => s.name === "db.query"),
       rootDuration: root.duration,
     }, c);
-    if (!keep) return;
+    if (!keep) {
+      if (!this.#closed && this.#unsampled.length < MAX_PENDING) this.#unsampled.push(root);
+      this.#schedule(this.everyMs);
+      return;
+    }
     if (this.#closed) {
       this.dropped += trace.spans.length;
       return;
@@ -187,11 +197,15 @@ export class Tracer implements TraceSink {
       return;
     }
     this.#pending.push(...spans);
-    this.#schedule();
+    if (this.#pending.length >= FLUSH_BATCH) {
+      clearTimeout(this.#timer);
+      this.#timer = undefined;
+    }
+    this.#schedule(this.#pending.length >= FLUSH_BATCH ? 0 : this.everyMs);
   }
 
   #schedule(delay = 0): void {
-    if (this.#timer !== undefined || !this.#pending.length) return;
+    if (this.#timer !== undefined || !(this.#pending.length || this.#unsampled.length)) return;
     this.#timer = setTimeout(() => {
       this.#timer = undefined;
       this.#schedule(this.#write(FLUSH_BATCH, true) ? 0 : RETRY_MS);
@@ -200,15 +214,18 @@ export class Tracer implements TraceSink {
 
   /** Writes up to max pending spans; false when a busy db refused them and they wait for a retry. */
   #write(max: number, retry: boolean): boolean {
-    if (!this.#pending.length) return true;
+    if (!this.#pending.length && !this.#unsampled.length) return true;
     const batch = this.#pending.splice(0, max);
+    const unsampled = this.#unsampled;
+    this.#unsampled = [];
     try {
-      this.store.insertMany(batch);
+      this.store.insertMany(batch, unsampled);
       this.#tries = 0;
       return true;
     } catch (e) {
       if (retry && !this.#closed && /locked|busy/i.test(String((e as Error)?.message)) && ++this.#tries < WRITE_TRIES) {
         this.#pending.unshift(...batch);
+        this.#unsampled.unshift(...unsampled);
         console.warn(`traces flush: the auxiliary db is busy, ${batch.length} spans wait ${RETRY_MS} ms`);
         return false;
       }

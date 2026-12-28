@@ -19,7 +19,13 @@ registerCollections(tt_users, tt_itens);
 async function setup() {
   const cs = [superusers, tt_users, tt_itens];
   const db = await dbWith(cs);
-  const app = createApp({ db, mailer: new MemoryMailer(), collections: cs, adminUiDir: false });
+  const app = createApp({
+    db,
+    mailer: new MemoryMailer(),
+    collections: cs,
+    adminUiDir: false,
+    settings: { traces: { sampleRatio: 1, minDurationMs: 0 } },
+  });
   const su = await app.store.collection(superusers).create(
     { email: "su@x.io", password: "12345678", passwordConfirm: "12345678" } as never,
   );

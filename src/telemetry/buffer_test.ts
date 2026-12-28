@@ -11,7 +11,7 @@ import { MemoryMailer } from "../auth/mailer.ts";
 
 function setup(over: Partial<TraceSettings> = {}) {
   const batches: SpanRecord[][] = [];
-  const cfg = { ...defaultSettings().traces, ...over };
+  const cfg = { ...defaultSettings().traces, sampleRatio: 1, minDurationMs: 0, ...over };
   const t = new Tracer({ insertMany: (s) => void batches.push(s) }, () => cfg);
   return { t, batches, cfg };
 }
@@ -106,7 +106,12 @@ Deno.test("buffer: disabled (or maxDays 0) gives the noop span and records nothi
 });
 
 Deno.test("buffer: the app's terminate() flushes what is pending", async () => {
-  const app = createApp({ db: new DatabaseSync(":memory:"), mailer: new MemoryMailer(), adminUiDir: false });
+  const app = createApp({
+    db: new DatabaseSync(":memory:"),
+    mailer: new MemoryMailer(),
+    adminUiDir: false,
+    settings: { traces: { sampleRatio: 1, minDurationMs: 0 } },
+  });
   app.tracer.startRoot("shutdown").end();
   assertEquals(app.tracer.pending, 1);
   await app.terminate();
@@ -213,7 +218,7 @@ Deno.test("tracer.root: a new trace even inside another, linked to the span it s
 Deno.test("buffer: a batch the busy db refused is written again later; past WRITE_TRIES it is dropped and counted", async () => {
   const written: string[] = [];
   let refuse = 1;
-  const cfg = { ...defaultSettings().traces };
+  const cfg = { ...defaultSettings().traces, sampleRatio: 1 };
   const t = new Tracer({
     insertMany: (s) => {
       if (refuse-- > 0) throw new Error("database is locked");

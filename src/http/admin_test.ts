@@ -152,9 +152,7 @@ Deno.test("cron: PB expressions and macros, UTC schedule, jobs API", async () =>
   // The WAL checkpoints are not jobs (the serve's scheduler runs them): they are not listed.
   assertEquals(jobs.map((j: { id: string }) => j.id), [
     "relatorio",
-    "__denobaseOAuthCleanup__",
-    "__denobaseQueueCleanup__",
-    "__denobaseTracesCleanup__",
+    "__denobaseCleanup__",
     "__pbDBOptimize__",
     "__pbLogsCleanup__",
     "__pbOTPCleanup__",

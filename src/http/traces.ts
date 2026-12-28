@@ -14,7 +14,11 @@ const since = (v: string | undefined) =>
  * The tracing middleware skips these paths, so reading traces never records new ones.
  */
 export function traceRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
-  app.use("/api/traces/*", superuser);
+  app.use("/api/traces/*", superuser, async (_c, next) => {
+    // A trace that just finished may still wait for its batch.
+    ctx.tracer.flush();
+    await next();
+  });
   app.get("/api/traces", (c) => {
     const q = c.req.query();
     return c.json(

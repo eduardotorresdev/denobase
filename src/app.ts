@@ -1,9 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import { ensureMathFunctions, openDb } from "./core/db.ts";
-import { Logs } from "./logs/mod.ts";
+import { Logs, LOGS_EVERY_MS } from "./logs/mod.ts";
 import { RequestStats } from "./telemetry/requests.ts";
 import { Spans } from "./telemetry/store.ts";
-import { Tracer } from "./telemetry/tracer.ts";
+import { Tracer, TRACES_EVERY_MS } from "./telemetry/tracer.ts";
 import type { Attrs } from "./telemetry/span.ts";
 import { systemJobs } from "./cron/mod.ts";
 import { autoBackups, backupJobs, Backups } from "./backups/mod.ts";
@@ -165,10 +165,10 @@ export function createApp(opts: AppOptions): App {
     Object.assign(settings, resolveSettings(opts.settings, loadSettings(db)));
     for (const fn of onSettingsChange) fn(settings);
   });
-  const logs = new Logs(opts.auxDb ?? openDb());
+  const logs = new Logs(opts.auxDb ?? openDb(), opts.role === "serve" ? LOGS_EVERY_MS : 0);
   const traces = new Spans(logs.db);
   const requests = new RequestStats(logs.db);
-  const tracer = new Tracer(traces, () => settings.traces);
+  const tracer = new Tracer(traces, () => settings.traces, opts.role === "serve" ? TRACES_EVERY_MS : 0);
   const role: AppRole = opts.role ?? "app";
   ensureJobsTable(db);
   ensureNodeTables(logs.db);
@@ -253,6 +253,7 @@ export function createApp(opts: AppOptions): App {
       // Roots still open (requests and jobs in flight) get DRAIN_MS to finish; what stays open after that is lost.
       await tracer.drain();
       requests.flush();
+      logs.flush();
     })();
   const app: App = {
     ...parts,

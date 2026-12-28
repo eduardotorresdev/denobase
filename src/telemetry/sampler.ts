@@ -15,10 +15,12 @@ export function headSampled(traceId: string, ratio: number): boolean {
  * and the one propagated in traceparent) dropped it.
  */
 export function keepTrace(
-  t: { sampled: boolean; rootStatus: number; hasError: boolean; rootDuration: number },
+  t: { sampled: boolean; rootStatus: number; hasError: boolean; hasSlowQuery?: boolean; rootDuration: number },
   cfg: { slowMs: number },
 ): boolean {
   if (t.hasError || t.rootStatus === SpanStatus.error) return true;
   if (cfg.slowMs > 0 && t.rootDuration >= cfg.slowMs) return true;
+  // A statement over SLOW_QUERY_MS got a span of its own: that is the evidence to keep, whatever the ratio says.
+  if (t.hasSlowQuery) return true;
   return t.sampled;
 }

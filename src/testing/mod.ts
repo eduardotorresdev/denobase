@@ -1,3 +1,4 @@
+import { DEFAULT_SETTINGS } from "../settings/mod.ts";
 import { DatabaseSync } from "node:sqlite";
 import { type App, createApp } from "../app.ts";
 import { MemoryMailer } from "../auth/mailer.ts";
@@ -116,6 +117,10 @@ export async function dbWith(cs: CollectionConfig[], db: DatabaseSync = openDb("
  * tick), in start order; reset() forgets them. Tracing must be enabled in the app's settings (it is by default).
  */
 export function collectSpans(app: App): { spans(): StoredSpan[]; reset(): void } {
+  // A test reads every span: what the defaults leave out for the size of the db comes back, unless the app chose it.
+  const cfg = app.settings.traces, std = DEFAULT_SETTINGS.traces;
+  if (cfg.sampleRatio === std.sampleRatio) cfg.sampleRatio = 1;
+  if (cfg.minDurationMs === std.minDurationMs) cfg.minDurationMs = 0;
   return {
     spans: () => {
       app.tracer.flush();
