@@ -66,6 +66,8 @@ export interface AppOptions {
   role?: AppRole;
   /** The queue's retention. */
   queue?: QueueOptions;
+  /** Gzips JSON answers of 1 KB or more for clients that take it; on by default, off when a proxy already does it. */
+  compress?: boolean;
 }
 
 export type AppRole = "app" | "serve" | "worker" | "executor" | "mcp";
@@ -232,6 +234,7 @@ export function createApp(opts: AppOptions): App {
       : bundledUi(),
     mcp,
     redactor,
+    compress: opts.compress ?? true,
   };
   const http = createHttp(ctx);
   const onTerminate: (() => unknown)[] = [];

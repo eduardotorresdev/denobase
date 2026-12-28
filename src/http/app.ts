@@ -41,6 +41,7 @@ import type { RequestStats } from "../telemetry/requests.ts";
 import { traced } from "../telemetry/instrument/child.ts";
 import { traceRoutes } from "./traces.ts";
 import type { PathRedactor } from "./redact_path.ts";
+import { compress } from "./compress.ts";
 
 export type AppEnv = { Variables: { user: AuthUser | null } };
 
@@ -72,6 +73,8 @@ export interface Ctx {
   mcp: McpHost;
   /** Paths with a credential in a segment, masked in the activity log and the request span (app.redactPath). */
   redactor: PathRedactor;
+  /** Gzips JSON answers (AppOptions.compress). */
+  compress?: boolean;
 }
 
 const SIGN_IN = /^\/api\/collections\/[^/]+\/auth-with-(password|otp)$/;
@@ -122,6 +125,7 @@ export function createHttp(ctx: Ctx): Hono<AppEnv> {
   // PB's CORS middleware: every origin by default (`--origins`), so a front on another port or host can call the
   // API; DENOBASE_ORIGINS narrows it to a comma-separated list. Preflights answer here, before auth and routes.
   app.use("*", cors({ origin: corsOrigins(), maxAge: 86400 }));
+  if (ctx.compress) app.use("*", compress());
   // A request is an entry point: what another thread committed since the last one invalidates this thread's caches.
   app.use("*", async (_c, next) => {
     syncExternalCommits(ctx.db);

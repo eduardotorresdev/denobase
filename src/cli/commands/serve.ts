@@ -32,6 +32,8 @@ export interface ServeOptions {
   mcp?: McpOptions;
   /** The queue's options (retention), for every process that opens the app: the executors run most jobs. */
   queue?: QueueOptions;
+  /** Gzips JSON answers (AppOptions.compress); on by default. */
+  compress?: boolean;
 }
 
 /** The `serve` command (src/cli/commands.ts). */
@@ -72,6 +74,7 @@ export async function serve(
       settings: opts.settings,
       mcp: opts.mcp,
       queue: opts.queue,
+      compress: opts.compress,
       storage: new FsStorage(`${dataDir}/storage`),
       auxDb,
       // Backups zip the whole data dir, so only a real pb_data-style dir enables them (never the cwd).
