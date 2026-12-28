@@ -54,6 +54,7 @@ const JOBS: [id: string, cron: string, task: Task][] = [
         new RequestStats(dbs.aux).deleteOlderThan(daysAgo(7));
       },
       oauth: () => cleanupOAuth(dbs.db),
+      issues: () => ctx.app.issues.cleanup(),
       queue: async () => {
         ctx.record({ "queue.removed": await ctx.app.queue.cleanup() });
         cleanupNodes(dbs.aux, Date.now());

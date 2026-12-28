@@ -35,8 +35,10 @@ import type { McpHost } from "../mcp/host.ts";
 import { audienceAllows, mcpRoutes } from "../mcp/http.ts";
 import { oauthRoutes } from "../oauth/mod.ts";
 import type { Spans } from "../telemetry/store.ts";
+import type { Issues } from "../issues/mod.ts";
+import { issueRoutes } from "../issues/http.ts";
 import type { Tracer } from "../telemetry/tracer.ts";
-import { ADMIN_UI_HEADER, isTraced, tracingMiddleware } from "../telemetry/instrument/http.ts";
+import { ADMIN_UI_HEADER, isTraced, routeOf, tracingMiddleware } from "../telemetry/instrument/http.ts";
 import type { RequestStats } from "../telemetry/requests.ts";
 import { traced } from "../telemetry/instrument/child.ts";
 import { traceRoutes } from "./traces.ts";
@@ -58,6 +60,8 @@ export interface Ctx {
   logs: Logs;
   tracer: Tracer;
   traces: Spans;
+  /** Unexpected errors, grouped (_issues in the auxiliary db). */
+  issues: Issues;
   /** Request counts per hour for the admin home (_requests_hourly in the auxiliary db). */
   requests: RequestStats;
   queue: Queue;
@@ -146,6 +150,7 @@ export function createHttp(ctx: Ctx): Hono<AppEnv> {
   app.onError((err, c) => {
     const e = err instanceof ApiError ? err : new ApiError(500, "Something went wrong while processing your request.");
     if (!(err instanceof ApiError)) console.error(err);
+    if (e.status === 500) ctx.issues.record(err, `${c.req.method} ${routeOf(c) ?? ""}`.trim());
     return c.json(e.toJSON(), e.status as 400);
   });
   app.notFound((c) => c.json(new ApiError(404, "The requested resource wasn't found.").toJSON(), 404));
@@ -167,6 +172,7 @@ export function createHttp(ctx: Ctx): Hono<AppEnv> {
   s3CheckRoutes(app, ctx);
   collectionRoutes(app, ctx);
   dashboardRoutes(app, ctx);
+  issueRoutes(app, ctx);
   // /oauth/* lives outside /api: its endpoints authenticate clients and browsers themselves, never by Bearer.
   mcpRoutes(app, ctx, oauthRoutes(app, ctx));
   if (ctx.adminUi) adminUiRoutes(app, ctx.adminUi);

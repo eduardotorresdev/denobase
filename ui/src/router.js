@@ -14,6 +14,7 @@ const ROUTES = {
   "#/logs": () => import("./pages/logs.js"),
   "#/traces": () => import("./pages/traces.js"),
   "#/traces/{id}": () => import("./pages/traces.js"),
+  "#/issues": () => import("./pages/issues.js"),
   "#/queries": () => import("./pages/queries.js"),
   "#/crons": () => import("./pages/crons.js"),
   "#/queue": () => import("./pages/queue.js"),
