@@ -2,6 +2,8 @@ import type { Hono } from "hono";
 import type { AppEnv } from "../http/app.ts";
 import { loginAlert, otpEnabled, otpMailFailed } from "../http/routes.ts";
 import { realIp } from "../http/logs.ts";
+import { ApiError } from "../core/errors.ts";
+import { dummyHash } from "../auth/password.ts";
 import { randomToken, sha256 } from "./pkce.ts";
 import type { CollectionConfig } from "../core/types.ts";
 import { startSession } from "./session.ts";
@@ -60,7 +62,14 @@ export function loginRoutes(app: Hono<AppEnv>, f: Flow): void {
     if (!(await mayTry(c, account))) return fail(m.tooManyAttempts, 429);
     // One answer, at one cost, for a wrong password, an unknown email and an account of another collection: the hash
     // is checked even when there is no account, so neither accounts nor collections can be told apart.
-    const ok = await o.http.s.verifyPassword(password, cred?.passwordHash || await f.dummyHash());
+    let ok: boolean;
+    try {
+      ok = await o.http.s.verifyPassword(password, cred?.passwordHash || await dummyHash());
+    } catch (e) {
+      // Too many passwords being checked right now (src/auth/bcrypt_thread.ts): the page says so, not a JSON error.
+      if (e instanceof ApiError && e.status === 429) return fail(m.tooManyAttempts, 429);
+      throw e;
+    }
     if (!col || !cred || !cred.passwordHash || !ok) {
       failed(c, account);
       return fail(m.invalidCredentials);

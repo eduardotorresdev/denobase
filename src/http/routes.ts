@@ -7,6 +7,7 @@ import { isSameAuth } from "../realtime/mod.ts";
 import { getCollection } from "../core/registry.ts";
 import { readBody, required, str, truthy, validate } from "./form.ts";
 import { authAlert } from "../auth/alert.ts";
+import { dummyHash } from "../auth/password.ts";
 import { realIp } from "./logs.ts";
 import { LEVEL } from "../logs/mod.ts";
 
@@ -156,7 +157,9 @@ export function authRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     );
     const cred = s.credentials(db, col.slug, { email: identity });
     // Same message for unknown email and wrong password so accounts can't be enumerated.
-    if (!cred || !cred.passwordHash || !(await s.verifyPassword(password, cred.passwordHash))) {
+    // PB's dummy check: an unknown email costs what a wrong password costs, so the time tells nothing either.
+    const ok = await s.verifyPassword(password, cred?.passwordHash || await dummyHash());
+    if (!cred || !cred.passwordHash || !ok) {
       throw badRequest("Failed to authenticate.");
     }
     const res = await authResponse(c, col, cred.id);
