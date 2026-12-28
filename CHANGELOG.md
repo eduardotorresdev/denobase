@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.1
+
+- Deleting thousands of records in one transaction no longer reads every list relation once per record: after the first
+  deletes, the ids the lists hold are read once.
+- S3: text files (CSV, XML, ...) are no longer served empty behind a proxy that compresses them, as Cloudflare R2 does
+  (also released as 0.9.3).
+
 ## 0.10.0
 
 Run `migrate create` after updating (new indexes) and, in tests, `test-data` again (the schema fingerprint changed). New

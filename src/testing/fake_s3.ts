@@ -30,6 +30,11 @@ export interface FakeS3Options {
   maxKeys?: number;
   /** S3's 5MB minimum for every part but the last; lowered for tests that drive multipart with small bodies. */
   minPartSize?: number;
+  /**
+   * Answers text objects as Cloudflare R2 does, compressed and with no content-length: "negotiated" only when the
+   * request accepts it, "always" even when it asks for identity.
+   */
+  compressText?: "negotiated" | "always";
 }
 
 export interface FakeS3 {
@@ -256,6 +261,13 @@ export function startFakeS3(opts: FakeS3Options = {}): FakeS3 {
             status: 206,
             headers: { ...headers, "content-range": `bytes ${start}-${end}/${size}` },
           });
+        }
+        const gzip = opts.compressText && o.type.startsWith("text/") &&
+          (opts.compressText === "always" || !req.headers.get("accept-encoding")?.includes("identity"));
+        if (gzip) {
+          // A stream on HEAD too: with no body at all Deno.serve would declare a content-length of 0.
+          const packed = new Blob([o.data.slice()]).stream().pipeThrough(new CompressionStream("gzip"));
+          return new Response(packed, { headers: { ...headers, "content-encoding": "gzip" } });
         }
         if (req.method === "HEAD") {
           return new Response(null, { headers: { ...headers, "content-length": String(size) } });

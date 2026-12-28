@@ -5,7 +5,7 @@ import { decoderFor, fromDb, isMany, quoteIdent, tableName, toDb } from "../sche
 import { perSchema, storedFields } from "../engine/fields.ts";
 import { nowStamp } from "../core/time.ts";
 import { type AggregateFields, type AggregateRow, AGGREGATES, orderByToSql, type Query } from "./query.ts";
-import { prepared } from "../core/db.ts";
+import { afterRollback, prepared, txState } from "../core/db.ts";
 import { collections } from "../core/registry.ts";
 import { traceQuery } from "../telemetry/instrument/store.ts";
 import { traced, traceSettings } from "../telemetry/instrument/child.ts";
@@ -330,6 +330,7 @@ function columns(c: CollectionConfig, data: Record<string, unknown>): [Field, SQ
 export function insert(db: DatabaseSync, c: CollectionConfig, id: string, data: Record<string, unknown>): Doc {
   const now = nowStamp();
   const cols = columns(c, data);
+  noteListed(db, c, cols);
   const names = ['"id"', '"created"', '"updated"', ...cols.map(([f]) => quoteIdent(f.name))];
   const sql = `INSERT INTO ${table(c)} (${names.join(", ")}) VALUES (${names.map(() => "?").join(", ")}) RETURNING *`;
   return decode(c, query(db, c.slug, sql, [id, now, now, ...cols.map(([, v]) => v)])[0]);
@@ -338,6 +339,7 @@ export function insert(db: DatabaseSync, c: CollectionConfig, id: string, data: 
 /** Updates the row and returns it as stored, or null when no row has that id (RETURNING *: no read after the write). */
 export function update(db: DatabaseSync, c: CollectionConfig, id: string, data: Record<string, unknown>): Doc | null {
   const cols = columns(c, data);
+  noteListed(db, c, cols);
   const sets = ['"updated" = ?', ...cols.map(([f]) => `${quoteIdent(f.name)} = ?`)];
   const sql = `UPDATE ${table(c)} SET ${sets.join(", ")} WHERE "id" = ? RETURNING *`;
   const [row] = query(db, c.slug, sql, [nowStamp(), ...cols.map(([, v]) => v), id]);
@@ -361,6 +363,7 @@ export function updateMany(
   const groups = new Map<string, { names: string[]; values: SQLInputValue[][] }>();
   for (const r of rows) {
     const cols = columns(c, r.data);
+    noteListed(db, c, cols);
     const key = cols.map(([f]) => f.name).join("\u0000");
     let g = groups.get(key);
     if (!g) groups.set(key, g = { names: cols.map(([f]) => f.name), values: [] });
@@ -395,6 +398,44 @@ export function idsHolding(db: DatabaseSync, c: CollectionConfig, field: Field, 
     : `${f} = ?`;
   const params = isMany(field) ? [JSON.stringify(id), id] : [id];
   return query(db, c.slug, `SELECT x."id" FROM ${table(c)} x WHERE ${holds}`, params).map((r) => String(r.id));
+}
+
+/** Deletes of one transaction that scan a list relation before its ids are read into memory: one scan costs less. */
+const SCANS_BEFORE_SET = 20;
+
+/** The ids each list relation of c holds, read once per transaction. May have ids no longer there, never lacks one. */
+const listedIds = (db: DatabaseSync, c: CollectionConfig) =>
+  txState(db, `listed:${c.slug}`, () => ({ asked: new Map<string, number>(), ids: new Map<string, Set<string>>() }));
+
+/** The ids a write puts in the lists already read. */
+function noteListed(db: DatabaseSync, c: CollectionConfig, cols: [Field, SQLInputValue][]): void {
+  for (const [f, v] of cols) {
+    if (f.type !== "relationship" || !isMany(f)) continue;
+    const set = listedIds(db, c).ids.get(f.name);
+    if (set) { for (const id of JSON.parse(String(v || "[]"))) set.add(id); }
+  }
+}
+
+/**
+ * Whether a list relation of c may hold id: true asks for the scan of idsHolding, false saves it. Deleting thousands
+ * of records in one transaction would otherwise read every list once per record.
+ * shortcut: raw SQL that puts an id in a list after the set was read is not seen; it stays there, as before 0.10.0.
+ */
+export function mayBeListed(db: DatabaseSync, c: CollectionConfig, field: Field, id: string): boolean {
+  const { asked, ids } = listedIds(db, c);
+  const n = (asked.get(field.name) ?? 0) + 1;
+  asked.set(field.name, n);
+  if (n <= SCANS_BEFORE_SET) return true;
+  let set = ids.get(field.name);
+  if (!set) {
+    const f = `x.${quoteIdent(field.name)}`;
+    const sql = `SELECT DISTINCT e.value AS id FROM ${table(c)} x, ` +
+      `json_each(CASE WHEN json_valid(${f}) THEN ${f} ELSE '[]' END) e`;
+    ids.set(field.name, set = new Set(query(db, c.slug, sql, []).map((r) => String(r.id))));
+    // A savepoint undone after this read may put back an id the set never saw.
+    afterRollback(db, () => ids.clear());
+  }
+  return set.has(id);
 }
 
 export function remove(db: DatabaseSync, c: CollectionConfig, id: string): void {

@@ -309,3 +309,19 @@ Deno.test("S3Storage: peek reads the first bytes, copy keeps to the version peek
     await s3.close();
   }
 });
+
+for (const compressText of ["negotiated", "always"] as const) {
+  Deno.test(`S3Storage: a text object keeps its size behind a proxy that compresses (${compressText})`, async () => {
+    const s3 = startFakeS3({ compressText });
+    try {
+      const st = new S3Storage(s3.config);
+      const body = text("id;peça\n".repeat(500));
+      await st.put("col/rec/a.csv", body, { type: "text/csv" });
+      assertEquals((await st.stat("col/rec/a.csv"))!.size, body.byteLength);
+      const got = (await st.get("col/rec/a.csv"))!;
+      assertEquals([got.size, (await readAll(got.body)).byteLength], [body.byteLength, body.byteLength]);
+    } finally {
+      await s3.close();
+    }
+  });
+}
