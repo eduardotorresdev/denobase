@@ -6,7 +6,9 @@ export const TRASH_DIR = ".pb_temp_to_delete";
 
 /**
  * PB RestoreBackup's swap: the current pb_data content (but backups/ and the trash itself) moves to
- * <trash>/pb_old_<id>, then every extracted entry moves in. Renames only, so it is quick and on one filesystem.
+ * <trash>/pb_old_<id>, then every extracted entry moves in. Renames only, so it is quick and on one filesystem; it must
+ * stay so: the serve and the other nodes still hold the old dbs mapped (MMAP_BYTES) until they exit, and writing over
+ * or truncating one would kill them mid-exit.
  */
 export async function swapDataDir(dataDir: string, extractedDir: string, id: number): Promise<void> {
   const old = `${dataDir}/${TRASH_DIR}/pb_old_${id}`;
