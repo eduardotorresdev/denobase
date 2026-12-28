@@ -93,6 +93,7 @@ export default defineSetup((app) => {
       void restoreBackup(app.queue, backups, key).catch((e) => console.error("t_restore:", e));
     }, 100);
   }
+  if (Deno.env.get("T_NO_CRONS")) { for (const s of app.queue.schedules()) app.queue.unschedule(s.id); }
   const cron = Deno.env.get("T_CRON");
   if (cron) app.queue.schedule("t_cron", cron, "t_sleep", { ms: 1 });
   // One transaction longer than its lease (S1): renewed at its BEGIN and its COMMIT, it commits on the first try.

@@ -23,6 +23,8 @@ import { enqueueDue, truncateDue } from "./scheduler.ts";
 import {
   ack,
   canceledRunning,
+  claimable,
+  type ClaimFilter,
   claimJob,
   ensureJobsTable,
   heartbeat,
@@ -50,6 +52,11 @@ export interface SupervisorOptions {
   concurrency: { normal: number; heavy: number };
   /** How to start executors, or why it cannot (shown in the health). */
   launch: Launch | { error: string };
+  /**
+   * How long the long executor may sit with no job before it stops (it takes a hundred megabytes); it comes up again
+   * for the next one. 0 or unset: it starts with the node and stays.
+   */
+  idleMs?: number;
   /** The serve's records and topics to publish (from the outbox). */
   events?: (events: OutboxEvent[]) => void;
   /** The data dir was swapped or is being restored by another node: the process must go (§16 N6). */
@@ -175,6 +182,12 @@ export class Supervisor {
   #state: SupervisorState = { scheduling: false, schedules: [], timezone: "UTC", defs: {} };
   #catalog: CatalogEntry[] = [];
   #normal?: Proc;
+  /** When the long executor was last seen with a job, or coming up: what idleMs counts from. */
+  #normalUsed = 0;
+  /** It just died: no other one until the pause passes. */
+  #resting = false;
+  /** An idle one told to stop, not gone yet. */
+  #leaving?: Promise<void>;
   #stopping = false;
   /** Executors that died before ready, in a row: the relaunch waits 1 s · 2^n (at most 60 s); reset once one is up. */
   #launchFails = 0;
@@ -240,21 +253,26 @@ export class Supervisor {
   }
 
   /**
-   * The catalog, then the long executor. A setup that fails (a broken deploy) is retried with the launch backoff and
-   * claims nothing meanwhile: no job spends a try on it (R2).
+   * The catalog, then the long executor when it always runs (see idleMs). A setup that fails (a broken deploy) is
+   * retried with the launch backoff and claims nothing meanwhile: no job spends a try on it (R2).
    */
   async #boot(): Promise<void> {
     try {
       this.#catalog = await this.#listCatalog();
       this.#launchFails = 0;
       this.#bootError = undefined;
-      if (this.#o.concurrency.normal > 0) await this.#startNormal();
     } catch (e) {
       const delay = this.#backOff();
       this.#bootError = (e as Error).message;
       console.error(`queue: executors did not start (${this.#bootError}); next try in ${delay} ms`);
-      if (!this.#stopping) setTimeout(() => !this.#stopping && !this.#normal && void this.#boot(), delay);
+      if (!this.#stopping) setTimeout(() => !this.#stopping && void this.#boot(), delay);
+      return;
     }
+    // One that does not come up is started again by the claim loop, after its backoff.
+    if (this.#o.concurrency.normal > 0 && !this.#o.idleMs && !this.#stopping) {
+      await this.#startNormal().catch((e) => console.error("queue:", e.message));
+    }
+    this.wake();
   }
 
   async #listCatalog(): Promise<CatalogEntry[]> {
@@ -278,12 +296,57 @@ export class Supervisor {
     const p = new Proc(l, argvFor(l, this.#args("normal")), (m) => this.#onDone(m));
     this.#normal = p;
     void p.exited.then(() => this.#normalExited(p));
-    await p.ready;
+    try {
+      await p.ready;
+      this.#bootError = undefined;
+    } catch (e) {
+      // Jobs wait while it does not come up: the health says why, as it does for a boot that failed.
+      if (!this.#stopping) this.#bootError = (e as Error).message;
+      throw e;
+    }
+    this.wake();
+  }
+
+  /** Brings the long executor up: at once when it always runs, else only for a job it could claim now. */
+  #wantNormal(): void {
+    if (this.#normal || this.#resting || this.#o.concurrency.normal <= 0 || !this.#catalog.length) return;
+    if (this.#o.idleMs && !claimable(this.db, this.#filter("normal", false), Date.now())) return;
+    this.#startNormal().catch((e) => !this.#stopping && console.error("queue:", e.message));
+  }
+
+  /**
+   * Stops the long executor once it sat idle for idleMs. It leaves #normal in the same turn that saw it with no job
+   * and claims dispatch in one turn too, so no job is ever sent to one that is leaving; the next job brings up another.
+   */
+  #restNormal(): void {
+    const p = this.#normal;
+    if (!this.#o.idleMs || !p) return;
+    const now = Date.now();
+    if (!p.up || this.#count("normal")) this.#normalUsed = now;
+    else if (now - this.#normalUsed >= this.#o.idleMs) {
+      this.#normal = undefined;
+      const left = this.#leaving = this.#closeProc(p).finally(() => {
+        if (this.#leaving === left) this.#leaving = undefined;
+      });
+    }
+  }
+
+  /** Ends an executor with no job in it: its stdin closes, which it leaves on; killed if it does not in 2 s. */
+  async #closeProc(p: Proc): Promise<void> {
+    // Still loading, it would only read that once up: it holds nothing, so it goes at once.
+    if (!p.up) p.kill();
+    void p.close();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([p.exited, new Promise((r) => (timer = setTimeout(r, 2_000)))]);
+    clearTimeout(timer);
+    p.kill();
   }
 
   /** The long executor died (or was killed for a stuck job): its jobs are given back quarantined (§16 N5). */
   #normalExited(p: Proc): void {
-    if (this.#normal === p) this.#normal = undefined;
+    // It was told to stop, with no job in it.
+    if (this.#normal !== p) return;
+    this.#normal = undefined;
     const delay = this.#launchFailed(p);
     for (const f of this.#inflight.values()) {
       if (f.proc !== p || f.settled) continue;
@@ -293,11 +356,11 @@ export class Supervisor {
         (out, now) => requeue(this.db, f.owner, "The executor it ran in stopped.", out, now, true, false, this.#deaths),
       );
     }
-    if (!this.#stopping && !this.#launchError) {
-      setTimeout(() => {
-        if (!this.#stopping && !this.#normal) this.#startNormal().catch((e) => console.error("queue:", e.message));
-      }, Math.max(1_000, delay));
-    }
+    this.#resting = true;
+    setTimeout(() => {
+      this.#resting = false;
+      this.wake();
+    }, Math.max(1_000, delay));
     this.wake();
   }
 
@@ -330,6 +393,10 @@ export class Supervisor {
     return this.#catalog.filter((c) => c.queue === q).map((c) => c.name);
   }
 
+  #filter(queue: QueueName, isolate: boolean): ClaimFilter {
+    return { queue, names: this.#names(queue), isolate, deaths: this.#deaths };
+  }
+
   #count(slot: Slot): number {
     let n = 0;
     for (const f of this.#inflight.values()) if (f.slot === slot) n++;
@@ -359,18 +426,22 @@ export class Supervisor {
     if (Date.now() < this.#launchHold || this.#launchError) return false;
     const { normal, heavy } = this.#o.concurrency;
     const slots: [Slot, QueueName, number][] = [
-      ["normal", "normal", this.#normal ? normal : 0],
+      // Only once it is up: a job claimed earlier would spend its own time limit on the start.
+      ["normal", "normal", this.#normal?.up ? normal : 0],
       // One quarantine slot: a job given back after a crash runs alone, which tells the culprit (§16 N5).
       ["isolated", "normal", Math.min(1, normal)],
       ["heavy", "heavy", heavy],
     ];
     let took = false;
+    this.#wantNormal();
     for (const [slot, queue, max] of slots) {
       if (this.#count(slot) >= max) continue;
-      const filter = { queue, names: this.#names(queue), isolate: slot === "isolated", deaths: this.#deaths };
+      const filter = this.#filter(queue, slot === "isolated");
       const row = claimJob(this.db, filter, this.#o.nodeId, Date.now());
       if (row) (this.#dispatch(row, slot), took = true);
     }
+    // After the claims: a job due now goes to the executor still up.
+    if (!took) this.#restNormal();
     return took;
   }
 
@@ -684,12 +755,9 @@ export class Supervisor {
       f.proc?.kill();
     }
     this.#inflight.clear();
-    if (this.#normal) {
-      await this.#normal.close();
-      const p = this.#normal;
-      await Promise.race([p.exited, new Promise((r) => setTimeout(r, 2_000))]);
-      p.kill();
-    }
+    const p = this.#normal;
+    this.#normal = undefined;
+    await Promise.all([p && this.#closeProc(p), this.#leaving]);
     await this.#loop;
     this.#safe(() => removeNode(this.aux, this.#o.nodeId));
     this.db.close();
