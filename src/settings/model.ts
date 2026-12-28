@@ -82,4 +82,6 @@ export interface Settings {
   traces: TraceSettings;
   /** Denobase-only: OAuth for the MCP. */
   oauth: OAuthSettings;
+  /** Denobase-only: how many days the send log (_notifications) is kept; 0 keeps everything. */
+  notifications: { maxDays: number };
 }

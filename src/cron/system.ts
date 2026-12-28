@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { deleteExpiredOtps } from "../auth/otp.ts";
 import { Logs } from "../logs/mod.ts";
+import { cleanupSendLog } from "../notifications/cleanup.ts";
 import { cleanupOAuth } from "../oauth/tables.ts";
 import { cleanupNodes } from "../queue/nodes.ts";
 import type { Queue } from "../queue/queue.ts";
@@ -54,6 +55,10 @@ const JOBS: [id: string, cron: string, task: Task][] = [
         new RequestStats(dbs.aux).deleteOlderThan(daysAgo(7));
       },
       oauth: () => cleanupOAuth(dbs.db),
+      notifications: async () => {
+        const { maxDays } = ctx.settings.notifications;
+        if (maxDays > 0) await cleanupSendLog(dbs.db, daysAgo(maxDays));
+      },
       queue: async () => {
         ctx.record({ "queue.removed": await ctx.app.queue.cleanup() });
         cleanupNodes(dbs.aux, Date.now());
