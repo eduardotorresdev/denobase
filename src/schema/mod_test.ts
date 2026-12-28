@@ -31,7 +31,10 @@ Deno.test("auth collection gets implicit columns, unique email index and FK for 
   ]);
   assertEquals(t.columns.find((c) => c.name === "cargo")?.references, "cargos");
   assertEquals(t.columns.find((c) => c.name === "tags")?.references, undefined);
-  assertEquals(t.indexes, [{ name: "idx_users_email", columns: ["email"], unique: true }]);
+  assertEquals(t.indexes, [
+    { name: "idx_users_email", columns: ["email"], unique: true },
+    { name: "fk_users_cargo", columns: ["cargo"], unique: false },
+  ]);
 });
 
 Deno.test("toDb/fromDb round-trip json, hasMany, checkbox and PB zero values", () => {

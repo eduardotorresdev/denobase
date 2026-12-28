@@ -56,6 +56,8 @@ export interface CompiledQuery {
   joinParams: Param[];
   orderBy: string;
   ruleJoins: RuleJoin[];
+  /** A join may repeat a row (hasMany, back-relation, @collection): the caller must dedupe. */
+  fansOut: boolean;
 }
 
 export interface SortField {
@@ -81,6 +83,8 @@ interface Join {
   table: string;
   alias: string;
   on?: string;
+  /** Finds at most one row (a lookup by id in a table), so it cannot repeat the base row. */
+  one?: boolean;
 }
 
 interface MultiMatch {
@@ -99,7 +103,7 @@ interface Resolved {
    * The bare stored column behind a COALESCEd base column of TEXT affinity, for the comparisons where the COALESCE
    * cannot change the answer: they then reach the column's index, which COALESCE(col, '') hides from SQLite.
    */
-  bare?: { column: string; sortable: boolean };
+  bare?: { column: string; sortable: boolean; zero: "" | 0; nullable: boolean };
   nullFallback?: NullFallback;
   multiMatch?: MultiMatch;
   afterBuild?: (sql: string) => string;
@@ -121,6 +125,8 @@ function fail(reason: string): ApiError {
 
 const q = quoteIdent;
 const col = (alias: string, name: string) => `${q(alias)}.${q(name)}`;
+/** a op b as b op' a. */
+const FLIPPED = { "<": ">", "<=": ">=", ">": "<", ">=": "<=" } as const;
 const NOT = (sql: string) => `NOT (${sql})`;
 const joinSql = (j: Join) => `LEFT JOIN ${j.table} ${q(j.alias)}${j.on ? ` ON ${j.on}` : ""}`;
 /** The alias a table takes inside the multi-match subquery, which repeats the path of the main query. */
@@ -326,6 +332,7 @@ export class PbCompiler {
   private readonly baseAlias: string;
   private readonly staticInfo: Record<string, unknown>;
   private n = 0;
+  private fansOut = false;
   private where = "";
   private orderBy = "";
 
@@ -349,7 +356,7 @@ export class PbCompiler {
   sort(fields: SortField[]): this {
     if (fields.length > SORT_EXPR_LIMIT) throw fail("max sort expressions limit reached");
     const parts: string[] = [];
-    for (const s of fields) {
+    for (const [i, s] of fields.entries()) {
       if (s.name.length > MAX_SORT_FIELD_LENGTH) throw fail("max sort field length limit reached");
       if (s.name === "@random") {
         parts.push("RANDOM()");
@@ -368,8 +375,10 @@ export class PbCompiler {
       if (r.params.length > 0 || r.id === "" || r.id.toLowerCase() === "null") {
         throw fail(`invalid sort field "${s.name}"`);
       }
-      // A column that is never empty orders the same without the COALESCE, which would hide its index.
-      parts.push(`${r.bare?.sortable ? r.bare.column : r.id} ${s.direction}`);
+      // A column that is never empty orders the same without the COALESCE, which would hide its index. So does the
+      // last key on a text column: NULL and '' only trade places among rows that tie.
+      const bare = r.bare && (r.bare.sortable || (r.bare.zero === "" && i === fields.length - 1));
+      parts.push(`${bare ? r.bare!.column : r.id} ${s.direction}`);
     }
     if (parts.length) this.orderBy = `ORDER BY ${parts.join(", ")}`;
     return this;
@@ -388,6 +397,7 @@ export class PbCompiler {
       joinParams: jp.params,
       orderBy: o.sql,
       ruleJoins: [...this.ruleJoins],
+      fansOut: this.fansOut,
     };
   }
 
@@ -473,7 +483,8 @@ export class PbCompiler {
       case "<=":
       case ">":
       case ">=":
-        sql = `${left.id} ${base} ${right.id}`;
+        sql = this.indexable(left, base, right) ?? this.indexable(right, FLIPPED[base], left) ??
+          `${left.id} ${base} ${right.id}`;
         break;
       default:
         throw fail(`unknown expression operator "${op}"`);
@@ -505,12 +516,24 @@ export class PbCompiler {
     return r.params.length > 0 && !this.hasEmptyParam(r) && !this.isEmptyIdentifier(r);
   }
 
-  private bareAgainstText(column: Resolved, value: Resolved): string | undefined {
-    if (!column.bare || column.afterBuild || value.params.length !== 1 || value.id !== `{:${value.params[0]}}`) {
-      return undefined;
-    }
-    const v = this.values.get(value.params[0]);
-    return typeof v === "string" && v !== "" ? `${column.bare.column} = ${value.id}` : undefined;
+  /**
+   * `COALESCE(col, zero) op value` on the bare column, so its index serves it. They differ only on NULL, which reads
+   * as the zero value: when zero op value holds, OR col IS NULL keeps those rows. Only a value of the column's own
+   * kind (a text for a text column, a number for a numeric one), where affinity converts nothing.
+   */
+  private indexable(column: Resolved, op: "=" | "<" | "<=" | ">" | ">=", value: Resolved): string | undefined {
+    const { bare } = column;
+    if (!bare || column.afterBuild) return undefined;
+    const literal = value.id === "0" || value.id === "1";
+    const bound = value.params.length === 1 && value.id === `{:${value.params[0]}}`;
+    if (!literal && !bound) return undefined;
+    const v = literal ? Number(value.id) : this.values.get(value.params[0]);
+    if (typeof v !== typeof bare.zero || v === "") return undefined;
+    const z = bare.zero;
+    const n = v as typeof z;
+    const zeroMatches = op === "=" ? z === n : op === "<" ? z < n : op === "<=" ? z <= n : op === ">" ? z > n : z >= n;
+    const sql = `${bare.column} ${op} ${value.id}`;
+    return zeroMatches && bare.nullable ? `(${sql} OR ${bare.column} IS NULL)` : sql;
   }
 
   /** PB resolveEqualExpr: "" and NULL compare equal unless a side disables the fallback (json, functions). */
@@ -529,7 +552,7 @@ export class PbCompiler {
     // col = 'x' (x a non-empty string) is false wherever COALESCE(col, '') = 'x' is: NULL only where the COALESCE
     // gives '' != 'x'. The bare column lets SQLite use its index; TEXT affinity leaves a string param as is.
     if (eq) {
-      const bare = this.bareAgainstText(l, r) ?? this.bareAgainstText(r, l);
+      const bare = this.indexable(l, "=", r) ?? this.indexable(r, "=", l);
       if (bare) return bare;
     }
     if (this.isKnownNonEmpty(l) || this.isKnownNonEmpty(r)) {
@@ -657,6 +680,7 @@ export class PbCompiler {
 
   private registerJoin(join: Join, c?: CollectionConfig): void {
     const { alias } = join;
+    if (!join.one || c?.view) this.fansOut = true;
     if (!this.ctx.allowHidden && c) {
       // A collection without read access is superuser-only: PB treats all its fields as hidden.
       if (!c.access?.read || c.access.read === LOCKED) {
@@ -763,7 +787,7 @@ export class PbCompiler {
     if (!auth || !c) return NULL;
     if (PLAIN_AUTH_FIELDS.has(fieldName.slice("@request.auth.".length))) return this.staticField(s.props.slice(1));
     this.hop(s, c, `__auth_${c.slug}`, (_, to) => [
-      { table: q(c.slug), alias: to, on: `${col(to, "id")} = ${this.param(auth.record.id).id}` },
+      { table: q(c.slug), alias: to, on: `${col(to, "id")} = ${this.param(auth.record.id).id}`, one: true },
     ]);
     s.props = s.props.slice(2);
     return this.activeProps(s, fieldName);
@@ -876,8 +900,13 @@ export class PbCompiler {
       if (field.hasMany) s.withMultiMatch = true;
       this.hop(s, target, `${s.alias}_${field.name}`, (from, to) => {
         const rel = col(from, field.name), je = `__je_${to}`;
-        const join = (id: string): Join => ({ table: q(target.slug), alias: to, on: `${col(to, "id")} = ${id}` });
-        return field.hasMany ? [{ table: jsonEach(rel), alias: je }, join(col(je, "value"))] : [join(rel)];
+        const on = (id: string): Join => ({
+          table: q(target.slug),
+          alias: to,
+          on: `${col(to, "id")} = ${id}`,
+          one: !field.hasMany,
+        });
+        return field.hasMany ? [{ table: jsonEach(rel), alias: je }, on(col(je, "value"))] : [on(rel)];
       });
     }
     throw fail(`failed to resolve field "${fieldName}"`);
@@ -949,8 +978,15 @@ export class PbCompiler {
       const sql = json ? jsonExtract(col(alias, name), "") : read(alias);
       return modifier === "lower" ? `LOWER(${sql})` : sql;
     }, json ? NullFallback.Disabled : undefined);
-    if (!s.withMultiMatch && s.alias === this.baseAlias && !modifier && textAffinity(field)) {
-      out.bare = { column: col(s.alias, name), sortable: neverEmpty(c, field) };
+    if (!s.withMultiMatch && s.alias === this.baseAlias && !modifier && !json && !isMany(field)) {
+      const zero = textAffinity(field) ? "" : 0;
+      const system = !c.view && (name === "id" || name === "created" || name === "updated");
+      out.bare = {
+        column: col(s.alias, name),
+        zero,
+        nullable: !system,
+        sortable: zero === "" && neverEmpty(c, field),
+      };
     }
 
     // Only auth records with a public email may be matched on it.

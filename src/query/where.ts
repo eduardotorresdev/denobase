@@ -7,6 +7,8 @@ export interface SqlFragment {
   sql: string;
   params: (string | number | null)[];
   joins: string[];
+  /** A join to a view may repeat a row (nothing holds its id to a key). */
+  fansOut?: boolean;
 }
 
 type Param = string | number | null;
@@ -17,7 +19,7 @@ interface Ctx {
   joins: string[];
   /** Same relation path reuses one join so `cargo.a && cargo.b` stays one row. */
   joinAliases: Map<string, string>;
-  counter: { n: number };
+  counter: { n: number; fansOut?: boolean };
   /** Values become SQL literals instead of params: a CREATE VIEW cannot bind parameters. */
   inline?: boolean;
   /** Alias prefix, so a Where compiled next to another fragment (a PB rule join) cannot reuse its aliases. */
@@ -74,7 +76,7 @@ export function whereToSqlAt(
 ): SqlFragment {
   const ctx = newCtx(all, { prefix });
   const sql = compileWhere(ctx, quoteIdent(alias), c, w, 0);
-  return { sql, params: ctx.params, joins: ctx.joins };
+  return { sql, params: ctx.params, joins: ctx.joins, fansOut: ctx.counter.fansOut };
 }
 
 function compileWhere(ctx: Ctx, alias: string, c: CollectionConfig, w: Where, depth: number): string {
@@ -112,13 +114,17 @@ function targetOf(ctx: Ctx, f: Extract<Field, { type: "relationship" }>): Collec
   return target;
 }
 
-/** The alias a single relation's row is joined under; the same path from the same row reuses its join. */
+/**
+ * The alias a single relation's row is joined under; the same path from the same row reuses its join. Named and written
+ * as the PB compiler does it, so a Where and a filter or sort on one relation are the same join.
+ */
 function joinOne(ctx: Ctx, alias: string, f: Field, target: CollectionConfig): string {
   const col = `${alias}.${quoteIdent(f.name)}`;
   let ja = ctx.joinAliases.get(col);
   if (!ja) {
-    ctx.joinAliases.set(col, ja = nextAlias(ctx, "j"));
-    ctx.joins.push(`LEFT JOIN ${quoteIdent(target.slug)} AS ${ja} ON ${ja}."id" = ${col}`);
+    ctx.joinAliases.set(col, ja = quoteIdent(`${ctx.prefix ?? ""}${alias.slice(1, -1)}_${f.name}`));
+    if (target.view) ctx.counter.fansOut = true;
+    ctx.joins.push(`LEFT JOIN ${quoteIdent(target.slug)} ${ja} ON ${ja}."id" = ${col}`);
   }
   return ja;
 }
@@ -175,9 +181,16 @@ function literal(p: Param): string {
   return `'${p.replaceAll("'", "''")}'`;
 }
 
-function list(ctx: Ctx, f: Field, v: unknown, op: string): string[] {
+/** The body of IN (...), "" for an empty list. */
+function list(ctx: Ctx, f: Field, v: unknown, op: string): string {
   if (!Array.isArray(v)) throw badRequest(`"${op}" expects an array.`);
-  return v.map((x) => push(ctx, toParam(f, x)));
+  const params = v.map((x) => toParam(f, x));
+  // One JSON parameter for lists of one kind: a single statement for every size, and no cap on how many values.
+  const kind = typeof params[0];
+  if (!ctx.inline && params.length > 1 && params.every((p) => p !== null && typeof p === kind)) {
+    return `SELECT value FROM json_each(${push(ctx, JSON.stringify(params))})`;
+  }
+  return params.map((p) => push(ctx, p)).join(", ");
 }
 
 /** An empty single relation is stored NULL (its foreign key) but may be '' in data migrated from PB. */
@@ -197,11 +210,11 @@ function scalarCond(ctx: Ctx, e: string, f: Field, op: string, v: unknown): stri
     }
     case "in": {
       const ph = list(ctx, f, v, op);
-      return ph.length ? `${e} IN (${ph.join(", ")})` : "0=1";
+      return ph ? `${e} IN (${ph})` : "0=1";
     }
     case "not_in": {
       const ph = list(ctx, f, v, op);
-      return ph.length ? `(${e} IS NULL OR ${e} NOT IN (${ph.join(", ")}))` : "1=1";
+      return ph ? `(${e} IS NULL OR ${e} NOT IN (${ph}))` : "1=1";
     }
     case "like":
       return `fold(${e}) LIKE fold(${push(ctx, likePattern(v))}) ESCAPE '\\'`;

@@ -77,8 +77,8 @@ Deno.test("tracing: a record POST is a server root with record, tx and hook chil
   const r = await app.http.request(URL);
   await r.body?.cancel();
   const list = collected.spans().find((s) => s.name === "record.list tr_pedidos")!;
-  // COUNT, then the page itself.
-  assertEquals(list.attributes["db.statements"], 2);
+  // The page alone: it is not full, so it already tells the total.
+  assertEquals(list.attributes["db.statements"], 1);
 });
 
 /** A SELECT that takes well over SLOW_QUERY_MS: it counts to some millions. */
@@ -189,7 +189,7 @@ Deno.test("tracing: a 4xx answer is recorded but leaves the root unset", async (
   assertEquals([root.status, root.attributes["http.response.status_code"]], [0, 400]);
 });
 
-Deno.test("tracing: batch sub-requests are children of one trace, each item is its own server span under the batch root", async () => {
+Deno.test("tracing: batch sub-requests are children of one trace, each item is its own record span under the batch root", async () => {
   const { app, collected } = await setup();
   const res = await app.http.request("/api/batch", {
     method: "POST",
@@ -203,8 +203,6 @@ Deno.test("tracing: batch sub-requests are children of one trace, each item is i
   const spans = collected.spans();
   assertEquals(new Set(spans.map((s) => s.traceId)).size, 1);
   assertEquals(spans.filter((s) => s.root).map((s) => s.name), ["POST /api/batch"]);
-  const items = spans.filter((s) => s.kind === 1 && !s.root);
-  assertEquals(items.map((s) => s.name), ["POST /api/collections/:c/records", "POST /api/collections/:c/records"]);
   assertEquals(spans.some((s) => s.name.startsWith("batch[")), false);
   assertEquals(named(spans, "record.create tr_pedidos").length, 2);
 });

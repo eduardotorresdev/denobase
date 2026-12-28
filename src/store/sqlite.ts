@@ -70,20 +70,17 @@ function body(
 ): {
   sql: string;
   params: SQLInputValue[];
-  /**
-   * Only joins (relation paths fanning out on hasMany) can repeat a row: DISTINCT is paid only then, as PB does. That
-   * holds for views too: PB requires a view's id to be unique, and a DISTINCT over a view makes SQLite materialize and
-   * compare every row of it before LIMIT, however few the page shows.
-   */
-  joined: boolean;
+  distinct: boolean;
 } {
   const f = fragment(c, where);
-  const joins = [...(pb?.joins ?? []), ...f.joins].join(" ");
+  const joins = [...new Set([...(pb?.joins ?? []), ...f.joins])].join(" ");
   const conds = [f.sql, pb?.where].filter(Boolean);
   const cond = conds.length === 0 ? "" : conds.length === 1 ? conds[0]! : conds.map((x) => `(${x})`).join(" AND ");
   return {
     sql: `FROM ${table(c)} ${joins}${cond ? ` WHERE ${cond}` : ""}`,
-    joined: joins.length > 0,
+    // DISTINCT makes SQLite read and compare every matching row before LIMIT: only for a join that can repeat one (or
+    // over a view, whose own rows may repeat).
+    distinct: !!f.fansOut || !!pb?.fansOut || (!!c.view && joins.length > 0),
     params: [...(pb?.joinParams ?? []), ...f.params, ...(pb?.params ?? [])],
   };
 }
@@ -107,7 +104,7 @@ export function findMany(db: DatabaseSync, c: CollectionConfig, q: Query = {}, p
     : q.offset
     ? [q.offset]
     : [];
-  const sql = `SELECT ${b.joined ? "DISTINCT " : ""}${t}.* ${b.sql} ${order}${page}`;
+  const sql = `SELECT ${b.distinct ? "DISTINCT " : ""}${t}.* ${b.sql} ${order}${page}`;
   const rows = query(db, c.slug, sql, [...b.params, ...pageParams]);
   const dec = rowDecoder(c);
   const out = new Array<Doc>(rows.length);
@@ -115,11 +112,20 @@ export function findMany(db: DatabaseSync, c: CollectionConfig, q: Query = {}, p
   return out;
 }
 
+/** Whether a view's rows cannot repeat an id: a builder view keyed by its source id, or grouped by its id column. */
+export function uniqueId(c: CollectionConfig): boolean {
+  const q = c.view;
+  if (!q) return true;
+  if (q.sql !== undefined || deps.collections().find((x) => x.slug === q.from)?.view) return false;
+  if (Object.values(q.select).some((v) => (typeof v === "string" ? v : v.path ?? "").includes("."))) return false;
+  return q.groupBy?.length ? q.groupBy.length === 1 && q.groupBy[0] === q.select.id : q.select.id === "id";
+}
+
 export function count(db: DatabaseSync, c: CollectionConfig, where?: Where, pb?: CompiledQuery): number {
   const b = body(c, where, pb);
   // A view may repeat an id (a SELECT the database cannot hold to a key): the total counts ids, as PB's
   // COUNT(DISTINCT id), while the page lists every row it selects.
-  const n = b.joined || c.view ? `COUNT(DISTINCT ${table(c)}."id")` : "COUNT(*)";
+  const n = b.distinct || (c.view && !uniqueId(c)) ? `COUNT(DISTINCT ${table(c)}."id")` : "COUNT(*)";
   const sql = `SELECT ${n} AS n ${b.sql}`;
   return Number(query(db, c.slug, sql, b.params)[0].n);
 }
@@ -197,6 +203,12 @@ export function remove(db: DatabaseSync, c: CollectionConfig, id: string): void 
   query(db, c.slug, sql, [id]);
 }
 
+/** Whether a row has this id, reading only the primary key's index. */
+export function exists(db: DatabaseSync, c: CollectionConfig, id: string): boolean {
+  const sql = `SELECT 1 FROM ${table(c)} WHERE "id" = ?`;
+  return query(db, c.slug, sql, [id]).length > 0;
+}
+
 /** Whether another row already holds value in field (the unique check validate() cannot see). */
 export function taken(db: DatabaseSync, c: CollectionConfig, f: Field, value: unknown, exceptId: string): boolean {
   const sql = `SELECT 1 FROM ${table(c)} WHERE ${quoteIdent(f.name)} = ? AND "id" != ? LIMIT 1`;
@@ -217,7 +229,7 @@ export function allExist(db: DatabaseSync, targetSlug: string, ids: string[]): b
 /** The raw row (stored columns as SQLite has them), for relaying a delete to another thread. */
 export function selectRow(db: DatabaseSync, slug: string, id: string): Row | undefined {
   const sql = `SELECT * FROM ${table({ slug })} WHERE "id" = ?`;
-  return db.prepare(sql).get(id) as Row | undefined;
+  return prepared(db, sql).get(id) as Row | undefined;
 }
 
 /** Puts a raw row back as it was (selectRow's output); only inside a transaction that will roll it back. */

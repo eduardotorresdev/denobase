@@ -31,7 +31,8 @@ export async function runFieldHooks(
   originalDoc?: Doc,
 ): Promise<void> {
   for (const f of allFields(c)) {
-    const hooks = f.hooks?.[kind] ?? [];
+    const hooks = f.hooks?.[kind];
+    if (!hooks?.length) continue;
     await traceHook(c, kind, hooks.length, async () => {
       for (const h of hooks) {
         const v = await h({ req, value: data[f.name], data, originalDoc, operation });

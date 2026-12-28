@@ -1,9 +1,9 @@
-import type { CollectionConfig, Doc } from "../core/types.ts";
+import { type Doc, LOCKED, type Where } from "../core/types.ts";
 import { andWhere, parsePbSort } from "../query/mod.ts";
 import * as sql from "../store/sqlite.ts";
-import { bypass, coll, guarded, readWhere } from "./access.ts";
+import { access, bypass, coll, guarded, readWhere } from "./access.ts";
 import type { ByIdArgs, FindArgs, ListResult, QueryArgs } from "./args.ts";
-import { type ExpandMemo, present, type PresentArgs } from "./present.ts";
+import { presentMany } from "./present.ts";
 import { traced } from "../telemetry/instrument/child.ts";
 import { checkRuleFields, compileRead, requestInfo, sortFields } from "./request.ts";
 
@@ -27,9 +27,12 @@ async function list(a: FindArgs): Promise<ListResult> {
   const where = andWhere(a.where, accessWhere);
   const perPage = Math.min(Math.max(1, Math.trunc(a.perPage ?? 30)), MAX_PER_PAGE);
   const page = Math.max(1, Math.trunc(a.page ?? 1));
-  const totalItems = a.skipTotal ? -1 : sql.count(a.req.db, c, where, pb);
-  const raws = sql.findMany(a.req.db, c, { where, limit: perPage, offset: (page - 1) * perPage }, pb);
-  const items = await presentAll(c, raws, a);
+  const offset = (page - 1) * perPage;
+  const raws = sql.findMany(a.req.db, c, { where, limit: perPage, offset }, pb);
+  // A page that is not full is the last one: the total is already known, unless a view repeats ids.
+  const last = raws.length < perPage && (raws.length > 0 || page === 1) && sql.uniqueId(c);
+  const totalItems = a.skipTotal ? -1 : last ? offset + raws.length : sql.count(a.req.db, c, where, pb);
+  const items = await presentMany(c, raws, a);
   const totalPages = a.skipTotal ? -1 : Math.ceil(totalItems / perPage);
   return { page, perPage, totalItems, totalPages, items };
 }
@@ -42,14 +45,7 @@ export async function query(a: QueryArgs): Promise<Doc[]> {
   // Sorting goes through the PB compiler so relation paths join like PB sort does.
   const pb = await compileRead(a.req, c, { sort: sortFields(q) }, null, bypass(a.req, a.overrideAccess));
   const raws = sql.findMany(a.req.db, c, { ...q, where }, pb);
-  return await presentAll(c, raws, a);
-}
-
-async function presentAll(c: CollectionConfig, raws: Doc[], a: PresentArgs): Promise<Doc[]> {
-  const memo: ExpandMemo = new Map();
-  const out: Doc[] = [];
-  for (const raw of raws) out.push(await present(c, raw, a, memo));
-  return out;
+  return await presentMany(c, raws, a);
 }
 
 export async function count(a: Omit<QueryArgs, "expand" | "showHidden">): Promise<number> {
@@ -66,5 +62,37 @@ export function findById(a: ByIdArgs): Promise<Doc> {
 
 async function view(a: ByIdArgs): Promise<Doc> {
   const c = coll(a.collection);
-  return present(c, await guarded(a.req, c, "read", a.id, a.overrideAccess), a);
+  const raw = await guarded(a.req, c, "read", a.id, a.overrideAccess);
+  return (await presentMany(c, [raw], a))[0];
+}
+
+/** Ids per read: the list travels as one parameter, this only bounds what is held at once. */
+const IDS_PER_READ = 500;
+
+/**
+ * findById for many ids, keyed by id: the read rule still answers per id, and the ids whose rule gives the same answer
+ * share one statement. Denied and missing ones are left out, as expand does.
+ */
+export async function findByIds(
+  a: Omit<ByIdArgs, "id" | "fields"> & { ids: readonly string[] },
+): Promise<Map<string, Doc>> {
+  const c = coll(a.collection);
+  const groups = new Map<string, { where: Where; ids: string[] }>();
+  for (const id of a.ids) {
+    let where: Where = {};
+    if (!bypass(a.req, a.overrideAccess)) {
+      const r = await access(c, "read", { req: a.req, user: a.req.user, id });
+      if (r === LOCKED || r === false) continue;
+      if (r !== true) where = r;
+    }
+    groups.getOrInsertComputed(JSON.stringify(where), () => ({ where, ids: [] })).ids.push(id);
+  }
+  const raws: Doc[] = [];
+  for (const { where, ids } of groups.values()) {
+    for (let i = 0; i < ids.length; i += IDS_PER_READ) {
+      const some = { id: { in: ids.slice(i, i + IDS_PER_READ) } };
+      raws.push(...sql.findMany(a.req.db, c, { where: andWhere(some, where) }));
+    }
+  }
+  return new Map((await presentMany(c, raws, a)).map((d) => [d.id, d]));
 }

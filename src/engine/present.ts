@@ -3,7 +3,7 @@ import { collectionId, getCollection } from "../core/registry.ts";
 import { allFields, SECRET_FIELDS } from "./fields.ts";
 import { bypass } from "./access.ts";
 import type { FindArgs } from "./args.ts";
-import { find, findById } from "./read.ts";
+import { find, findById, findByIds } from "./read.ts";
 
 /** The read pipeline a record goes through before leaving: hooks, field access, hidden/email strip, expand, fields. */
 
@@ -63,6 +63,28 @@ export async function present(
   return opts.expand || opts.fields || "expand" in out
     ? sortKeys(opts.fields ? pickFields(out, opts.fields) : out)
     : out;
+}
+
+/** present() over a page, its single and multi relation expands read in one statement per relation instead of per id. */
+export async function presentMany(c: CollectionConfig, raws: readonly Doc[], opts: PresentArgs): Promise<Doc[]> {
+  const { req } = opts;
+  const memo: ExpandMemo = new Map();
+  for (const [name, nested] of opts.expand ? expandGroups(opts.expand) : []) {
+    const f = allFields(c).find((x) => x.name === name);
+    if (f?.type !== "relationship") continue;
+    const ids = new Set(
+      raws.flatMap((d) => (Array.isArray(d[name]) ? d[name] as string[] : [d[name]])).filter(Boolean),
+    );
+    const expand = nested.join(",");
+    // One record that fails to read (a hook that throws) must cost only itself: leave them all to the read by id.
+    const found = await findByIds({ collection: f.relationTo, req, ids: [...ids] as string[], expand })
+      .catch(() => null);
+    if (!found) continue;
+    for (const id of ids) memo.set(`${f.relationTo}|${id}|${expand}`, Promise.resolve(found.get(id as string) ?? null));
+  }
+  const out: Doc[] = [];
+  for (const raw of raws) out.push(await present(c, raw, opts, memo));
+  return out;
 }
 
 /** PB unhides hidden fields for superusers, except the password and tokenKey it never exports. */
@@ -163,7 +185,8 @@ function sortKeys(doc: Doc): Doc {
 /** One list's expand lookups: a related id repeated across the page's items is read once (key collection|id|nested). */
 export type ExpandMemo = Map<string, Promise<Doc | null>>;
 
-async function expandDoc(req: Req, c: CollectionConfig, doc: Doc, expand: string, memo?: ExpandMemo): Promise<void> {
+/** "a,a.b,c" as relation -> nested paths. */
+function expandGroups(expand: string): Map<string, string[]> {
   const groups = new Map<string, string[]>();
   for (const path of expand.split(",").map((s) => s.trim()).filter(Boolean)) {
     const [head, ...rest] = path.split(".");
@@ -171,6 +194,11 @@ async function expandDoc(req: Req, c: CollectionConfig, doc: Doc, expand: string
     if (rest.length) list.push(rest.join("."));
     groups.set(head, list);
   }
+  return groups;
+}
+
+async function expandDoc(req: Req, c: CollectionConfig, doc: Doc, expand: string, memo?: ExpandMemo): Promise<void> {
+  const groups = expandGroups(expand);
   const out: Record<string, unknown> = {};
   for (const [name, nested] of groups) {
     const f = allFields(c).find((x) => x.name === name);

@@ -1,4 +1,4 @@
-import type { CollectionConfig, IdConfig, Req } from "../core/types.ts";
+import type { CollectionConfig, Doc, IdConfig, Req } from "../core/types.ts";
 import { newId, txState } from "../core/db.ts";
 import * as sql from "../store/sqlite.ts";
 import { allFields, perSchema, storedFields } from "./fields.ts";
@@ -30,7 +30,7 @@ export function recordId(req: Req, c: CollectionConfig, raw: unknown, override?:
     throw bad("validation_max_text_constraint", `Must be no more than ${rule.max} character(s).`);
   }
   if (!rule.pattern.test(id)) throw bad("validation_invalid_format", "Invalid value format.");
-  if (sql.findOne(req.db, c, id)) {
+  if (sql.exists(req.db, c, id)) {
     throw bad("validation_pk_invalid", "The record primary key is invalid or already exists.");
   }
   return id;
@@ -40,7 +40,7 @@ export function recordId(req: Req, c: CollectionConfig, raw: unknown, override?:
 function generated(req: Req, c: CollectionConfig, generate: () => string): string {
   for (let attempt = 0; attempt < 8; attempt++) {
     const id = generate();
-    if (!sql.findOne(req.db, c, id)) return id;
+    if (!sql.exists(req.db, c, id)) return id;
   }
   return generate();
 }
@@ -60,11 +60,15 @@ export function checkDb(
   data: Record<string, unknown>,
   op: "create" | "update",
   id: string,
+  original?: Doc,
 ) {
   const errs: Record<string, { code: string; message: string }> = {};
   for (const f of storedFields(c)) {
     const v = data[f.name];
     if (v === undefined || v === null || v === "") continue;
+    // What the row already holds passed when it was written, and the unique index and the foreign key keep it so. A
+    // hasMany has no foreign key: its targets may be gone, and PB refuses them again.
+    if (original && v === original[f.name]) continue;
     if (f.unique && sql.taken(req.db, c, f, v, id)) {
       errs[f.name] = { code: "validation_not_unique", message: "Value must be unique." };
     }

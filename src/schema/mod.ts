@@ -99,7 +99,19 @@ export function collectionToTable(c: CollectionConfig | CollectionShape): TableD
       ...(i.where ? { where: i.where } : {}),
     });
   }
+  // A delete of the target looks its rows up here (the foreign key check), and so does <collection>_via_<field>:
+  // without an index each one reads the whole table. A full index that starts with the column already serves both.
+  for (const col of columns) {
+    if (col.references && !indexes.some((i) => i.columns[0] === col.name && !("where" in i))) {
+      indexes.push(relationIndex(c.slug, col.name));
+    }
+  }
   return { name, columns, indexes };
+}
+
+/** The index under a single relation's foreign key; its prefix keeps it apart from a declared index's default name. */
+export function relationIndex(slug: string, field: string): TableDef["indexes"][number] {
+  return { name: `fk_${slug}_${field}`, columns: [field], unique: false };
 }
 
 /** DDL for one column, as used by CREATE TABLE and ADD COLUMN. */

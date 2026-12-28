@@ -72,6 +72,7 @@ export async function compileRead(
       const f = whereToSqlAt(rj.collection, rj.alias, r, all, `__r${i}_`);
       cond = f.sql;
       pb.joins.push(...f.joins);
+      pb.fansOut ||= !!f.fansOut;
       pb.params.push(...f.params);
     }
     const id = `${quoteIdent(rj.alias)}."id"`;

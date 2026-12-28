@@ -302,6 +302,7 @@ export class Realtime {
         expand: opts.query.expand || undefined,
         fields: opts.query.fields || undefined,
         perPage: 1,
+        skipTotal: true,
       });
       return r.items[0] ?? null;
     } catch {

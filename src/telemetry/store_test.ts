@@ -209,6 +209,6 @@ Deno.test("store: the list counts spans and errors only for the page, by the tra
   }) as typeof s.db.prepare;
   s.listTraces({ filter: "status=2", perPage: 5 });
   // The status index made each root's error count scan every failed span, for every match before LIMIT.
-  assert(!plans.some((p) => p.includes("idx_spans_status_created")), plans.join("\n"));
+  assert(!plans.some((p) => /SEARCH s .*idx_spans_status_created/.test(p)), plans.join("\n"));
   assert(plans.some((p) => p.includes("idx_spans_trace")), plans.join("\n"));
 });

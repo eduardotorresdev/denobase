@@ -3,7 +3,7 @@ import { tx } from "../core/db.ts";
 import type { Migration, MigrationStatus, Snapshot } from "./types.ts";
 import { applyOps, normalizeOp } from "./ops.ts";
 import { heads, replay, topoSort } from "./graph.ts";
-import { createViews, ensureAuthColumns, opToSql, viewStatements } from "./ddl.ts";
+import { createViews, ensureAuthColumns, ensureRelationIndexes, opToSql, rebuild, viewStatements } from "./ddl.ts";
 import { quoteIdent } from "../schema/mod.ts";
 
 /** Applying migrations to a db: what is applied, what is pending, and up in one transaction. */
@@ -43,32 +43,51 @@ export async function up(db: DatabaseSync, ms: Migration[]): Promise<string[]> {
   // SQLite's documented rebuild recipe: FKs off outside the tx (the pragma is a no-op inside one), check before commit.
   const fkOn = (db.prepare("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys === 1;
   const toggle = fkOn && !db.isTransaction;
+  // Nothing to apply (every ordinary boot): no transaction, no scan of every foreign key.
+  if (!pending.length) {
+    ensureAuthColumns(db, snap);
+    ensureRelationIndexes(db, snap);
+    return [];
+  }
   if (toggle) db.exec("PRAGMA foreign_keys = OFF");
   try {
-    const applied = await apply(db, pending, snap);
-    ensureAuthColumns(db, replay(sorted));
-    return applied;
+    const end = await apply(db, pending, snap);
+    ensureAuthColumns(db, end);
+    ensureRelationIndexes(db, end);
+    return pending.map((m) => m.id);
   } finally {
     if (toggle) db.exec("PRAGMA foreign_keys = ON");
   }
 }
 
-function apply(db: DatabaseSync, pending: Migration[], start: Snapshot): Promise<string[]> {
+function apply(db: DatabaseSync, pending: Migration[], start: Snapshot): Promise<Snapshot> {
   let snap = start;
   return tx(db, (d) => {
     const ins = d.prepare(`INSERT INTO "_migrations" (id, applied) VALUES (?, ?)`);
     // A table rebuild fails while a view references it, so views come down first and go back up from the end state.
-    if (pending.length) { for (const v of viewStatements(snap)) d.exec(`DROP VIEW IF EXISTS ${quoteIdent(v.slug)}`); }
+    for (const v of viewStatements(snap)) d.exec(`DROP VIEW IF EXISTS ${quoteIdent(v.slug)}`);
     for (const m of pending) {
       // Normalized against the live shape: a branch may repeat what an already-applied sibling did.
-      for (const op of m.ops.flatMap((o) => normalizeOp(snap, o))) {
-        for (const sql of opToSql(op, snap)) d.exec(sql);
-        snap = applyOps(snap, [op]);
+      // Column changes in a row on one table share one rebuild: each is a full copy of the table.
+      let copy: { slug: string; before: Snapshot } | undefined;
+      const flush = () => {
+        if (copy) { for (const sql of rebuild(copy.slug, snap, copy.before)) d.exec(sql); }
+        copy = undefined;
+      };
+      for (const raw of m.ops) {
+        for (const op of normalizeOp(snap, raw)) {
+          const column = op.op === "alterField" || op.op === "removeField";
+          if (!column || copy?.slug !== op.slug) flush();
+          if (column) copy ??= { slug: op.slug, before: snap };
+          else for (const sql of opToSql(op, snap)) d.exec(sql);
+          snap = applyOps(snap, [op]);
+        }
       }
+      flush();
       ins.run(m.id, new Date().toISOString());
     }
-    if (pending.length) createViews(d, snap);
+    createViews(d, snap);
     if (d.prepare("PRAGMA foreign_key_check").all().length) throw new Error("migration left foreign key violations");
-    return pending.map((m) => m.id);
+    return snap;
   });
 }

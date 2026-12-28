@@ -1,8 +1,7 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { DatabaseSync, StatementSync } from "node:sqlite";
-import { type CollectionConfig, type Doc, type Field, LOCKED, type Where } from "../core/types.ts";
+import { type CollectionConfig, type Doc, type Field, LOCKED } from "../core/types.ts";
 import { ApiError } from "../core/errors.ts";
-import { quoteIdent } from "../schema/mod.ts";
 import { create, find, findById, makeReq, overrideDeps, remove, update } from "./mod.ts";
 import { orderByToSql } from "../store/query.ts";
 import { createStore } from "../store/mod.ts";
@@ -23,23 +22,6 @@ function fromDb(f: Field, v: unknown): unknown {
   if (f.type === "checkbox") return v === 1;
   return v;
 }
-function whereToSql(_c: CollectionConfig, w: Where): { sql: string; params: (string | number | null)[]; joins: [] } {
-  const parts: string[] = [];
-  const params: (string | number | null)[] = [];
-  for (const [k, v] of Object.entries(w)) {
-    if (k === "and" || k === "or") {
-      const subs = (v as Where[]).map((x) => whereToSql(_c, x));
-      parts.push(`(${subs.map((s) => s.sql).join(k === "and" ? " AND " : " OR ")})`);
-      subs.forEach((s) => params.push(...s.params));
-    } else {
-      const op = v as { equals?: string };
-      parts.push(`${quoteIdent(k)} = ?`);
-      params.push(op.equals as string);
-    }
-  }
-  return { sql: parts.join(" AND ") || "1=1", params, joins: [] };
-}
-
 const log: string[] = [];
 const cargos: CollectionConfig = {
   slug: "cargos",
@@ -122,7 +104,6 @@ function setup() {
   const restore = overrideDeps({
     toDb,
     fromDb,
-    whereToSql,
     tableName: (s) => s,
     orderByToSql,
     collections: () => [cargos, users, cofre, negado, catalogo],

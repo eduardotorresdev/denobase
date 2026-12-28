@@ -101,7 +101,7 @@ async function save(
   const errs = {};
   const files = await prepareFiles(c, data, originalDoc, errs);
   validate(c, { ...originalDoc, ...data }, operation, errs);
-  checkDb(req, c, data, operation, id);
+  checkDb(req, c, data, operation, id, originalDoc);
   await before("beforeChange");
   // PB's FileField uploads before the row is written and deletes the new files if the save or commit fails.
   await storeFiles(req, c, id, files);
@@ -162,7 +162,7 @@ async function updateEmConjunto(
     const data = known(c, applyModifiers(c, known(c, it.data), original));
     const errs = {};
     validate(c, { ...original, ...data }, "update", errs);
-    checkDb(req, c, data, "update", it.id);
+    checkDb(req, c, data, "update", it.id, original);
     prontos.push({ id: it.id, data, original });
   }
   const docs = sql.updateMany(req.db, c, prontos);

@@ -77,7 +77,9 @@ export function ensureMathFunctions(db: DatabaseSync): void {
 }
 
 /** Lower case without accents ("Ação" -> "acao"): what `~`/like compare, since SQLite's LIKE folds ASCII only. */
-export const foldText = (s: string): string => s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+export const foldText = (s: string): string =>
+  // deno-lint-ignore no-control-regex
+  /^[\x00-\x7f]*$/.test(s) ? s.toLowerCase() : s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
 
 /** Prepared statements per connection, by SQL. A cap keeps the IN lists of every size from growing it forever. */
 const statements = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
