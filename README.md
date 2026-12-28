@@ -17,7 +17,7 @@ deno add jsr:@denobase/denobase
 Import it under the bare key `denobase` (what `deno add` writes to your `deno.json`):
 
 ```json
-{ "imports": { "denobase": "jsr:@denobase/denobase@^0.9.1" } }
+{ "imports": { "denobase": "jsr:@denobase/denobase@^0.10.0" } }
 ```
 
 ## Usage
@@ -89,6 +89,8 @@ remove).
   `serve`; `DENOBASE_STOP_GRACE_MS` sets it), then gives the rest back with no try spent, as `stopped`. Keep the grace
   under your orchestrator's stop timeout: a process killed before that leaves its jobs to lapse, and the lapse spends a
   try.
+- In `serve` the process that runs normal jobs starts with the first job and stops after 90 s idle
+  (`DENOBASE_EXECUTOR_IDLE_MS`; `0` keeps it). `worker` keeps its own.
 - An in-memory db runs jobs inline after the commit. A bare `createApp` on a db file (a script) only enqueues: nodes run
   the jobs. Consuming there is explicit: `app.queue.drain()` (refused while a node is live), or `app.queue.runHere()` of
   its own job when no node is up. Tests call `app.queue.drain()`.
@@ -199,6 +201,8 @@ await req.store.tx(async (tx) => {
 
 ## Documentation
 
+- [docs/beyond-pocketbase.md](./docs/beyond-pocketbase.md): what it does that PocketBase does not, all opt-in.
+- [CHANGELOG.md](./CHANGELOG.md): what changed, and what to check when updating.
 - [AGENTS.md](./AGENTS.md): the conventions and the shape of the public API.
 - [CONTRACTS.md](./CONTRACTS.md): what each module exposes and depends on.
 - `mod.ts` is the public API; anything a consumer needs is exported from it.

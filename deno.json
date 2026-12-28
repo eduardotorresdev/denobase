@@ -1,6 +1,6 @@
 {
   "name": "@denobase/denobase",
-  "version": "0.9.2",
+  "version": "0.10.0",
   "exports": {
     ".": "./mod.ts",
     "./testing": "./src/testing/mod.ts"
@@ -60,6 +60,8 @@
       "mod.ts",
       "src/",
       "README.md",
+      "CHANGELOG.md",
+      "docs/beyond-pocketbase.md",
       "LICENSE",
       "THIRD_PARTY_NOTICES.md",
       "AGENTS.md",
