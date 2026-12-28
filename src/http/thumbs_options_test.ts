@@ -36,6 +36,12 @@ Deno.test("defineCollection and registerCollections refuse invalid thumbs, namin
   );
   assertThrows(() => registerCollections(bad as CollectionConfig), Error, "Must be in a valid format.");
   assertEquals(collections.some((c) => c.slug === "to_bad"), false);
+  const format = { slug: "to_bad", fields: [{ name: "img", type: "file", thumbFormats: ["webp", "jxl"] }] };
+  assertThrows(
+    () => defineCollection(format as unknown as CollectionConfig),
+    Error,
+    `collection "to_bad": invalid field "img" thumbFormats: "jxl" Must be one of: webp, avif.`,
+  );
   // Fine sizes pass.
   defineCollection({ slug: "to_ok", fields: [{ name: "img", type: "file", thumbs: ["10x10f"] }] });
 });

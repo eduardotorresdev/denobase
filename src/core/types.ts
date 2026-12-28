@@ -110,6 +110,8 @@ export type Field =
     mimeTypes?: string[];
     /** Extra thumb sizes ("WxH") clients may ask for, besides PB's 100x100. */
     thumbs?: string[];
+    /** Formats the field's thumbs may also be served in, by the request's Accept; on a tie the first listed wins. */
+    thumbFormats?: ("webp" | "avif")[];
     /** Downloads need a file token and pass the collection's read access. */
     protected?: boolean;
   });

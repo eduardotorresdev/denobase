@@ -68,6 +68,7 @@ Deno.test("local -> S3: copies, skips same size, overwrites another size, ignore
     await put(t.local, "c1/r1/b.txt", "bravo");
     await put(t.local, "c1/r2/c.txt", "charlie");
     await put(t.local, "c1/r2/thumbs_c.png/10x10_c.png", "thumb");
+    await t.local.put("c1/r2/thumbs_c.png/10x10_c.png.webp", new Uint8Array(3), { type: "image/webp" });
     await put(t.local, "stray.txt", "not a record file");
     await t.switchTo(fake.config);
     // Already there with the same size: skipped; another size: overwritten.
@@ -85,14 +86,15 @@ Deno.test("local -> S3: copies, skips same size, overwrites another size, ignore
     const s = t.mig.status()!;
     assertEquals(
       [s.status, s.total, s.processed, s.copied, s.skipped, s.failed],
-      ["done", 4, 4, 3, 1, 0],
+      ["done", 5, 5, 4, 1, 0],
     );
     assertEquals(new TextDecoder().decode(fake.objects.get("c1/r2/c.txt")!.data), "charlie");
     assertEquals(fake.objects.get("c1/r1/a.txt")!.type, "text/plain");
     assert(fake.objects.has("c1/r2/thumbs_c.png/10x10_c.png"));
+    assertEquals(fake.objects.get("c1/r2/thumbs_c.png/10x10_c.png.webp")?.type, "image/webp");
     assert(!fake.objects.has("stray.txt"));
     // Not asked to: the source stays.
-    assertEquals(t.local.files.size, 5);
+    assertEquals(t.local.files.size, 6);
   } finally {
     await fake.close();
   }

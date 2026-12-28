@@ -4,11 +4,12 @@ import jpeg from "jpeg-js";
 import { GifReader, GifWriter } from "omggif";
 import { Unzlib, zlibSync } from "fflate";
 import { ascii, concat, u16be, u16le, u24le, u32be, u32le } from "./bytes.ts";
+import type { ThumbFormat } from "./thumb_format.ts";
 
 /**
  * The image half of PB's filesystem.CreateThumb (disintegration/imaging): decode by magic bytes (first frame of a
- * GIF, EXIF orientation applied), Resize/Fit/Fill with imaging's Linear filter, encode back. Pure JS plus one WASM
- * decoder (WebP), so it runs wherever the package does, JSR included.
+ * GIF, EXIF orientation applied), Resize/Fit/Fill with imaging's Linear filter, encode back. Pure JS plus WASM codecs
+ * (WebP, and AVIF to encode), so it runs wherever the package does, JSR included.
  */
 
 /** Non-premultiplied RGBA, 8 bits per channel, like Go's image.NRGBA. */
@@ -467,6 +468,28 @@ export function encodeImage(img: Rgba, as: "jpeg" | "gif" | "png"): Uint8Array {
   if (as === "gif") return encodeGif(img);
   return encodePng({ width: img.width, height: img.height, data: img.data, channels: 4, depth: 8 });
 }
+
+/** WebP holds at most this many pixels a side. */
+const MAX_WEBP_SIDE = 16_383;
+
+/**
+ * An image in one of the formats PB has no encoder for (a field's thumbFormats); null when the format cannot hold it.
+ * Each WASM encoder loads on its first use: most apps never ask for one.
+ */
+export async function encodeModern(img: Rgba, as: ThumbFormat): Promise<Uint8Array | null> {
+  if (as === "webp" && Math.max(img.width, img.height) > MAX_WEBP_SIDE) return null;
+  // A copy, so the encoder gets a buffer that holds this image alone.
+  const px = new ImageData(new Uint8ClampedArray(img.data), img.width, img.height);
+  if (as === "webp") {
+    const { default: encode } = await import("@jsquash/webp/encode.js");
+    return new Uint8Array(await encode(px, { quality: 80 }));
+  }
+  const { default: encode } = await import("@jsquash/avif/encode.js");
+  return new Uint8Array(await encode(px, { quality: 55, speed: 8 }));
+}
+
+/** Whether b is a GIF of more than one frame. */
+export const isAnimatedGif = (b: Uint8Array): boolean => sniffFormat(b) === "gif" && new GifReader(b).numFrames() > 1;
 
 /** Go's palette.Plan9, the palette image/gif.Encode quantizes to when no options are given. */
 const PLAN9: number[][] = (() => {

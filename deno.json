@@ -29,7 +29,8 @@
     "fast-png": "npm:fast-png@^8.0.0",
     "jpeg-js": "npm:jpeg-js@^0.4.4",
     "omggif": "npm:omggif@^1.0.10",
-    "@jsquash/webp": "npm:@jsquash/webp@^1.5.0"
+    "@jsquash/webp": "npm:@jsquash/webp@^1.5.0",
+    "@jsquash/avif": "npm:@jsquash/avif@^2"
   },
   "fmt": {
     "lineWidth": 120,
