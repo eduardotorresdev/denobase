@@ -34,6 +34,11 @@ async function readChunk(
   return buf.subarray(0, n);
 }
 
+const gzipped = (res: Response) => res.headers.get("content-encoding") === "gzip";
+
+/** The object's size as declared, or null: the length of a compressed answer is not it. */
+const declaredSize = (res: Response) => gzipped(res) ? null : res.headers.get("content-length");
+
 function info(key: string, res: Response, size: number): BlobInfo {
   const lm = res.headers.get("last-modified");
   return { key, size, type: res.headers.get("content-type") ?? "", modified: lm ? new Date(lm) : new Date(0) };
@@ -137,16 +142,27 @@ export class S3Storage implements BlobStore {
       const st = await this.stat(key);
       return st ? { ...st, body: new Blob([]).stream() } : null;
     }
-    const total = res.headers.get("content-range")?.match(/\/(\d+)$/)?.[1];
-    const size = Number(total ?? res.headers.get("content-length") ?? 0);
-    return { ...info(key, res, size), body: res.body ?? new Blob([]).stream() };
+    const size = res.headers.get("content-range")?.match(/\/(\d+)$/)?.[1] ?? declaredSize(res);
+    let body = res.body ?? new Blob([]).stream();
+    // Asked for identity, fetch no longer decompresses by itself: a proxy that compresses anyway is undone here.
+    if (gzipped(res)) body = body.pipeThrough(new DecompressionStream("gzip"));
+    if (size !== null) return { ...info(key, res, Number(size)), body };
+    // The size was left out anyway: it is never taken for 0, the object is read to learn it.
+    const all = await new Response(body).bytes();
+    return { ...info(key, res, all.byteLength), body: new Blob([all]).stream() };
   }
 
   async stat(key: string): Promise<BlobInfo | null> {
     const res = await this.client.send({ method: "HEAD", key }, [404]);
     await res.body?.cancel();
     if (res.status === 404) return null;
-    return info(key, res, Number(res.headers.get("content-length") ?? 0));
+    const size = declaredSize(res);
+    if (size !== null) return info(key, res, Number(size));
+    const read = await this.get(key);
+    if (!read) return null;
+    const { body, ...found } = read;
+    await body.cancel();
+    return found;
   }
 
   async delete(key: string): Promise<void> {
