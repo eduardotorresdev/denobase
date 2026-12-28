@@ -45,7 +45,7 @@ async function setup(opts: { dataDir?: string; db?: DatabaseSync } = {}) {
 
 Deno.test("admin APIs are superuser-only, like PB RequireSuperuserAuth", async () => {
   const t = await setup();
-  for (const path of ["/api/settings", "/api/logs", "/api/crons", "/api/backups"]) {
+  for (const path of ["/api/settings", "/api/logs", "/api/logs/stats/hourly", "/api/crons", "/api/backups"]) {
     assertEquals((await t.call("GET", path, undefined, "")).status, 401, path);
     assertEquals((await t.call("GET", path, undefined, t.userToken)).status, 403, path);
   }
@@ -108,6 +108,11 @@ Deno.test("logs: every request is logged, errors at level 8, with PB's list/filt
   assertEquals((await t.call("GET", "/api/logs/nope")).status, 404);
   const stats = (await t.call("GET", "/api/logs/stats")).json;
   assert(stats[0].total >= 2 && /^\d{4}-\d\d-\d\d \d\d:00:00\.000Z$/.test(stats[0].date));
+  // Ours, beside PB's: the same hours, with the errors of each.
+  const hourly = (await t.call("GET", "/api/logs/stats/hourly")).json;
+  assertEquals(hourly.map((r: { date: string }) => r.date), stats.map((r: { date: string }) => r.date));
+  assertEquals(hourly.reduce((n: number, r: { errors: number }) => n + r.errors, 0), 2);
+  assertEquals((await t.call("GET", "/api/logs/stats/hourly?filter=nope%20~~%201")).status, 400);
   // Reading logs successfully is not logged (PB SkipSuccessActivityLog).
   const before = (await t.call("GET", "/api/logs?perPage=1")).json.totalItems;
   assertEquals((await t.call("GET", "/api/logs?perPage=1")).json.totalItems, before);

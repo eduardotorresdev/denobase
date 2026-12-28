@@ -1091,3 +1091,113 @@ Deno.test("an open live connection does not hold a serve leaving for another nod
     await e.close();
   }
 });
+
+const serveUp = (e: Env) => () => e.app.queue.health().nodes.some((n) => n.alive && n.kind === "serve");
+const linux = { ...opts, ignore: Deno.build.os !== "linux" };
+
+Deno.test(
+  "a serve's executor comes up for a job, leaves once idle, and comes back for the next one",
+  linux,
+  async () => {
+    const e = await env();
+    try {
+      // No schedule: the hourly cleanups would bring the executor up in the middle of a check.
+      const serve = serveWith(e, { DENOBASE_EXECUTOR_IDLE_MS: "1500", T_NO_CRONS: "1" });
+      await until("serve up", serveUp(e));
+      // Its catalog is read and nothing is due: no executor waits for work.
+      assertEquals(await family(serve.pid), [serve.pid]);
+      // Scheduled for later, quarantined or unknown jobs are not work for it either.
+      await e.app.queue.enqueue("t_sleep", {}, { runAt: Date.now() + 3_600_000 });
+      e.app.db.exec(`UPDATE _jobs SET name = 't_nobody', runAt = 0`);
+      await new Promise((r) => setTimeout(r, 2_500));
+      assertEquals(await family(serve.pid), [serve.pid]);
+
+      const pidOf = (id: string) => runs(e).find((x) => x.job === id)!.pid;
+      const first = await e.app.queue.enqueue("t_sleep", { ms: 10 });
+      await until("the first ran", done(e, first.id));
+      await until("idle, it left", () => !alive(pidOf(first.id)));
+      // Longer than the idle limit: a running job is never idleness.
+      const long = await e.app.queue.enqueue("t_sleep", { ms: 4_000 });
+      await until("the long one ran", done(e, long.id));
+      assert(pidOf(long.id) !== pidOf(first.id));
+      await until("it left again", () => !alive(pidOf(long.id)));
+      // The quarantined run has a process of its own: the shared one stays down for it.
+      const alone = await e.app.queue.enqueue("t_sleep", { ms: 1_500 }, { runAt: Date.now() + 3_600_000 });
+      e.app.db.prepare(`UPDATE _jobs SET isolate = 1, runAt = 0 WHERE id = ?`).run(alone.id);
+      await until("it runs", () => status(e, alone.id) === "running");
+      await new Promise((r) => setTimeout(r, 500));
+      assertEquals((await family(serve.pid)).length, 2);
+      await until("the quarantined one ran", done(e, alone.id));
+      for (const id of [first.id, long.id, alone.id]) {
+        const r = e.app.queue.get(id)!;
+        assertEquals([r.status, r.attempts, r.history.length], ["done", 1, 1]);
+      }
+    } finally {
+      await e.close();
+    }
+  },
+);
+
+Deno.test("DENOBASE_EXECUTOR_IDLE_MS=0 keeps the serve's executor up from the boot on", linux, async () => {
+  const e = await env();
+  try {
+    const serve = serveWith(e, { DENOBASE_EXECUTOR_IDLE_MS: "0" });
+    await until("serve up", serveUp(e));
+    const before = await family(serve.pid);
+    assertEquals(before.length, 2);
+    await new Promise((r) => setTimeout(r, 3_000));
+    assertEquals(await family(serve.pid), before);
+  } finally {
+    await e.close();
+  }
+});
+
+Deno.test("jobs landing as the idle executor leaves run once, on their first try", opts, async () => {
+  const e = await env();
+  try {
+    serveWith(e, { DENOBASE_EXECUTOR_IDLE_MS: "300" });
+    await until("serve up", serveUp(e));
+    const ids: string[] = [];
+    // The gaps walk across the moment it leaves (its idle limit, seen by a poll of 1 s).
+    for (let gap = 200; gap <= 1_700; gap += 125) {
+      const j = await e.app.queue.enqueue("t_sleep", { ms: 1 });
+      ids.push(j.id);
+      await until(`ran after a gap of ${gap} ms`, done(e, j.id));
+      await new Promise((r) => setTimeout(r, gap));
+    }
+    for (const id of ids) {
+      const r = e.app.queue.get(id)!;
+      assertEquals([r.status, r.attempts, r.requeues, r.history.length], ["done", 1, 0, 1], JSON.stringify(r.history));
+    }
+    assertEquals(runs(e).map((x) => x.job), ids);
+    assert(new Set(runs(e).map((x) => x.pid)).size > 1, "the executor never left");
+  } finally {
+    await e.close();
+  }
+});
+
+Deno.test("a serve stopped as its executor comes up or leaves loses no job and spends no try", opts, async () => {
+  const e = await env();
+  try {
+    const ids: string[] = [];
+    // SIGTERM from the claim of a job through its executor's start, run and idle stop.
+    for (let wait = 0; wait <= 3_000; wait += 500) {
+      const serve = serveWith(e, { DENOBASE_EXECUTOR_IDLE_MS: "300" });
+      await until("serve up", serveUp(e));
+      ids.push((await e.app.queue.enqueue("t_sleep", { ms: 50 })).id);
+      await new Promise((r) => setTimeout(r, wait));
+      serve.kill("SIGTERM");
+      assertEquals((await exited(serve, `stop after ${wait} ms`, 15_000)).code, 0);
+      const r = e.app.queue.get(ids.at(-1)!)!;
+      assert(["pending", "done"].includes(r.status), `${wait} ms: ${r.status} ${r.error}`);
+    }
+    serveProc(e);
+    await until("all ran", () => ids.every((id) => done(e, id)()));
+    for (const id of ids) {
+      const r = e.app.queue.get(id)!;
+      assertEquals([r.status, r.attempts, r.requeues], ["done", 1, 0], JSON.stringify(r.history));
+    }
+  } finally {
+    await e.close();
+  }
+});

@@ -127,14 +127,19 @@ function listPage(route) {
       const p = PERIODS[s.period];
       const since = p ? new Date(Date.now() - p.ms).toISOString().replace("T", " ") : "";
       const q = (o) => new URLSearchParams({ ...o, since }).toString();
-      const [list, stats, sum] = await Promise.all([
+      const [list, figures] = await Promise.all([
         app.pb.send(`/api/traces?${q({ filter, sort: "-start", page: s.page, perPage: s.perPage })}`, {
           requestKey: "traces-list",
         }),
-        app.pb.send(`/api/traces/stats?${q({ filter })}`, { requestKey: "traces-stats" }),
-        app.pb.send(`/api/traces/stats?${q({ filter, groupBy: "total" })}`, { requestKey: "traces-total" }),
+        app.pb.send(`/api/traces/stats/hourly?${q({ filter })}`, { requestKey: "traces-stats" }),
       ]);
-      Object.assign(s, { sum, stats, items: list.items, totalItems: list.totalItems, totalPages: list.totalPages });
+      Object.assign(s, {
+        sum: figures.total,
+        stats: figures.hours,
+        items: list.items,
+        totalItems: list.totalItems,
+        totalPages: list.totalPages,
+      });
     });
 
   function reload() {

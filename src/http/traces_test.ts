@@ -47,7 +47,10 @@ Deno.test("traces API: 401 without auth and 403 for a regular user on every rout
   const t = await setup();
   const id = "a".repeat(32);
   for (
-    const [m, p] of [["GET", "/api/traces"], ["GET", "/api/traces/stats"], ["GET", `/api/traces/${id}`], [
+    const [m, p] of [["GET", "/api/traces"], ["GET", "/api/traces/stats"], ["GET", "/api/traces/stats/hourly"], [
+      "GET",
+      `/api/traces/${id}`,
+    ], [
       "DELETE",
       "/api/traces",
     ]]
@@ -91,6 +94,11 @@ Deno.test("traces API: list, filter, view with logs, stats, truncate; reading ne
   assertEquals(stats.json.length, 1);
   assertEquals(stats.json[0].total, 2);
   assertEquals(typeof stats.json[0].p95, "number");
+  const hourly = await t.call("GET", "/api/traces/stats/hourly");
+  assertEquals(hourly.json, {
+    hours: stats.json,
+    total: (await t.call("GET", "/api/traces/stats?groupBy=total")).json,
+  });
   const slowest = await t.call("GET", "/api/traces/stats?groupBy=name");
   assertEquals(slowest.json.length, 2);
 

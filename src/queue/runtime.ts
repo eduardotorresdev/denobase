@@ -30,6 +30,15 @@ export function stopGraceMs(def: number): number {
   return Number.isFinite(v) && v >= 0 && Deno.env.get("DENOBASE_STOP_GRACE_MS") !== undefined ? v : def;
 }
 
+/**
+ * How long a serve's long executor stays up with no job (DENOBASE_EXECUTOR_IDLE_MS; 0 keeps it up from the boot on).
+ * Over a minute by default: with a schedule of every minute it stays up instead of starting again for each run.
+ */
+export function executorIdleMs(): number {
+  const v = Deno.env.get("DENOBASE_EXECUTOR_IDLE_MS")?.trim();
+  return v && Number(v) >= 0 ? Number(v) : 90_000;
+}
+
 export function nodeId(kind: string): string {
   return `${kind}:${hostname()}:${Deno.pid}:${crypto.randomUUID().slice(0, 8)}`;
 }
@@ -106,6 +115,7 @@ export async function startServeQueue(app: App, o: ServeQueueOptions = {}): Prom
       setup: app.setup,
       concurrency: { normal, heavy },
       launch,
+      idleMs: executorIdleMs(),
     },
     state: state(),
   });

@@ -168,6 +168,14 @@ function hfigures(b: HBucket): TraceFigures {
   };
 }
 
+/** Nearest-rank percentiles of rows holding a duration d, its rank rn and their count n. */
+const PERCENTILES = [50, 95, 99].map((p) => `IFNULL(MIN(CASE WHEN rn >= 0.${p} * n THEN d END), 0) AS p${p}`).join(
+  ", ",
+);
+
+/** Hour of a root, as PB's logs stats write it. */
+const HOUR = `strftime('%Y-%m-%d %H:00:00', "_spans"."created")`;
+
 /**
  * The page's roots first, then each one's count and errors from its own spans: the counts run only for the rows
  * returned, never for every matching root before ORDER BY/LIMIT. Both read the traceId index (`+status` keeps the
@@ -361,9 +369,7 @@ export class Spans {
          COUNT(*) OVER (${partition}) AS n
        FROM "_spans" WHERE ${where.sql})
        SELECT value, IFNULL(MAX(n), 0) AS total, IFNULL(SUM(st = 2), 0) AS errors,
-         IFNULL(MIN(CASE WHEN rn >= 0.50 * n THEN d END), 0) AS p50,
-         IFNULL(MIN(CASE WHEN rn >= 0.95 * n THEN d END), 0) AS p95,
-         IFNULL(MIN(CASE WHEN rn >= 0.99 * n THEN d END), 0) AS p99
+         ${PERCENTILES}
        FROM r ${by ? "GROUP BY value" : ""} ORDER BY ${order} LIMIT ?`,
     ).all(...where.params, limit) as unknown as ({ value: AttrValue } & TraceFigures & { p99: number })[];
     return rows.map(({ value, p99, ...figures }) => ({ value, p99, figures }));
@@ -371,7 +377,7 @@ export class Spans {
 
   /** Traces per hour. */
   stats(filter?: TraceQuery): TraceStats[] {
-    return this.#figures(`strftime('%Y-%m-%d %H:00:00', "_spans"."created")`, filter, "value")
+    return this.#figures(HOUR, filter, "value")
       .map(({ value, figures, p99 }) => ({ date: `${value}.000Z`, ...figures, p99 }));
   }
 
@@ -379,6 +385,30 @@ export class Spans {
   overall(filter?: TraceQuery): TraceFigures & { p99: number } {
     const [{ figures, p99 }] = this.#figures(null, filter, "value");
     return { ...figures, p99 };
+  }
+
+  /**
+   * stats() and overall() together: the filter (any span of the trace, the costly part) runs once for both. Not from
+   * _spans_hourly even without a filter: it leaves the admin UI's traces out and counts the unsampled ones, so its
+   * figures would not match the list shown beside these.
+   */
+  hourly(filter?: TraceQuery): { hours: TraceStats[]; total: TraceFigures & { p99: number } } {
+    const where = this.#roots(filter);
+    const rows = this.db.prepare(
+      `WITH r AS MATERIALIZED (SELECT ${HOUR} AS hour, "_spans".duration AS d, "_spans".status AS st
+         FROM "_spans" WHERE ${where.sql}),
+       ranked AS (
+         SELECT hour, d, st, ROW_NUMBER() OVER (PARTITION BY hour ORDER BY d) AS rn, COUNT(*) OVER (PARTITION BY hour) AS n
+         FROM r
+         UNION ALL
+         SELECT NULL, d, st, ROW_NUMBER() OVER (ORDER BY d), COUNT(*) OVER () FROM r)
+       SELECT hour, MAX(n) AS total, SUM(st = 2) AS errors, ${PERCENTILES}
+       FROM ranked GROUP BY hour ORDER BY hour`,
+    ).all(...where.params) as unknown as ({ hour: string | null } & TraceFigures & { p99: number })[];
+    // The whole period is the group with no hour, first in the order; missing when nothing matched.
+    const [all, ...hours] = rows;
+    const { hour: _, ...total } = all ?? { hour: null, total: 0, errors: 0, p50: 0, p95: 0, p99: 0 };
+    return { hours: hours.map(({ hour, ...f }) => ({ date: `${hour}.000Z`, ...f })), total };
   }
 
   /** The slowest root names by p95 (stats?groupBy=name). */

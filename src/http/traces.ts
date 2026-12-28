@@ -44,6 +44,11 @@ export function traceRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     }
     return c.json(ctx.traces.stats(filter));
   });
+  /** The Traces page's chart and figures in one read: what stats and stats?groupBy=total answer apart. */
+  app.get(
+    "/api/traces/stats/hourly",
+    (c) => c.json(ctx.traces.hourly({ filter: c.req.query("filter"), since: since(c.req.query("since")) })),
+  );
   app.get("/api/traces/:traceId", (c) => {
     const id = c.req.param("traceId").toLowerCase();
     const trace = TRACE_ID.test(id) ? ctx.traces.getTrace(id) : null;
