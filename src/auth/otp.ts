@@ -58,7 +58,8 @@ export async function requestOtp(
   const row = db.prepare(`SELECT id FROM ${table} WHERE email = ? COLLATE NOCASE`).get(email) as
     | { id: string }
     | undefined;
-  if (!row) return { otpId };
+  // Guest accounts have a blank email, which is nobody's address.
+  if (!row || !email) return { otpId };
   const code = randomCode();
   // Code is stored hashed so a DB leak does not grant logins inside the 3 min window.
   db.prepare(

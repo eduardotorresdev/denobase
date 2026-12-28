@@ -9,6 +9,7 @@ import { systemJobs } from "./cron/mod.ts";
 import { autoBackups, backupJobs, Backups } from "./backups/mod.ts";
 import type { Hono } from "hono";
 import { type Mailer, mailerFromEnv } from "./auth/mailer.ts";
+import { offloadPasswords } from "./auth/bcrypt_thread.ts";
 import type { CollectionConfig } from "./core/types.ts";
 import { collections as registry } from "./core/registry.ts";
 import { type AppEnv, createHttp, type Ctx } from "./http/app.ts";
@@ -238,6 +239,7 @@ export function createApp(opts: AppOptions): App {
   };
   const http = createHttp(ctx);
   const onTerminate: (() => unknown)[] = [];
+  if (role === "serve") onTerminate.push(offloadPasswords());
   let terminated: Promise<void> | undefined;
   const terminate = () =>
     terminated ??= (async () => {

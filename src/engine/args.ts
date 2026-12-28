@@ -36,6 +36,11 @@ export interface WriteArgs {
   req: Req;
   data: Record<string, unknown>;
   overrideAccess?: boolean;
+  /**
+   * The guest routes only: a create without email and password, or the update that gives a guest both (it needs no
+   * manage access nor old password). Rules, hooks and validation run as always.
+   */
+  guest?: boolean;
   /** Same as FindArgs.showHidden, for the returned doc. */
   showHidden?: boolean;
   /** PB expand/fields query params applied to the returned record, as on reads. */

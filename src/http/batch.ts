@@ -1,5 +1,6 @@
 import type { Context, Hono } from "hono";
 import type { AppEnv, Ctx } from "./app.ts";
+import type { RateLimits } from "./rate_limit.ts";
 import { ApiError, badRequest, forbidden } from "../core/errors.ts";
 import { tx } from "../core/db.ts";
 import { getCollection } from "../core/registry.ts";
@@ -22,6 +23,9 @@ interface InternalRequest {
 const ON_RECORD = /^(PATCH|DELETE) \/api\/collections\/([^/?]+)\/records\/([^/?]+)(\?.*)?$/;
 const ON_COLLECTION = /^(PUT|POST) \/api\/collections\/([^/?]+)\/records()(\?.*)?$/;
 
+/** The rate limit tag of each method (PB checks every request of a batch as its own). */
+const ACTION: Record<string, string> = { POST: "create", PATCH: "update", DELETE: "delete" };
+
 /** A failed sub-request: rolls the batch back and carries the sub-response PB nests under requests.<i>. */
 class SubRequestFailed extends Error {
   constructor(readonly index: number, readonly response: ApiError) {
@@ -30,7 +34,7 @@ class SubRequestFailed extends Error {
 }
 
 /** POST /api/batch, PB batch: every request in one transaction, all or nothing. */
-export function batchRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
+export function batchRoutes(app: Hono<AppEnv>, ctx: Ctx, limits: RateLimits): void {
   app.post("/api/batch", async (c) => {
     const cfg = ctx.settings.batch;
     if (!cfg.enabled || cfg.maxRequests <= 0) throw forbidden("Batch requests are not allowed.");
@@ -49,7 +53,7 @@ export function batchRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
         : null,
     }, "Invalid batch request data.");
     try {
-      const results = await withTimeout(tx(ctx.db, () => run(c, ctx, requests)), cfg.timeout);
+      const results = await withTimeout(tx(ctx.db, () => run(c, ctx, requests, limits)), cfg.timeout);
       return c.json(results);
     } catch (e) {
       if (!(e instanceof SubRequestFailed)) throw badRequest("Batch transaction failed.");
@@ -63,12 +67,14 @@ export function batchRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
 }
 
 /** Each request runs its record action straight on the engine, as PB does, nested in the batch tx (a savepoint each). */
-async function run(c: Context<AppEnv>, ctx: Ctx, requests: InternalRequest[]) {
+async function run(c: Context<AppEnv>, ctx: Ctx, requests: InternalRequest[], limits: RateLimits) {
   const results: { body: unknown; status: number }[] = [];
   for (const [i, r] of requests.entries()) {
     try {
       const a = resolve(ctx, r);
       if (!a) throw badRequest();
+      const col = getCollection(a.collection, ctx.collections);
+      if (!col.view) limits.checkCollection(c, col, r.method.toUpperCase(), r.url.split("?")[0], [ACTION[a.method]]);
       const base = {
         collection: getCollection(a.collection, ctx.collections).slug,
         req: ctx.s.makeReq(ctx.store, c.get("user")),

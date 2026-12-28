@@ -4,8 +4,7 @@ import { quoteIdent, tableName } from "../schema/mod.ts";
 import type { AuthUser, CollectionConfig } from "../core/types.ts";
 import { publicAuthRecord } from "../auth/jwt.ts";
 import type { OAuthCtx } from "./context.ts";
-import { hashPassword } from "../auth/password.ts";
-import { randomToken, safeEqual } from "./pkce.ts";
+import { safeEqual } from "./pkce.ts";
 import { otpEnabled } from "../http/routes.ts";
 import { isLoopback, resolveClient } from "./clients.ts";
 import { sameBrowser, sameOrigin } from "./session.ts";
@@ -120,12 +119,6 @@ export class Flow {
   collectionOf(t: OAuthRequest): CollectionConfig | undefined {
     const col = this.o.authCollection();
     return col?.slug === t.collection ? col : undefined;
-  }
-
-  #dummyHash?: Promise<string>;
-  /** A hash to verify against when there is no account, so a miss costs what a wrong password costs. */
-  dummyHash(): Promise<string> {
-    return this.#dummyHash ??= hashPassword(randomToken());
   }
 
   /**

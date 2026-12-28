@@ -16,6 +16,8 @@ export function ensureAuthOriginsTable(db: DatabaseSync): void {
   db.exec(`CREATE TABLE IF NOT EXISTS _authOrigins (
     id TEXT PRIMARY KEY, collectionRef TEXT NOT NULL, recordRef TEXT NOT NULL, fingerprint TEXT NOT NULL,
     created TEXT NOT NULL, updated TEXT NOT NULL)`);
+  // Every login with authAlert reads its owner's rows. Not unique: two logins at once may have left a repeated origin.
+  db.exec(`CREATE INDEX IF NOT EXISTS _authOrigins_owner ON _authOrigins (collectionRef, recordRef)`);
 }
 
 const escapeHtml = (s: string) =>

@@ -2,6 +2,7 @@ import type { ApiError } from "../core/errors.ts";
 import { EMAIL } from "../core/text.ts";
 import { isTimeZone, Schedule } from "../cron/schedule.ts";
 import type { Settings } from "./model.ts";
+import { checkRateLimits } from "./rate_limits.ts";
 
 type Errs = ApiError["data"];
 type Tree = { [key: string]: unknown };
@@ -52,6 +53,7 @@ export function validateSettings(s: Settings): Errs {
     rule(`${at}.endpoint`, url, "is_url", "Must be a valid URL.");
   }
   for (const k of ["maxRequests", "timeout"] as const) min(`batch.${k}`, !(batch[k] < 0), 0);
+  checkRateLimits(s.rateLimits, rule);
   min("logs.maxDays", !(logs.maxDays < 0), 0);
   for (const k of ["maxDays", "minDurationMs", "slowMs", "maxSpansPerTrace"] as const) {
     min(`traces.${k}`, traces[k] >= 0, 0);

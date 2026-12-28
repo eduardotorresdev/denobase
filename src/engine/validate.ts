@@ -1,7 +1,7 @@
 import { z, type ZodType } from "zod";
 import type { CollectionConfig, Field } from "../core/types.ts";
 import { ApiError, badRequest } from "../core/errors.ts";
-import { allFields } from "./fields.ts";
+import { allFields, isGuest } from "./fields.ts";
 import { EMAIL } from "../core/text.ts";
 
 type Errs = ApiError["data"];
@@ -140,7 +140,7 @@ export function validate(
     const v = data[f.name];
     if (isBlank(v)) {
       // Checkbox false is a value, not blank; PB only rejects missing required non-bool fields.
-      if (f.required && f.type !== "checkbox") {
+      if (f.required && f.type !== "checkbox" && !(f.name === "email" && isGuest(c, data))) {
         errs[f.name] = { code: "validation_required", message: "Cannot be blank." };
       }
       continue;

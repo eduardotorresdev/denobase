@@ -12,7 +12,15 @@ export interface ColumnDef {
 export interface TableDef {
   name: string;
   columns: ColumnDef[];
-  indexes: { name: string; columns: string[]; unique: boolean; desc?: string[]; where?: string }[];
+  indexes: {
+    name: string;
+    columns: string[];
+    unique: boolean;
+    desc?: string[];
+    where?: string;
+    /** Unique among the filled values of its one column: any number of rows may be blank. */
+    blanks?: boolean;
+  }[];
 }
 
 /** Minimal field shape the schema needs; lets migrations pass snapshot fields without hooks/access. */
@@ -85,7 +93,7 @@ export function collectionToTable(c: CollectionConfig | CollectionShape): TableD
     if (col) columns.push(col);
   }
   // Unique as index, not column constraint: ALTER TABLE ADD COLUMN cannot add UNIQUE.
-  const indexes = columns.filter((x) => x.unique).map((x) => ({
+  const indexes: TableDef["indexes"] = columns.filter((x) => x.unique).map((x) => ({
     name: indexName(c.slug, [x.name]),
     columns: [x.name],
     unique: true,
@@ -98,6 +106,11 @@ export function collectionToTable(c: CollectionConfig | CollectionShape): TableD
       ...(i.desc?.length ? { desc: i.desc } : {}),
       ...(i.where ? { where: i.where } : {}),
     });
+  }
+  // Guest accounts have no email. PB leaves blanks out with a partial index, which SQLite would not use for
+  // `email = ?`; this one still serves that lookup.
+  if (c.auth) {
+    for (const i of indexes) if (i.unique && i.columns.join() === "email" && !("where" in i)) i.blanks = true;
   }
   // A delete of the target looks its rows up here (the foreign key check), and so does <collection>_via_<field>:
   // without an index each one reads the whole table. A full index that starts with the column already serves both.
@@ -128,7 +141,8 @@ export function createTableSql(t: TableDef, name = t.name): string {
 }
 
 export function createIndexSql(table: string, i: TableDef["indexes"][number]): string {
-  const cols = i.columns.map((c) => quoteIdent(c) + (i.desc?.includes(c) ? " DESC" : "")).join(", ");
+  let cols = i.columns.map((c) => quoteIdent(c) + (i.desc?.includes(c) ? " DESC" : "")).join(", ");
+  if (i.blanks) cols += `, (CASE WHEN ${quoteIdent(i.columns[0])} = '' THEN "id" ELSE '' END)`;
   const where = i.where ? ` WHERE ${i.where}` : "";
   return `CREATE ${i.unique ? "UNIQUE " : ""}INDEX ${quoteIdent(i.name)} ON ${quoteIdent(table)} (${cols})${where}`;
 }

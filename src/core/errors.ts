@@ -45,6 +45,9 @@ export function forbidden(msg: string = "The authorized record is not allowed to
 export function notFound(msg: string = "The requested resource wasn't found."): ApiError {
   return new ApiError(404, msg);
 }
+export function tooManyRequests(msg: string = "Too Many Requests."): ApiError {
+  return new ApiError(429, msg);
+}
 
 /**
  * `data.code` of every authorization 403: belongs to the authorization mechanism, not to a module, so it is the same

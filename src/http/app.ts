@@ -10,6 +10,8 @@ import { authRoutes, healthRoutes, realtimeRoutes, recordRoutes } from "./routes
 import type { Realtime } from "../realtime/mod.ts";
 import type { Settings } from "../settings/mod.ts";
 import { batchRoutes } from "./batch.ts";
+import { RateLimits } from "./rate_limit.ts";
+import { guestRoutes } from "./guests.ts";
 import { authFlowRoutes } from "./auth_flows.ts";
 import { fileRoutes } from "./files.ts";
 import { directUploadRoutes } from "./direct_upload.ts";
@@ -148,6 +150,9 @@ export function createHttp(ctx: Ctx): Hono<AppEnv> {
     );
     await next();
   });
+  // After the token check: rules tell guests from signed-in users, and superusers are never limited.
+  const limits = new RateLimits(ctx);
+  app.use("*", limits.middleware);
   app.onError((err, c) => {
     const e = err instanceof ApiError ? err : new ApiError(500, "Something went wrong while processing your request.");
     if (!(err instanceof ApiError)) console.error(err);
@@ -157,9 +162,10 @@ export function createHttp(ctx: Ctx): Hono<AppEnv> {
   recordRoutes(app, ctx);
   authRoutes(app, ctx);
   authFlowRoutes(app, ctx);
+  guestRoutes(app, ctx);
   realtimeRoutes(app, ctx);
   healthRoutes(app);
-  batchRoutes(app, ctx);
+  batchRoutes(app, ctx, limits);
   fileRoutes(app, ctx);
   directUploadRoutes(app, ctx);
   settingsRoutes(app, ctx);
