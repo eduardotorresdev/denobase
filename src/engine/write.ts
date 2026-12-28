@@ -22,7 +22,12 @@ import { dropFiles, type Plan, slowKeys, type Staged, stagedTx } from "./stage.t
 import { asList } from "./values.ts";
 
 /** `record.<op> <collection>` span around a write pipeline. */
-function traceRecord<T>(op: string, collection: string, id: string | undefined, fn: () => Promise<T>): Promise<T> {
+export function traceRecord<T>(
+  op: string,
+  collection: string,
+  id: string | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
   return traced(`record.${op} ${collection}`, {
     attributes: { "denobase.collection": collection, "denobase.record.id": id },
   }, fn);
@@ -67,7 +72,7 @@ async function createInput(c: CollectionConfig, a: WriteArgs, s?: Staged): Promi
   return data;
 }
 
-async function planCreate(c: CollectionConfig, a: WriteArgs, s: Staged): Promise<Plan | undefined> {
+export async function planCreate(c: CollectionConfig, a: WriteArgs, s: Staged): Promise<Plan | undefined> {
   const data = await createInput(c, a, s);
   return await planFiles(a.req, c, data, () => recordId(a.req, c, a.data.id, a.overrideAccess));
 }
@@ -139,7 +144,7 @@ async function updateInput(
   return data;
 }
 
-async function planUpdate(
+export async function planUpdate(
   c: CollectionConfig,
   a: WriteArgs & { id: string },
   original: Doc,
@@ -170,7 +175,7 @@ async function planFiles(
 }
 
 /** The update pipeline from the read original on: hooks, validation, the write, afterChange and realtime. */
-async function applyUpdate(
+export async function applyUpdate(
   c: CollectionConfig,
   req: Req,
   a: WriteArgs & { id: string },
@@ -310,10 +315,10 @@ export function updateMany(
 }
 
 export function remove(a: Omit<WriteArgs, "data"> & { id: string }): Promise<void> {
-  const run = () => {
+  const run = async () => {
     // By slug, whatever the caller called it: a cascade looks its records up in the chain.
     const { slug } = coll(a.collection);
-    return guardLoop(`${slug}.delete:${a.id}`, true, () => removeRecord(a));
+    return await guardLoop(`${slug}.delete:${a.id}`, true, () => removeRecord(a));
   };
   return traceRecord("delete", a.collection, a.id, run);
 }

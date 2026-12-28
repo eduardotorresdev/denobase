@@ -255,6 +255,12 @@ export function taken(db: DatabaseSync, c: CollectionConfig, f: Field, value: un
   return query(db, c.slug, sql, [deps.toDb(f, value) as SQLInputValue, exceptId]).length > 0;
 }
 
+/** The id of a row holding value in the column, for a column with a unique index. */
+export function idBy(db: DatabaseSync, c: CollectionConfig, f: Field, value: unknown): string | undefined {
+  const sql = `SELECT "id" FROM ${table(c)} WHERE ${quoteIdent(f.name)} = ? LIMIT 1`;
+  return query(db, c.slug, sql, [deps.toDb(f, value) as SQLInputValue])[0]?.id as string | undefined;
+}
+
 /**
  * Whether every id exists in the target collection's table: one statement for the whole list, so a multi relation
  * of fifty ids (a volume's Pecas) costs one read, not fifty.

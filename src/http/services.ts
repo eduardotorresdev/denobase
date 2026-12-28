@@ -18,6 +18,7 @@ export interface Services {
   create: typeof engine.create;
   update: typeof engine.update;
   remove: typeof engine.remove;
+  upsert: typeof engine.upsert;
   makeReq: typeof engine.makeReq;
   verifyAuthToken: (db: DatabaseSync, token: string) => Promise<AuthUser | null>;
   signAuthToken: typeof auth.signAuthToken;
@@ -41,6 +42,7 @@ export const defaultServices: Services = {
   create: engine.create,
   update: engine.update,
   remove: engine.remove,
+  upsert: engine.upsert,
   makeReq: engine.makeReq,
   verifyAuthToken: auth.verifyAuthToken,
   signAuthToken: auth.signAuthToken,

@@ -119,6 +119,11 @@ export function recordRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     await s.remove({ collection: slug(c), req: req(c), id: c.req.param("id") });
     return c.body(null, 204);
   });
+  // Not PocketBase's: on the collection it answers these methods with a 404.
+  app.put(`${BASE}/records`, async (c) => {
+    const data = await readBody(c, col(c));
+    return c.json(await s.upsert({ collection: slug(c), req: req(c), by: c.req.query("by") ?? "", data, ...shape(c) }));
+  });
 }
 
 /**

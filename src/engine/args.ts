@@ -43,6 +43,11 @@ export interface WriteArgs {
   fields?: string;
 }
 
+/** An update of the record whose unique field `by` holds data's value, or a create when there is none. */
+export interface UpsertArgs extends WriteArgs {
+  by: string;
+}
+
 export type ByIdArgs = Omit<FindArgs, "where" | "filter" | "sort" | "page" | "perPage" | "requestInfo"> & {
   id: string;
 };

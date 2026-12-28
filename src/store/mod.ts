@@ -25,6 +25,11 @@ export interface CollectionStore<R, I = Partial<R>> {
   create(data: I): Promise<R>;
   update(id: string, data: Partial<I>): Promise<R>;
   /**
+   * Updates the record whose `by` holds data's value, or creates it, in one transaction. by is "id" or a field with a
+   * unique index of its own; the value is compared as sent, before any hook.
+   */
+  upsert(by: (keyof I & string) | "id", data: I): Promise<R>;
+  /**
    * Many updates in one transaction, each through the full pipeline (hooks, validation, realtime) in order, with the
    * reads batched; resolves with nothing. Under store.as(user) it runs one update per item with that user's rules.
    */
@@ -75,6 +80,7 @@ function bind(root: Store, db: DatabaseSync, storage: BlobStore, user: AuthUser 
       count,
       create: (data) => engine.create({ collection: slug, req: req(), data, ...opts }),
       update: (id, data) => engine.update({ collection: slug, req: req(), id, data, ...opts }),
+      upsert: (by, data) => engine.upsert({ collection: slug, req: req(), by, data, ...opts }),
       updateMany: (items) => engine.updateMany({ collection: slug, req: req(), items, ...opts }),
       delete: (id) => engine.remove({ collection: slug, req: req(), id, overrideAccess: system }),
     };
