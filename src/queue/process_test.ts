@@ -133,13 +133,15 @@ async function until(what: string, ok: () => boolean, ms = 20_000): Promise<void
   }
 }
 
-/** A process and its descendants (Linux /proc). */
+/** A process and its descendants (Linux /proc), which lists a child under the thread that started it. */
 async function family(pid: number): Promise<number[]> {
   const out = [pid];
   for (let i = 0; i < out.length; i++) {
     try {
-      const kids = await Deno.readTextFile(`/proc/${out[i]}/task/${out[i]}/children`);
-      out.push(...kids.trim().split(/\s+/).filter(Boolean).map(Number));
+      for await (const { name } of Deno.readDir(`/proc/${out[i]}/task`)) {
+        const kids = await Deno.readTextFile(`/proc/${out[i]}/task/${name}/children`).catch(() => "");
+        out.push(...kids.trim().split(/\s+/).filter(Boolean).map(Number));
+      }
     } catch { /* gone */ }
   }
   return out;

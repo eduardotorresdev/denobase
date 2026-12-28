@@ -126,3 +126,21 @@ Deno.test("an empty single relation is stored NULL, keeps its foreign key and st
   assertEquals(vazios.map((p) => p.id).sort(), [sem.id, "legadopb0000001"].sort());
   assertEquals((await posts.query().where("tag", "not_equals", "").all()).map((p) => p.id), [com.id]);
 });
+
+Deno.test("tx: its writes commit together, undo together, and keep the rules of the store it was called on", async () => {
+  const { store } = await setup();
+  const tags = store.collection(st_tags);
+  assertEquals(await store.tx(async (s) => (await s.collection(st_tags).create({ nome: "kept" })).nome), "kept");
+  await assertRejects(
+    () =>
+      store.tx(async (s) => {
+        await s.collection(st_tags).create({ nome: "gone" });
+        throw new Error("stop");
+      }),
+    Error,
+    "stop",
+  );
+  assertEquals((await tags.query().all()).map((t) => t.nome), ["kept"]);
+  const guest = store.as(null);
+  await guest.tx((s) => assertEquals(s, guest));
+});

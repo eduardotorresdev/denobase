@@ -53,7 +53,11 @@ export function service<M extends Methods>(name: string, opts: ServiceOptions<M>
       return app.services.provide(name, impl as ServiceImpl<Methods>, po);
     },
     on: (app: App) => bound(app, {}),
-    with: (co: CallOptions) => Object.assign(bound(undefined, co), { on: (app: App) => bound(app, co) }),
+    // Its own proxy: what is assigned to one of bound's is never read, its get answers with a call of that name.
+    with: (co: CallOptions) =>
+      new Proxy(bound(undefined, co) as Remote<M> & { on(app: App): Remote<M> }, {
+        get: (t, p) => p === "on" ? (app: App) => bound(app, co) : Reflect.get(t, p),
+      }),
   };
   return new Proxy(handle as unknown as ServiceHandle<M>, {
     get: (t, p) => {

@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { AuthUser, CollectionConfig, Doc, Where } from "../core/types.ts";
 import type { InferInput, InferRecord } from "../core/infer.ts";
 import { notFound } from "../core/errors.ts";
-import { ensureMathFunctions } from "../core/db.ts";
+import { ensureMathFunctions, tx } from "../core/db.ts";
 import { SINGLETON_ID } from "../core/singleton.ts";
 import * as engine from "../engine/mod.ts";
 import { type AggregateQuery, type AggregateRow, type Query, QueryBuilder } from "./query.ts";
@@ -66,6 +66,12 @@ export interface Store {
   /** The record of a defineSingleton collection; any other collection is an Error. */
   singleton<C extends CollectionConfig & { singleton: true }>(c: C): SingletonStore<InferRecord<C>, InferInput<C>>;
   singleton(slug: string): SingletonStore<Doc, Record<string, unknown>>;
+  /**
+   * Runs fn in one transaction: every write in it, by any store of this app, enqueue() and notify() commit together or
+   * not at all. fn gets this same store; inside another transaction it is a savepoint. Other writers wait for it, so no
+   * request to another service inside.
+   */
+  tx<T>(fn: (store: Store) => T | Promise<T>): Promise<T>;
   /** The same store acting as user, with its access rules (null = guest). */
   as(user: AuthUser | null): Store;
 }
@@ -121,11 +127,16 @@ function bind(root: Store, db: DatabaseSync, storage: BlobStore, user: AuthUser 
     };
   };
   const config = (c: CollectionConfig | string) => typeof c === "string" ? engine.collectionBySlug(c) : c;
-  return {
+  const store: Store = {
     db,
     storage,
     collection: ((c: CollectionConfig | string) => collection(config(c))) as Store["collection"],
     singleton: ((c: CollectionConfig | string) => singleton(config(c))) as Store["singleton"],
+    // The root is a copy of its bound store: the caller's own, so what it gets is the store it called.
+    tx(fn) {
+      return tx(db, () => fn(this));
+    },
     as: (u) => bind(root, db, storage, u, false),
   };
+  return store;
 }

@@ -31,3 +31,9 @@ features are in [docs/beyond-pocketbase.md](./docs/beyond-pocketbase.md).
 - Reads over tables of more than 50,000 rows run on a read-only thread.
 - Realtime rules that compare text with `equals`/`in` are decided in memory.
 - Request logs are written in batches. Commands and heavy dependencies load on first use.
+
+### Fixed
+
+- `service.with(options).on(app)` called a service method named `on` instead of answering the service of that app.
+- `store.tx(fn)` now exists, as the README said.
+- A job that enqueued another in an in-memory db lent it its own lease.

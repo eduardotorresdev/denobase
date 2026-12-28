@@ -2,6 +2,7 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import type { App } from "../app.ts";
 import { ServiceManager } from "./manager.ts";
+import { service } from "./handle.ts";
 import { ensureServiceTables } from "./table.ts";
 import type { ServiceCtx, ServiceStatus } from "./types.ts";
 
@@ -60,6 +61,14 @@ function counted() {
     },
   };
 }
+
+Deno.test("with(options).on(app) calls the service of that app, with the options", async () => {
+  const calls: unknown[][] = [];
+  const app = { services: { call: (...a: unknown[]) => Promise.resolve(calls.push(a)) } } as unknown as App;
+  const s = service<{ ping(n: number): Promise<number> }>("t_with_on");
+  await s.with({ deadlineMs: 7 }).on(app).ping(1);
+  assertEquals(calls, [["t_with_on", "ping", [1], {}, { deadlineMs: 7 }]]);
+});
 
 Deno.test("a service that keeps crashing soon after it is up reaches fatal; a stable run resets the count", async () => {
   const aux = shared();

@@ -113,8 +113,9 @@ export default defineSetup(async (app: App) => {
 });
 ```
 
+- A provider sends only once it is enabled, on the admin's Notifications page.
 - `notify(store, approved, { record, to: [user] })` writes the inbox and queues the rest **inside the caller's
-  transaction**. Only people the record's view rule lets see it are told.
+  transaction** (`store.tx`). Only people the record's view rule lets see it are told.
 - People have an inbox (`_inbox`), preferences per notification and channel, and devices, under `/api/notifications/`:
   `inbox/unread`, `inbox/read`, `preferences`, `devices/config`, `devices`. The admin has no page for these.
 - Push: `WebPushProvider(store, { vapid })` with keys from `generateVapidKeys()`, and
