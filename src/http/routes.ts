@@ -93,13 +93,15 @@ export function recordRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
       page: int(q.page, 1),
       perPage: Math.min(int(q.perPage, 30), 1000),
       ...shape(c),
+      count: q.count || undefined,
       requestInfo: { query: q, headers: requestHeaders(c) },
       skipTotal: truthy(q.skipTotal),
     });
     return c.json(out);
   });
   app.get(`${BASE}/records/:id`, async (c) => {
-    return c.json(await s.findById({ collection: slug(c), req: req(c), id: c.req.param("id"), ...shape(c) }));
+    const count = c.req.query("count") || undefined;
+    return c.json(await s.findById({ collection: slug(c), req: req(c), id: c.req.param("id"), ...shape(c), count }));
   });
   app.post(`${BASE}/records`, async (c) => {
     const doc = await s.create({ collection: slug(c), req: req(c), data: await readBody(c, col(c)), ...shape(c) });

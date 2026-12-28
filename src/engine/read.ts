@@ -48,7 +48,7 @@ export async function query(a: QueryArgs): Promise<Doc[]> {
   // Sorting goes through the PB compiler so relation paths join like PB sort does.
   const pb = await compileRead(a.req, c, { sort: sortFields(q) }, null, bypass(a.req, a.overrideAccess));
   const raws = sql.findMany(a.req.db, c, { ...q, where }, pb);
-  return await presentMany(c, raws, a);
+  return await presentMany(c, raws, { ...a, count: q.withCount?.join(",") });
 }
 
 export async function count(a: Omit<QueryArgs, "expand" | "showHidden">): Promise<number> {
@@ -77,7 +77,7 @@ const IDS_PER_READ = 500;
  * share one statement. Denied and missing ones are left out, as expand does.
  */
 export async function findByIds(
-  a: Omit<ByIdArgs, "id" | "fields"> & { ids: readonly string[] },
+  a: Omit<ByIdArgs, "id" | "fields" | "count"> & { ids: readonly string[] },
 ): Promise<Map<string, Doc>> {
   const c = coll(a.collection);
   const groups = new Map<string, { where: Where; ids: string[] }>();

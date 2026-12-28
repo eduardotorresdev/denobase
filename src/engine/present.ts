@@ -1,20 +1,22 @@
 import type { CollectionConfig, Doc, Field, Req } from "../core/types.ts";
 import { ApiError } from "../core/errors.ts";
-import { collectionId, getCollection } from "../core/registry.ts";
+import { collectionId } from "../core/registry.ts";
 import { allFields, SECRET_FIELDS } from "./fields.ts";
 import { bypass } from "./access.ts";
 import type { FindArgs } from "./args.ts";
 import { findById, findByIds } from "./read.ts";
-import { collectionToTable, isMany } from "../schema/mod.ts";
+import { isMany } from "../schema/mod.ts";
 import * as sql from "../store/sqlite.ts";
 import { currentSpan } from "../telemetry/context.ts";
 import { failSpan } from "../telemetry/tracer.ts";
 import { type FieldsTree, parsePick, pickFields } from "./pick.ts";
+import { type AddCounts, planCounts } from "./counts.ts";
+import { backRelation, type RelationField } from "./relations.ts";
 
 /** The read pipeline a record goes through before leaving: hooks, field access, hidden/email strip, expand, fields. */
 
 /** What every read and write takes about the record it gives back. */
-export type PresentArgs = Pick<FindArgs, "req" | "overrideAccess" | "showHidden" | "expand" | "fields">;
+export type PresentArgs = Pick<FindArgs, "req" | "overrideAccess" | "showHidden" | "expand" | "fields" | "count">;
 
 /** One record through the read pipeline. */
 export async function present(c: CollectionConfig, raw: Doc, opts: PresentArgs): Promise<Doc> {
@@ -45,7 +47,8 @@ async function finish(
   c: CollectionConfig,
   doc: Doc,
   opts: PresentArgs,
-  { plan, fields }: { plan: ExpandStep[]; fields?: FieldsTree },
+  id: string,
+  { plan, fields, counts }: { plan: ExpandStep[]; fields?: FieldsTree; counts?: AddCounts },
 ): Promise<Doc> {
   const { req } = opts;
   const checkAccess = !bypass(req, opts.overrideAccess);
@@ -66,8 +69,9 @@ async function finish(
   }
   const out = sortedRecord(c, doc, dropped);
   if (plan.length) await expandDoc(out, plan);
-  // expand (asked for or set by a hook) and fields reshape the record: re-sort, as PB serializes maps.
-  return opts.expand || fields || "expand" in out ? sortKeys(fields ? pickFields(out, fields) : out) : out;
+  counts?.(out, id);
+  // expand (asked for or set by a hook), count and fields reshape the record: re-sort, as PB serializes maps.
+  return opts.expand || fields || counts || "expand" in out ? sortKeys(fields ? pickFields(out, fields) : out) : out;
 }
 
 /** present() over a page. Its expands cost one read per relation of the tree, however many records the page holds. */
@@ -76,8 +80,13 @@ export async function presentMany(c: CollectionConfig, raws: readonly Doc[], opt
   // Before the records: a bad modifier is a 400 on an empty page too.
   const fields = opts.fields ? parsePick(opts.fields) : undefined;
   const plan = raws.length && opts.expand ? await planExpand(req, c, raws, opts.expand) : [];
+  const counts = opts.count
+    ? await planCounts(req, c, raws.map((d) => d.id), opts.count, opts.overrideAccess)
+    : undefined;
   const out: Doc[] = [];
-  for (const raw of raws) out.push(await finish(c, await readHooks(req, c, raw), opts, { plan, fields }));
+  for (const raw of raws) {
+    out.push(await finish(c, await readHooks(req, c, raw), opts, raw.id, { plan, fields, counts }));
+  }
   return out;
 }
 
@@ -273,28 +282,4 @@ async function expandDoc(doc: Doc, plan: readonly ExpandStep[]): Promise<void> {
     if (docs.length) out[step.name] = step.many ? docs : docs[0];
   }
   if (Object.keys(out).length) doc.expand = out;
-}
-
-type RelationField = Extract<Field, { type: "relationship" }>;
-
-/** PB back-relation `<collection>_via_<field>`: null for an unknown collection or a field that does not point at c. */
-function backRelation(
-  c: CollectionConfig,
-  name: string,
-): { from: CollectionConfig; field: RelationField; unique: boolean } | null {
-  const m = /^(\w+)_via_(\w+)$/.exec(name);
-  if (!m) return null;
-  let from: CollectionConfig;
-  try {
-    from = getCollection(m[1]);
-  } catch {
-    return null;
-  }
-  const field = allFields(from).find((x) => x.name === m[2]);
-  if (field?.type !== "relationship" || field.relationTo !== c.slug) return null;
-  // PB: under a unique index of that one column at most one record points here, and it comes as an object.
-  const unique = collectionToTable(from).indexes.some((i) =>
-    i.unique && i.columns.length === 1 && i.columns[0] === m[2]
-  );
-  return { from, field, unique };
 }

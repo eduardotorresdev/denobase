@@ -20,7 +20,14 @@ export interface Query {
   orderBy?: OrderBy[];
   limit?: number;
   offset?: number;
+  /** Back relations ("orders_via_customer") to count on each record: `record.count.orders_via_customer`. */
+  withCount?: readonly string[];
 }
+
+/** A record read withCount; the counts are under "@count" when the collection has a field called count. */
+export type WithCount<R> =
+  & R
+  & (R extends { count: unknown } ? { "@count": Record<string, number> } : { count: Record<string, number> });
 
 /** PB sort ("-created,+titulo,@random") to OrderBy[]. */
 export function parseSort(sort: string): OrderBy[] {
@@ -79,6 +86,12 @@ export class QueryBuilder<R> {
 
   offset(n: number): QueryBuilder<R> {
     return this.with({ offset: n });
+  }
+
+  /** Counts, on each record, the ones of another collection that point at it: withCount("orders_via_customer"). */
+  withCount(...relations: string[]): QueryBuilder<WithCount<R>> {
+    const q = { ...this.q, withCount: [...(this.q.withCount ?? []), ...relations] };
+    return new QueryBuilder(this.runner as unknown as QueryRunner<WithCount<R>>, q);
   }
 
   toQuery(): Query {

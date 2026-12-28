@@ -140,6 +140,27 @@ export function idsPointingAt(
   return new Map(rows.map((r) => [String(r.to), [...new Set(JSON.parse(String(r.ids)) as string[])]]));
 }
 
+/** How many rows of c, of those where allows, point at each of `ids` through `field`: one statement, no cap. */
+export function countPointingAt(
+  db: DatabaseSync,
+  c: CollectionConfig,
+  field: Field,
+  ids: readonly string[],
+  where?: Where,
+): Map<string, number> {
+  const t = table(c), col = `${t}.${quoteIdent(field.name)}`;
+  const many = isMany(field);
+  const to = many ? `"__to"."value"` : col;
+  const f = fragment(c, where);
+  // A list may name the same id twice, and a join to a view (or a view itself) may repeat a row.
+  const n = many || f.fansOut || !uniqueId(c) ? `COUNT(DISTINCT ${t}."id")` : "COUNT(*)";
+  const from = [t, many ? `JOIN json_each(COALESCE(${col}, '[]')) "__to"` : "", ...f.joins].filter(Boolean).join(" ");
+  const sql = `SELECT ${to} AS "to", ${n} AS n FROM ${from} WHERE ${to} IN (SELECT value FROM json_each(?))` +
+    `${f.sql ? ` AND (${f.sql})` : ""} GROUP BY ${to}`;
+  const rows = query(db, c.slug, sql, [JSON.stringify(ids), ...f.params]);
+  return new Map(rows.map((r) => [String(r.to), Number(r.n)]));
+}
+
 /** Whether a view's rows cannot repeat an id: a builder view keyed by its source id, or grouped by its id column. */
 export function uniqueId(c: CollectionConfig): boolean {
   const q = c.view;

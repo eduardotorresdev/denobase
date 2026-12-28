@@ -15,6 +15,8 @@ export interface FindArgs {
   perPage?: number;
   expand?: string;
   fields?: string;
+  /** Back relations to count on each record ("orders_via_customer,..."): `item.count.orders_via_customer`. */
+  count?: string;
   /** Skips access checks; for internal/system calls only. */
   overrideAccess?: boolean;
   /** Keeps hidden fields (passwordHash, tokenKey); auth needs them to verify credentials. */
