@@ -21,6 +21,17 @@ export const mediaSchema: z.ZodType<Media> = z.object({
   filename: z.string().optional(),
 }).refine((m) => !!m.data !== !!m.url, { message: "media needs exactly one of data or url" });
 
+/** A message the channel approved beforehand (Meta's templates): what may open a conversation, and what carries codes. */
+export interface MessageTemplate {
+  name: string;
+  /** Language code it was approved in ("en_US", "pt_BR"); the provider has a default. */
+  language?: string;
+  /** Values of the body's placeholders, in order. */
+  body?: string[];
+  /** Authentication templates: the code, which goes in the body and in the copy button. */
+  code?: string;
+}
+
 /** A message to send: text, media or both, optionally quoting an earlier one and mentioning jids. */
 export interface NotificationMessage {
   provider: string;
@@ -36,6 +47,10 @@ export interface NotificationMessage {
   reply?: { id: string; author?: string; text?: string };
   /** Jids the text mentions; the text itself already carries each "@<user>". */
   mentions?: string[];
+  /** Sent instead of the text by a provider with templates; the others send the text. */
+  template?: MessageTemplate;
+  /** Values that must never be stored (a login code): the log keeps no content, and errors have them masked. */
+  secrets?: string[];
 }
 
 export const messageSchema: z.ZodType<NotificationMessage> = z.object({
@@ -58,11 +73,28 @@ export const messageSchema: z.ZodType<NotificationMessage> = z.object({
   }).optional(),
   /** Jids the text mentions; the text itself already carries each "@<user>". */
   mentions: z.array(z.string().min(1)).optional(),
-}).refine((m) => !!m.text || !!m.media || !!m.html, { message: "message needs text or media (or html, by e-mail)" });
+  template: z.object({
+    name: z.string().min(1),
+    language: z.string().optional(),
+    body: z.array(z.string()).optional(),
+    code: z.string().optional(),
+  }).optional(),
+  secrets: z.array(z.string()).optional(),
+}).refine((m) => !!m.text || !!m.media || !!m.html || !!m.template, {
+  message: "message needs text or media (or html, by e-mail)",
+});
 
 export interface SendResult {
   /** The provider's id of the sent message; receipts refer back to it. */
   externalId?: string;
+}
+
+/**
+ * What a provider throws when the message may have gone out but no answer came back (a timeout, a connection cut after
+ * the request). It is never sent again on its own: a second message could be charged, or reach the person twice.
+ */
+export class SendOutcomeUnknown extends Error {
+  override name = "SendOutcomeUnknown";
 }
 
 /** Connection state a provider reports; qr is set while pairing. */
@@ -104,6 +136,8 @@ export interface ProviderEvents {
 export interface Provider {
   readonly id: string;
   readonly channels: readonly Channel[];
+  /** It sends `template`; without it a message needs text (or html). */
+  readonly templates?: boolean;
   send(msg: NotificationMessage): Promise<SendResult>;
   status(): ProviderStatus;
   /** Called once by the registry before any send. */

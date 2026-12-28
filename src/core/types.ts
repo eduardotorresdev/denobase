@@ -175,7 +175,16 @@ export interface IndexConfig {
 export interface AuthConfig {
   /** Seconds; PB default 7 days is mirrored. */
   tokenExpiration?: number;
-  otp?: { enabled: boolean; duration?: number; length?: number };
+  otp?: {
+    enabled: boolean;
+    duration?: number;
+    length?: number;
+    /**
+     * Opt-in (not PB): request-otp also takes `{ phone }`, looked up in this field, a text under a unique index. The
+     * code goes by the notifications' `login` route. Whoever holds the phone signs in: write only checked numbers.
+     */
+    phoneField?: string;
+  };
   /** PB authAlert: mail the record when it logs in from a new origin (ip + user agent). */
   authAlert?: { enabled: boolean };
   /** PB manageRule: who may set email/verified directly and change a password without oldPassword. */

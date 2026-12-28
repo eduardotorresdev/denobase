@@ -6,7 +6,11 @@ import { type NotificationAuthorize, notificationRoutes } from "./http.ts";
 import { Notifications, type NotificationsOptions } from "./registry.ts";
 import type { Provider } from "./types.ts";
 import { WhatsAppWebProvider } from "./whatsapp/provider.ts";
+import { MetaWhatsAppProvider } from "./whatsapp/meta.ts";
 import { EmailProvider } from "./email/provider.ts";
+import { type LoginCodeMessage, loginCodeSender } from "./login_code.ts";
+import type { RouteMessage, RouteResult } from "./route.ts";
+import { setCodeSender } from "../auth/otp.ts";
 import { service, type ServiceHandle } from "../services/handle.ts";
 import type { NotificationMessage } from "./types.ts";
 import type { NotificationRecord } from "./registry.ts";
@@ -14,6 +18,9 @@ import type { NotificationRecord } from "./registry.ts";
 export * from "./types.ts";
 export * from "./collections.ts";
 export { type NotificationRecord, Notifications, type NotificationsOptions } from "./registry.ts";
+export type { RouteMessage, RouteResult, Routes, RouteSpec, RouteTry } from "./route.ts";
+export { LOGIN_ROUTE, type LoginCode, type LoginCodeMessage } from "./login_code.ts";
+export { type MetaWhatsAppOptions, MetaWhatsAppProvider, WHATSAPP_META } from "./whatsapp/meta.ts";
 export { type NotificationAction, type NotificationAuthorize, notificationRoutes } from "./http.ts";
 export {
   mergeContacts,
@@ -43,6 +50,11 @@ export interface RegisterNotificationsOptions extends NotificationsOptions {
   email?: boolean;
   /** Who may call /api/notifications/*; default superusers only. */
   authorize?: NotificationAuthorize;
+  /**
+   * What a login code sent to a phone says (`auth.otp.phoneField`, by the route `login`); each key replaces the
+   * default's. Meta's provider sends `template`, by default the authentication template "login_code".
+   */
+  loginCode?: LoginCodeMessage;
 }
 
 /**
@@ -52,6 +64,7 @@ export interface RegisterNotificationsOptions extends NotificationsOptions {
 export type NotificationsMethods = {
   send(input: NotificationMessage, opts?: { maxAttempts?: number }): Promise<NotificationRecord>;
   retry(id: string): Promise<NotificationRecord>;
+  route(purpose: string, message: RouteMessage): Promise<RouteResult>;
 };
 
 export const notificationsService: ServiceHandle<NotificationsMethods> = service<NotificationsMethods>(
@@ -62,7 +75,7 @@ export const notificationsService: ServiceHandle<NotificationsMethods> = service
  * Plugs notifications into an app (call it in beforeServe, or in the setup): on the serve, providers registered and
  * started when enabled, REST routes mounted, the `notifications` service provided, every provider stopped on
  * app.terminate(). In an executor, worker or mcp nothing starts (one WhatsApp session, on the serve): the returned
- * registry's send and retry go to the serve through the queue.
+ * registry's send, retry and route go to the serve, and routes() does nothing (the serve's are used).
  */
 export async function register(app: App, opts: RegisterNotificationsOptions = {}): Promise<Notifications> {
   if (app.role === "executor" || app.role === "worker" || app.role === "mcp") {
@@ -71,6 +84,8 @@ export async function register(app: App, opts: RegisterNotificationsOptions = {}
       get: (_t, p) => {
         if (p === "send") return (m: NotificationMessage, o?: { maxAttempts?: number }) => remote.send(m, o);
         if (p === "retry") return (id: string) => remote.retry(id);
+        if (p === "route") return (purpose: string, m: RouteMessage) => remote.route(purpose, m);
+        if (p === "routes") return () => {};
         if (p === "then") return undefined;
         return () => {
           throw new Error(`notifications.${String(p)} runs on the serve only (here: ${app.role})`);
@@ -82,11 +97,18 @@ export async function register(app: App, opts: RegisterNotificationsOptions = {}
   app.onTerminate(() => n.stop());
   notificationRoutes(app.http, app.store, n, opts.authorize);
   const providers = opts.providers?.(app.store) ?? [new WhatsAppWebProvider(app.store)];
-  for (const p of providers) await n.register(p);
+  for (const p of providers) {
+    await n.register(p);
+    if (p instanceof MetaWhatsAppProvider) p.mount(app.http);
+  }
   if (opts.email) await n.register(new EmailProvider(() => app.mailer));
   // Not a singleton: every serve can deliver (the providers' own session state decides who connects).
-  await notificationsService.provide(app, { send: (m, o) => n.send(m, o), retry: (id) => n.retry(id) }, {
-    singleton: false,
-  });
+  const serves: NotificationsMethods = {
+    send: (m, o) => n.send(m, o),
+    retry: (id) => n.retry(id),
+    route: (purpose, m) => n.route(purpose, m),
+  };
+  setCodeSender(app.db, loginCodeSender(n, opts.loginCode), { replace: false });
+  await notificationsService.provide(app, serves, { singleton: false });
   return n;
 }

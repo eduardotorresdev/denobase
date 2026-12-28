@@ -18,7 +18,17 @@ import {
   type ProviderEvents,
   type ProviderStatus,
   type ReceiptStatus,
+  SendOutcomeUnknown,
 } from "./types.ts";
+import {
+  isUnknown,
+  type RouteMessage,
+  routeMessage,
+  type RouteResult,
+  type Routes,
+  type RouteSpec,
+  UNKNOWN,
+} from "./route.ts";
 
 /** A row of `_notifications` as the store returns it (PB zero values). */
 export interface NotificationRecord {
@@ -42,6 +52,17 @@ export interface NotificationsOptions {
   maxAttempts?: number;
   /** Delay before attempt n (1-based retries); default 1s, 4s, 9s... Tests pass () => 0. */
   backoffMs?: (attempt: number) => number;
+  /** The ordered providers of each purpose, for route(). */
+  routes?: Routes;
+}
+
+/** How send() treats the call it serves (internal: routes and deliveries). */
+export interface SendOptions {
+  maxAttempts?: number;
+  /** The call's key; send() takes the one of the service call. "" is no key. */
+  idem?: string;
+  /** A send of this key whose outcome nobody knows is answered as it is, not sent again. */
+  once?: boolean;
 }
 
 type Listener<T> = (v: T) => void | Promise<void>;
@@ -56,8 +77,10 @@ export class Notifications {
   readonly #statusListeners = new Set<Listener<{ provider: string; status: ProviderStatus }>>();
   readonly #maxAttempts: number;
   readonly #backoff: (attempt: number) => number;
+  readonly #routes = new Map<string, RouteSpec>();
 
   constructor(private readonly store: Store, opts: NotificationsOptions = {}) {
+    if (opts.routes) this.routes(opts.routes);
     this.#maxAttempts = opts.maxAttempts ?? 3;
     this.#backoff = opts.backoffMs ?? ((n) => n * n * 1000);
   }
@@ -108,17 +131,68 @@ export class Notifications {
    * Validates, logs as queued, then tries the provider up to maxAttempts (`opts.maxAttempts` overrides it for this
    * send: a caller under a deadline that reports the failure itself asks for 1); resolves with the final row.
    */
-  async send(input: NotificationMessage, opts: { maxAttempts?: number } = {}): Promise<NotificationRecord> {
+  send(input: NotificationMessage, opts: { maxAttempts?: number } = {}): Promise<NotificationRecord> {
+    return this.sendAs(input, { maxAttempts: opts.maxAttempts, idem: currentCall()?.idem ?? "" });
+  }
+
+  /** Names the providers of each purpose, in the order route() tries them; a purpose named again is replaced. */
+  routes(routes: Routes): void {
+    for (const [purpose, spec] of Object.entries(routes)) {
+      this.#routes.set(purpose, "providers" in spec ? spec : { providers: spec });
+    }
+  }
+
+  /**
+   * Sends by the first provider of the purpose that takes it: those not registered, not enabled, not connected or with
+   * no address are skipped, each of the others gets one attempt, and a failure goes to the next. An unknown outcome
+   * stops there unless the route says `onUnknown: "next"`. `tried` tells what happened with each.
+   */
+  route(purpose: string, message: RouteMessage, opts: { idem?: string } = {}): Promise<RouteResult> {
+    const spec = this.#routes.get(purpose);
+    if (!spec) return Promise.reject(new Error(`notifications: no route for "${purpose}"`));
+    return this.routeBy(spec, message, opts.idem ?? currentCall()?.idem ?? "");
+  }
+
+  /** route() over a given list of providers (internal). */
+  routeBy(spec: RouteSpec, message: RouteMessage, idem: string): Promise<RouteResult> {
+    return routeMessage(
+      {
+        provider: (id) => this.#providers.get(id),
+        isEnabled: (id) => this.isEnabled(id),
+        send: (m, o) => this.sendAs(m, o),
+        sent: async (keys) =>
+          await this.store.collection(notifications).query().where("idem", "in", keys)
+            .where("status", "in", ["sent", "delivered", "read"]).first() as NotificationRecord | undefined,
+      },
+      spec,
+      message,
+      idem,
+    );
+  }
+
+  /** send() under an explicit key (internal). */
+  async sendAs(input: NotificationMessage, opts: SendOptions = {}): Promise<NotificationRecord> {
     const msg = parsed(messageSchema, input);
     const provider = this.get(msg.provider);
     const email = provider.channels[0] === "email";
     if (email && (!msg.subject?.trim() || msg.media)) {
       throw badRequest("An e-mail needs a subject and takes no media.");
     }
-    const media = msg.media ? { ...msg.media, data: undefined } : null;
+    if (msg.template && !provider.templates && !msg.text && !msg.html && !msg.media) {
+      throw badRequest(`Provider "${provider.id}" sends no templates; the message needs text.`);
+    }
+    const secret = !!msg.secrets?.length;
+    // What tells retry() that the row does not hold the message it logged.
+    const media = secret
+      ? { kind: "secret" }
+      : msg.media
+      ? { ...msg.media, data: undefined }
+      : msg.template && provider.templates
+      ? { kind: "template", template: msg.template.name }
+      : null;
     // Called as a service from a job: the call's key. A retried job gets the row of its first send back, sent again
     // only when that one failed or was left queued by a serve that died before sending (the effect never happened).
-    const idem = currentCall()?.idem ?? "";
+    const idem = opts.idem ?? "";
     const max = Math.max(1, opts.maxAttempts ?? this.#maxAttempts);
     const fresh = {
       idem,
@@ -127,13 +201,13 @@ export class Notifications {
       to: msg.to,
       // An e-mail logs its subject: the body is HTML (and may carry a private link), so it is not kept, like inline
       // media; retry() therefore cannot resend one.
-      text: email ? msg.subject! : msg.text ?? "",
+      text: secret ? "" : email ? msg.subject! : msg.text ?? "",
       media,
       status: "queued" as const,
       attempts: 0,
     };
     for (;;) {
-      const r = await this.#reserve(idem, fresh);
+      const r = await this.#reserve(idem, fresh, opts.once);
       if ("done" in r) return r.done;
       if ("mine" in r) return await this.#attempt(r.mine, provider, msg, max);
       // Another process (or this one) is sending the same call: its outcome is this one's.
@@ -144,11 +218,13 @@ export class Notifications {
   /**
    * Takes the call's row for sending, in one IMMEDIATE transaction (two serves never both take it): a sent row is the
    * answer; a row someone holds under a live reservation is waited for; a failed row, a queued one nobody holds, or a
-   * reservation that lapsed (its serve died) is taken. Without a call key, a new row is created and taken.
+   * reservation that lapsed (its serve died) is taken. Without a call key, a new row is created and taken. Under
+   * `once` a send that may have gone out is not taken: the answer is that its outcome is unknown.
    */
   #reserve(
     idem: string,
     fresh: { provider: string; channel: string; to: string; status: "queued" } & Record<string, unknown>,
+    once = false,
   ): Promise<{ done: NotificationRecord } | { mine: NotificationRecord } | { wait: true }> {
     const rows = this.store.collection(notifications);
     return tx(this.store.db, async () => {
@@ -158,6 +234,11 @@ export class Notifications {
       if (!prior) return { mine: (await rows.create({ ...fresh, ...hold })) as NotificationRecord };
       if (prior.status !== "failed" && prior.status !== "queued") return { done: prior as NotificationRecord };
       if (prior.status === "queued" && prior.sender && Number(prior.sendUntil) > now) return { wait: true as const };
+      if (once && isUnknown(prior as NotificationRecord)) return { done: prior as NotificationRecord };
+      if (once && prior.status === "queued" && prior.sender) {
+        const lost = { status: "failed" as const, error: `${UNKNOWN}its sender stopped`, sender: "", sendUntil: 0 };
+        return { done: (await rows.update(prior.id, lost)) as NotificationRecord };
+      }
       return { mine: (await rows.update(prior.id, hold)) as NotificationRecord };
     });
   }
@@ -171,6 +252,7 @@ export class Notifications {
     if (row.status !== "failed") throw badRequest("Only failed notifications can be retried.");
     if (row.channel === "email") throw badRequest("An e-mail's body is not kept; send it again.");
     const media = row.media as NotificationMessage["media"] | null;
+    if (NOT_KEPT.has(String(media?.kind))) throw badRequest("The message's content is not kept; send it again.");
     if (media && !media.url) throw badRequest("Media sent inline is not kept; send it again.");
     const msg: NotificationMessage = {
       provider: row.provider,
@@ -236,10 +318,24 @@ export class Notifications {
               "notification.channel": p.channels[0],
               "notification.attempt": n,
             },
-          }, () => p.send(msg)));
+          }, async () => {
+            try {
+              return await p.send(msg);
+            } catch (err) {
+              throw masked(err, msg.secrets);
+            }
+          }));
         } catch (err) {
           error = err instanceof Error ? err.message : String(err);
-          continue;
+          if (!(err instanceof SendOutcomeUnknown)) continue;
+          // Not sent again here either: the provider may have taken it.
+          return await this.#record(row.id, {
+            status: "failed",
+            attempts: done + n,
+            error: `${UNKNOWN}${error}`.slice(0, 2000),
+            sender: "",
+            sendUntil: 0,
+          });
         }
         return await this.#record(row.id, {
           status: "sent",
@@ -332,6 +428,18 @@ export class Notifications {
     }
     if (rank[status] > rank[row.status as keyof typeof rank]) await rows.update(row.id, { status });
   }
+}
+
+/** Kinds of a row's media that stand for a message the log does not hold. */
+const NOT_KEPT = new Set(["secret", "template"]);
+
+/** The error with every secret of the message masked, the unknown outcome kept. */
+function masked(err: unknown, secrets: readonly string[] = []): unknown {
+  const known = secrets.filter(Boolean);
+  const text = err instanceof Error ? err.message : String(err);
+  if (!known.some((s) => text.includes(s))) return err;
+  const clean = known.reduce((t, s) => t.replaceAll(s, "***"), text);
+  return err instanceof SendOutcomeUnknown ? new SendOutcomeUnknown(clean) : new Error(clean);
 }
 
 /** How long a send reservation lasts unrenewed: a serve that died mid-send frees its row after it. */
