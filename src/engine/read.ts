@@ -3,7 +3,7 @@ import { andWhere, parsePbSort } from "../query/mod.ts";
 import * as sql from "../store/sqlite.ts";
 import { access, bypass, coll, guarded, readWhere } from "./access.ts";
 import type { ByIdArgs, FindArgs, ListResult, QueryArgs } from "./args.ts";
-import { validPick } from "./pick.ts";
+import { validPick } from "../query/pick.ts";
 import { presentMany } from "./present.ts";
 import { ensureSingleton } from "./singleton.ts";
 import { traced } from "../telemetry/instrument/child.ts";

@@ -246,7 +246,11 @@ function reasonsOf(plan: string[], sql: string, from: Map<string, string>, parts
     const usable = known && [...equal, ...range].some((k) => k.alias ? k.alias === scan.alias : from.size === 1);
     const others = [...from].filter(([a, t]) => t && t !== table && mentions(where, a)).map(([, t]) => t);
     if (!usable && /\bfold\(|\bLIKE\b/i.test(where || sql)) {
-      add("text_search", `Text search reads all of ${table}: an ordinary index does not help a "contains" match.`);
+      add(
+        "text_search",
+        `Text search reads all of ${table}: an ordinary index does not help a "contains" match. A text field marked ` +
+          "`searchable: true` gets one that does, for 3 letters or more.",
+      );
     } else if (known && !usable && others.length) {
       add("join_scan", `Reads all of ${table} to filter it by another table (${[...new Set(others)].join(", ")}).`);
     } else if (scan.index) {

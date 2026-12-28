@@ -169,9 +169,10 @@ Deno.test("sort, expand, fields and andWhere helpers", () => {
   assertEquals(status(() => sortToSql(users, "name; DROP")), 400);
   assertEquals(parseExpand("cargo, extras.x"), { cargo: {}, extras: { x: {} } });
   assertEquals(status(() => parseExpand("a.b.c.d.e.f.g")), 400);
-  assertEquals(parseFields("*,id"), null);
+  assertEquals(pickFields({ id: "u1", age: 1 }, parseFields("*,id")), { id: "u1", age: 1 });
   const t = parseFields("id,expand.cargo.titulo,name:excerpt(5)");
-  assertEquals(pickFields({ id: "u1", name: "Ana", age: 1, expand: { cargo: { id: "c", titulo: "T" } } }, t), {
+  const doc: Record<string, unknown> = { id: "u1", name: "Ana", age: 1, expand: { cargo: { id: "c", titulo: "T" } } };
+  assertEquals(pickFields(doc, t), {
     id: "u1",
     name: "Ana",
     expand: { cargo: { titulo: "T" } },

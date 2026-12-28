@@ -4,7 +4,7 @@ import { ApiError, notFound } from "../core/errors.ts";
 import { LEVEL } from "../logs/mod.ts";
 import { digits, truthy } from "./form.ts";
 import { superuser } from "./guards.ts";
-import { parsePick, pickFields } from "../engine/pick.ts";
+import { parsePick, pickFields } from "../query/pick.ts";
 import { clientIp } from "./routes.ts";
 import { redactQuery } from "../telemetry/instrument/http.ts";
 

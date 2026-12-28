@@ -15,7 +15,8 @@ export {
   type SortField,
 } from "./pbfilter.ts";
 export { searchOf } from "./search.ts";
-export { type ExpandTree, type FieldsTree, parseExpand, parseFields, pickFields, sortToSql } from "./helpers.ts";
+export { type ExpandTree, parseExpand, sortToSql } from "./helpers.ts";
+export { type FieldsTree, parsePick as parseFields, pickFields } from "./pick.ts";
 
 /** ANDs wheres, dropping empties. */
 export function andWhere(...ws: (Where | undefined)[]): Where {

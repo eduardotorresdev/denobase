@@ -9,7 +9,7 @@ import { isMany } from "../schema/mod.ts";
 import * as sql from "../store/sqlite.ts";
 import { currentSpan } from "../telemetry/context.ts";
 import { failSpan } from "../telemetry/tracer.ts";
-import { type FieldsTree, parsePick, pickFields } from "./pick.ts";
+import { type FieldsTree, parsePick, pickFields } from "../query/pick.ts";
 import { type AddCounts, planCounts } from "./counts.ts";
 import { backRelation, type RelationField } from "./relations.ts";
 
