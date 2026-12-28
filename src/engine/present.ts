@@ -6,6 +6,7 @@ import type { FindArgs } from "./args.ts";
 import { findById, findByIds } from "./read.ts";
 import { collectionToTable, isMany } from "../schema/mod.ts";
 import * as sql from "../store/sqlite.ts";
+import { type FieldsTree, parsePick, pickFields } from "./pick.ts";
 
 /** The read pipeline a record goes through before leaving: hooks, field access, hidden/email strip, expand, fields. */
 
@@ -37,7 +38,12 @@ async function readHooks(req: Req, c: CollectionConfig, raw: Doc): Promise<Doc> 
 }
 
 /** Field read access and hidden/email strip on the docs the hooks left, then the one sorted output object. */
-async function finish(c: CollectionConfig, doc: Doc, opts: PresentArgs, plan: ExpandStep[]): Promise<Doc> {
+async function finish(
+  c: CollectionConfig,
+  doc: Doc,
+  opts: PresentArgs,
+  { plan, fields }: { plan: ExpandStep[]; fields?: FieldsTree },
+): Promise<Doc> {
   const { req } = opts;
   const checkAccess = !bypass(req, opts.overrideAccess);
   let dropped: string[] | undefined;
@@ -58,17 +64,17 @@ async function finish(c: CollectionConfig, doc: Doc, opts: PresentArgs, plan: Ex
   const out = sortedRecord(c, doc, dropped);
   if (plan.length) await expandDoc(out, plan);
   // expand (asked for or set by a hook) and fields reshape the record: re-sort, as PB serializes maps.
-  return opts.expand || opts.fields || "expand" in out
-    ? sortKeys(opts.fields ? pickFields(out, opts.fields) : out)
-    : out;
+  return opts.expand || fields || "expand" in out ? sortKeys(fields ? pickFields(out, fields) : out) : out;
 }
 
 /** present() over a page. Its expands cost one read per relation of the tree, however many records the page holds. */
 export async function presentMany(c: CollectionConfig, raws: readonly Doc[], opts: PresentArgs): Promise<Doc[]> {
   const { req } = opts;
+  // Before the records: a bad modifier is a 400 on an empty page too.
+  const fields = opts.fields ? parsePick(opts.fields) : undefined;
   const plan = raws.length && opts.expand ? await planExpand(req, c, raws, opts.expand) : [];
   const out: Doc[] = [];
-  for (const raw of raws) out.push(await finish(c, await readHooks(req, c, raw), opts, plan));
+  for (const raw of raws) out.push(await finish(c, await readHooks(req, c, raw), opts, { plan, fields }));
   return out;
 }
 
@@ -271,27 +277,4 @@ function backRelation(
     i.unique && i.columns.length === 1 && i.columns[0] === m[2]
   );
   return { from, field, unique };
-}
-
-/** PB fields param: comma paths, "*" for all keys at a level, nested via dots (expand.cargo.titulo). */
-function pickFields(doc: Doc, fields: string): Doc {
-  type Tree = Map<string, Tree>;
-  const tree: Tree = new Map();
-  for (const path of fields.split(",").map((s) => s.trim()).filter(Boolean)) {
-    let node = tree;
-    for (const part of path.split(".")) {
-      if (!node.has(part)) node.set(part, new Map());
-      node = node.get(part)!;
-    }
-  }
-  const pick = (v: unknown, t: Tree): unknown => {
-    if (t.size === 0 || v === null || typeof v !== "object") return v;
-    if (Array.isArray(v)) return v.map((x) => pick(x, t));
-    const src = v as Record<string, unknown>;
-    const res: Record<string, unknown> = {};
-    if (t.has("*")) { for (const k of Object.keys(src)) res[k] = src[k]; }
-    for (const [k, sub] of t) if (k !== "*" && k in src) res[k] = pick(src[k], sub);
-    return res;
-  };
-  return pick(doc, tree) as Doc;
 }

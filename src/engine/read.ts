@@ -3,6 +3,7 @@ import { andWhere, parsePbSort } from "../query/mod.ts";
 import * as sql from "../store/sqlite.ts";
 import { access, bypass, coll, guarded, readWhere } from "./access.ts";
 import type { ByIdArgs, FindArgs, ListResult, QueryArgs } from "./args.ts";
+import { validPick } from "./pick.ts";
 import { presentMany } from "./present.ts";
 import { traced } from "../telemetry/instrument/child.ts";
 import { checkRuleFields, compileRead, requestInfo, sortFields } from "./request.ts";
@@ -32,7 +33,9 @@ async function list(a: FindArgs): Promise<ListResult> {
   // A page that is not full is the last one: the total is already known, unless a view repeats ids.
   const last = raws.length < perPage && (raws.length > 0 || page === 1) && sql.uniqueId(c);
   const totalItems = a.skipTotal ? -1 : last ? offset + raws.length : sql.count(a.req.db, c, where, pb);
-  const items = await presentMany(c, raws, a);
+  // PB's realtime sends the whole record when fields does not parse, where a request is a 400.
+  const fields = info.context === "realtime" && a.fields && !validPick(a.fields) ? undefined : a.fields;
+  const items = await presentMany(c, raws, { ...a, fields });
   const totalPages = a.skipTotal ? -1 : Math.ceil(totalItems / perPage);
   return { page, perPage, totalItems, totalPages, items };
 }
