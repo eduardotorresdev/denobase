@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from "node:async_hooks";
 import type { App } from "../app.ts";
 import type { Queue } from "../queue/queue.ts";
 import { service } from "../services/handle.ts";
@@ -33,8 +32,6 @@ export function askDigest(queue: Queue, now: number, lastAlert: number): Promise
  * out. An alert that cannot be sent fails after its tries and is over: the issues were already ticked off.
  */
 export function issueJobs(queue: Queue): void {
-  // On a db in memory an enqueue runs the queue right there: inside the digest, under the lease the digest is losing.
-  const outside = AsyncLocalStorage.snapshot();
   queue.define(DIGEST_JOB, async ({ app, job }) => {
     const { issues } = app;
     const due = issues.due();
@@ -49,7 +46,7 @@ export function issueJobs(queue: Queue): void {
       const message = compose(app, mine, rule.on);
       for (const to of [rule.to].flat()) {
         const payload: Message = { provider: rule.provider, route: rule.route, to, ...message };
-        await outside(() => queue.enqueue(ALERT_JOB, payload, { dedupe: `${ALERT_JOB}:${job.id}:${n}:${to}` }));
+        await queue.enqueue(ALERT_JOB, payload, { dedupe: `${ALERT_JOB}:${job.id}:${n}:${to}` });
       }
     }
     issues.alerted(due);

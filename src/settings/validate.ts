@@ -68,6 +68,7 @@ export function validateSettings(s: Settings): Errs {
   for (const k of ["cimdAllowDomains", "cimdDenyDomains", "allowedRedirectHosts"] as const) {
     rule(`oauth.${k}`, isNames(oauth[k]), "invalid_value", "Must be a list of names.");
   }
+  min("notifications.maxDays", s.notifications.maxDays >= 0, 0);
   const cron = backups.cron ? cronError(backups.cron) : undefined;
   rule("backups.cron", cron === undefined, "invalid_cron", cron!);
   min("backups.cronMaxKeep", !(backups.cronMaxKeep < 0), 0);

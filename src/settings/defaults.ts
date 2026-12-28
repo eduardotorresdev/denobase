@@ -75,6 +75,7 @@ export function defaultSettings(): Settings {
       allowedRedirectHosts: [],
       rememberConsent: true,
     },
+    notifications: { maxDays: 0 },
   };
 }
 

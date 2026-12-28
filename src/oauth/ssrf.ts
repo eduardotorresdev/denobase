@@ -1,4 +1,4 @@
-/** Outbound fetch of untrusted URLs (CIMD documents) without reaching the server's own network. */
+/** Outbound fetch of untrusted URLs (CIMD documents, push endpoints) without reaching the server's own network. */
 
 function v4(ip: string): number[] | null {
   const m = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
@@ -82,12 +82,8 @@ export interface FetchedDoc {
   bodyText: string;
 }
 
-/**
- * GET an https URL on 443 whose host resolves only to public addresses, without following redirects, within
- * timeoutMs and maxBytes. Residual risk: Deno's fetch resolves again, so a rebinding between the two lookups is not
- * pinned; the short TTL window and the https certificate (which must match the name) keep that to a public host.
- */
-export async function safeFetch(url: string, opts: SafeFetchOptions = {}): Promise<FetchedDoc> {
+/** Refuses (SsrfError) any URL but https on 443, without credentials, whose host resolves only to public addresses. */
+export async function assertPublicUrl(url: string, resolve: SafeFetchOptions["resolve"] = resolveAll): Promise<URL> {
   let u: URL;
   try {
     u = new URL(url);
@@ -99,9 +95,19 @@ export async function safeFetch(url: string, opts: SafeFetchOptions = {}): Promi
   if (u.username || u.password) throw new SsrfError("credentials in url");
   const host = u.hostname.replace(/^\[|\]$/g, "");
   const literal = v4(host) || v6(host);
-  const ips = literal ? [host] : await (opts.resolve ?? resolveAll)(host);
+  const ips = literal ? [host] : await resolve(host);
   if (!ips.length) throw new SsrfError("host does not resolve");
   if (ips.some(isPrivateIp)) throw new SsrfError("host resolves to a private address");
+  return u;
+}
+
+/**
+ * GET an https URL on 443 whose host resolves only to public addresses, without following redirects, within
+ * timeoutMs and maxBytes. Residual risk: Deno's fetch resolves again, so a rebinding between the two lookups is not
+ * pinned; the short TTL window and the https certificate (which must match the name) keep that to a public host.
+ */
+export async function safeFetch(url: string, opts: SafeFetchOptions = {}): Promise<FetchedDoc> {
+  const u = await assertPublicUrl(url, opts.resolve);
   const signal = AbortSignal.timeout(opts.timeoutMs ?? 5000);
   let res: Response;
   try {

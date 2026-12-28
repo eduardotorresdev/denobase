@@ -31,8 +31,8 @@ export function normalizeMessage(message: string): string {
     .replace(/\b[a-z0-9]{15}\b/g, "<id>")
     .replace(/(?<![\w-])(?=[\w-]*\d)[\w-]{10,}/g, "<id>")
     .replace(/\d+/g, "<n>")
-    // A list of values is one value, however many there are.
-    .replace(/(?:<id>|<n>|\?)(?:[\s,;:|]+(?:<id>|<n>|\?))+/g, "?")
+    // A list of values is one value, however many there are (one included).
+    .replace(/(?:<id>|<n>|\?)(?:[\s,;:|]+(?:<id>|<n>|\?))*/g, "?")
     .replace(/\s+/g, " ")
     .trim();
 }

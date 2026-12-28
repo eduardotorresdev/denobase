@@ -3,11 +3,14 @@ import { createApp } from "../app.ts";
 import { MemoryMailer } from "../auth/mailer.ts";
 import { openDb } from "../core/db.ts";
 import { ApiError } from "../core/errors.ts";
+import { registerCollections } from "../core/registry.ts";
 import { superusers } from "../core/superusers.ts";
 import { collections as notificationCollections, register } from "../notifications/index.ts";
 import type { NotificationMessage, Provider } from "../notifications/types.ts";
 import { dbWith, tokenFor } from "../testing/mod.ts";
 import { ALERT_JOB, COOLDOWN_MS, Issues, MAX_ISSUES, MAX_VARIANTS, SPIKE_MIN } from "./mod.ts";
+
+registerCollections(...notificationCollections);
 
 const HOUR = 3_600_000;
 const T0 = Date.UTC(2026, 0, 5, 10, 0, 0);
@@ -91,7 +94,8 @@ Deno.test("issues: a spike is far above the issue's own rate, at most once per c
   i.alerted(i.due(), T0);
   times(50, T0 + 1);
   assertEquals(events(i), []);
-  times(SPIKE_MIN, T0 + COOLDOWN_MS);
+  // The first spike is in the mean by now.
+  times(SPIKE_MIN + 20, T0 + COOLDOWN_MS);
   assertEquals(events(i), [["spike"]]);
 });
 
@@ -162,6 +166,8 @@ async function setup() {
   const fake = new FakeProvider();
   const n = await register(app, { providers: () => [fake], backoffMs: () => 0 });
   await n.configure("fake", { enabled: true });
+  // A service answers calls once it has stayed up a second.
+  while (!app.services.local("notifications")) await new Promise((r) => setTimeout(r, 20));
   app.http.get("/api/boom/:id", (c) => {
     throw new TypeError(`order ${c.req.param("id")} is broken`);
   });

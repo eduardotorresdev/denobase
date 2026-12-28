@@ -1,5 +1,6 @@
 import type { CollectionConfig } from "./types.ts";
 import { ApiError, type ErrorData, type FieldError } from "./errors.ts";
+import { otpPhoneProblem } from "./otp_phone.ts";
 import { THUMB_SIZE_RE } from "../files/thumb_size.ts";
 import { THUMB_FORMATS } from "../files/thumb_format.ts";
 
@@ -86,5 +87,7 @@ export function assertCollectionOptions(c: CollectionConfig): void {
         .join("; ");
     parts.push(`field "${f.name}" thumbs: ${detail}`);
   }
+  const phone = otpPhoneProblem(c);
+  if (phone) throw new Error(`collection "${c.slug}": ${phone}`);
   if (parts.length) throw new Error(`collection "${c.slug}": invalid ${parts.join(", ")}`);
 }

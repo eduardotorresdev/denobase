@@ -46,5 +46,5 @@ Deno.test("shapeOf: no app frame falls back to the first file, and a thrown valu
   const e = new Error("x");
   e.stack = "Error: x\n    at all (node:sqlite:1:1)\n    at query (https://jsr.io/x/y.ts:36:10)";
   assertEquals(shapeOf(e).place, "https://jsr.io/x/y.ts:36");
-  assertEquals(shapeOf("boom 7"), { type: "string", message: "boom 7", pattern: "boom <n>", frame: "", place: "" });
+  assertEquals(shapeOf("boom 7"), { type: "string", message: "boom 7", pattern: "boom ?", frame: "", place: "" });
 });

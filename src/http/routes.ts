@@ -7,6 +7,7 @@ import { isSameAuth } from "../realtime/mod.ts";
 import { getCollection } from "../core/registry.ts";
 import { digits, readBody, required, str, truthy, validate } from "./form.ts";
 import { withDirectUploads } from "./direct_upload.ts";
+import { otpPhoneField } from "../core/otp_phone.ts";
 import { authAlert } from "../auth/alert.ts";
 import { dummyHash } from "../auth/password.ts";
 import { realIp } from "./logs.ts";
@@ -54,6 +55,9 @@ export function loginAlert(c: Context<AppEnv>, ctx: Ctx, col: CollectionConfig, 
 /** PB logs a failed OTP mail as an error; the request already answered with the otpId. */
 export const otpMailFailed = (ctx: Ctx, e: unknown): void =>
   mailFailed(ctx, LEVEL.error, "Failed to send OTP email", e);
+
+/** The same for a code asked for by phone. */
+const otpSendFailed = (ctx: Ctx, e: unknown): void => mailFailed(ctx, LEVEL.error, "Failed to send OTP to a phone", e);
 
 /** To the activity log, or to the console when that fails too. */
 function mailFailed(ctx: Ctx, level: number, message: string, e: unknown, fallback = message): void {
@@ -190,7 +194,12 @@ export function authRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
   app.post(`${BASE}/request-otp`, async (c) => {
     const col = authCollection(ctx, c.req.param("c") ?? "");
     if (!otpEnabled(col)) throw badRequest("The collection is not configured to allow OTP authentication.");
-    const email = str((await readBody(c)).email).trim();
+    const b = await readBody(c);
+    const email = str(b.email).trim(), phone = str(b.phone).trim();
+    // Not PB: a collection with auth.otp.phoneField also takes a phone. Without it the body is read as PB reads it.
+    if (!email && phone && otpPhoneField(col)) {
+      return c.json(await s.requestPhoneOtp(db, col.slug, phone, ctx.settings.meta, (e) => otpSendFailed(ctx, e)));
+    }
     validate({ email: email ? null : required });
     return c.json(
       await s.requestOtp(db, ctx.mailer, col.slug, email, ctx.settings.meta, (e) => otpMailFailed(ctx, e)),

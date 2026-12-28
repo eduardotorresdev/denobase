@@ -27,6 +27,7 @@ export interface Services {
   signAuthToken: typeof auth.signAuthToken;
   verifyPassword: typeof auth.verifyPassword;
   requestOtp: typeof auth.requestOtp;
+  requestPhoneOtp: typeof auth.requestPhoneOtp;
   verifyOtp: typeof auth.verifyOtp;
   credentials: (db: DatabaseSync, slug: string, by: { email?: string; id?: string }) => Credentials | null;
 }
@@ -54,6 +55,7 @@ export const defaultServices: Services = {
   signAuthToken: auth.signAuthToken,
   verifyPassword: auth.verifyPassword,
   requestOtp: auth.requestOtp,
+  requestPhoneOtp: auth.requestPhoneOtp,
   verifyOtp: auth.verifyOtp,
   credentials,
 };
