@@ -1,5 +1,6 @@
 import type { CollectionConfig, Doc } from "../core/types.ts";
-import { hashPassword, newTokenKey, verifyPassword } from "../auth/password.ts";
+import { newTokenKey } from "../auth/password.ts";
+import { Secrets } from "./stage.ts";
 import { failed } from "./validate.ts";
 
 export const MIN_PASSWORD = 8;
@@ -16,6 +17,7 @@ export async function authInput(
   override: boolean,
   original?: Doc,
   manage = override,
+  secrets: Secrets = new Secrets(),
 ): Promise<Record<string, unknown>> {
   if (!c.auth) return input;
   const { password, passwordConfirm, oldPassword, ...data } = input;
@@ -38,14 +40,14 @@ export async function authInput(
     }
     if (op === "update" && !manage) {
       const ok = typeof oldPassword === "string" && oldPassword !== "" &&
-        await verifyPassword(oldPassword, String(original?.passwordHash ?? ""));
+        await secrets.verify(oldPassword, String(original?.passwordHash ?? ""));
       if (!ok) {
         throw failed(op, {
           oldPassword: { code: "validation_invalid_old_password", message: "Missing or invalid old password." },
         });
       }
     }
-    data.passwordHash = await hashPassword(password);
+    data.passwordHash = await secrets.hash(password);
   }
   const emailChanged = op === "update" && "email" in data && data.email !== original?.email;
   if (!manage) {

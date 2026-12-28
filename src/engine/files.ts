@@ -18,10 +18,13 @@ const maxSelect = (f: FileField) => Math.max(1, f.maxSelect ?? 1);
 export const recordDir = (c: CollectionConfig, id: string) => `${collectionId(c)}/${id}/`;
 
 export interface Upload {
+  field: string;
   name: string;
   file: File;
   /** Sniffed from the content (PB's mimetype.DetectReader), the stored Content-Type; the client's type is ignored. */
   type: string;
+  /** Already in storage (engine/stage.ts), so the write has nothing left to upload. */
+  stored?: boolean;
 }
 
 export interface FileChanges {
@@ -34,13 +37,15 @@ type Errs = ApiError["data"];
 
 /**
  * PB FileField.ValidateValue plus the upload naming: new names must come as uploads (a client cannot point a record
- * at a file it did not upload), then count, size and type. Uploads are replaced in data by their stored names.
+ * at a file it did not upload), then count, size and type. Uploads are replaced in data by their stored names; ready
+ * answers the ones checked and stored before the transaction.
  */
 export async function prepareFiles(
   c: CollectionConfig,
   data: Record<string, unknown>,
   original: Doc | undefined,
   errs: Errs,
+  ready?: (field: string, file: File) => Upload | undefined,
 ): Promise<FileChanges> {
   const changes: FileChanges = { uploads: [], removed: [] };
   for (const f of allFields(c)) {
@@ -66,6 +71,12 @@ export async function prepareFiles(
         names.push(item);
         continue;
       }
+      const done = ready?.(f.name, item);
+      if (done) {
+        changes.uploads.push(done);
+        names.push(done.name);
+        continue;
+      }
       const mt = await detectFile(item);
       const error = checkUpload(f, item, mt);
       if (error) {
@@ -73,7 +84,7 @@ export async function prepareFiles(
         break;
       }
       const name = normalizeName(item.name);
-      changes.uploads.push({ name, file: item, type: mt.mime });
+      changes.uploads.push({ field: f.name, name, file: item, type: mt.mime });
       names.push(name);
     }
     if (errs[f.name]) continue;

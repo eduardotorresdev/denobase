@@ -17,6 +17,7 @@ import { guardLoop, insideWrite, runAfterChange, runCollHooks, runFieldHooks, tr
 import { traced } from "../telemetry/instrument/child.ts";
 import { checkDb, forgetFoundRelations, known, recordId, withDefaults } from "./input.ts";
 import { present } from "./present.ts";
+import { dropFiles, type Plan, slowKeys, type Staged, stagedTx } from "./stage.ts";
 import { asList } from "./values.ts";
 
 /** `record.<op> <collection>` span around a write pipeline. */
@@ -39,22 +40,40 @@ export function create(a: WriteArgs): Promise<Doc> {
 async function createRecord(a: WriteArgs): Promise<Doc> {
   const c = coll(a.collection);
   writable(c);
-  const req = a.req;
-  return await writeTx(req.db, async () => {
-    const manage = !!c.auth && await canManage(c, { req, user: req.user, data: a.data }, a.overrideAccess);
-    const input = applyModifiers(c, await authInput(c, a.data, "create", !!a.overrideAccess, undefined, manage));
-    const data = withDefaults(c, known(c, input));
-    if (!bypass(req, a.overrideAccess)) {
-      // A Where makes no sense for a row that does not exist yet, so only true allows.
-      const r = await access(c, "create", { req, user: req.user, data });
-      if (r === LOCKED) throw locked();
-      // PB answers a create rule that evaluates false with this 400, never 403.
-      if (r !== true) throw badRequest("Failed to create record.");
-    }
-    // The id comes after the first hooks, which may still refuse the record.
-    const doc = await save(req, c, data, () => recordId(req, c, a.data.id, a.overrideAccess));
-    return present(c, doc, a);
-  });
+  const plan = slowKeys(c, a.data).length ? (s: Staged) => planCreate(c, a, s) : undefined;
+  return await stagedTx(a.req, plan, async (s) => present(c, await insert(c, a, s), a));
+}
+
+/** What a create sends to the hooks, once its rule allowed it. */
+async function createInput(c: CollectionConfig, a: WriteArgs, s: Staged): Promise<Record<string, unknown>> {
+  const { req } = a;
+  const manage = !!c.auth && await canManage(c, { req, user: req.user, data: a.data }, a.overrideAccess);
+  const auth = await authInput(c, a.data, "create", !!a.overrideAccess, undefined, manage, s.secrets);
+  const data = withDefaults(c, known(c, applyModifiers(c, auth)));
+  if (!bypass(req, a.overrideAccess)) {
+    // A Where makes no sense for a row that does not exist yet, so only true allows.
+    const r = await access(c, "create", { req, user: req.user, data });
+    if (r === LOCKED) throw locked();
+    // PB answers a create rule that evaluates false with this 400, never 403.
+    if (r !== true) throw badRequest("Failed to create record.");
+  }
+  return data;
+}
+
+async function planCreate(c: CollectionConfig, a: WriteArgs, s: Staged): Promise<Plan | undefined> {
+  const data = await createInput(c, a, s);
+  return await planFiles(a.req, c, data, () => recordId(a.req, c, a.data.id, a.overrideAccess));
+}
+
+/** The create pipeline inside its transaction. */
+async function insert(c: CollectionConfig, a: WriteArgs, s: Staged): Promise<Doc> {
+  const { req } = a;
+  const data = await createInput(c, a, s);
+  const given = a.data.id !== undefined && a.data.id !== null && a.data.id !== "";
+  // The id comes after the first hooks, which may still refuse the record.
+  const id = () =>
+    !given && s.id !== undefined && !sql.exists(req.db, c, s.id) ? s.id : recordId(req, c, a.data.id, a.overrideAccess);
+  return await save(req, c, data, id, { staged: s });
 }
 
 /** PATCH semantics: only sent keys change; validation runs on the merged record. */
@@ -66,18 +85,24 @@ export function update(a: WriteArgs & { id: string }): Promise<Doc> {
 async function updateRecord(a: WriteArgs & { id: string }): Promise<Doc> {
   const c = coll(a.collection);
   writable(c);
-  const req = a.req;
-  return await writeTx(req.db, async () => {
-    const original = await guarded(req, c, "update", a.id, a.overrideAccess, known(c, a.data));
-    return present(c, await applyUpdate(c, req, a, original), a);
-  });
+  const { req } = a;
+  const read = () => guarded(req, c, "update", a.id, a.overrideAccess, known(c, a.data));
+  const plan = slowKeys(c, a.data).length ? async (s: Staged) => planUpdate(c, a, await read(), s) : undefined;
+  return await stagedTx(req, plan, async (s) => present(c, await applyUpdate(c, req, a, await read(), s), a));
 }
 
-/** The update pipeline from the read original on: hooks, validation, the write, afterChange and realtime. */
-async function applyUpdate(c: CollectionConfig, req: Req, a: WriteArgs & { id: string }, original: Doc): Promise<Doc> {
+/** What an update sends to the hooks: the caller's fields it may write. */
+async function updateInput(
+  c: CollectionConfig,
+  req: Req,
+  a: WriteArgs & { id: string },
+  original: Doc,
+  s?: Staged,
+): Promise<Record<string, unknown>> {
   let data = known(c, a.data);
   const manage = !!c.auth && await canManage(c, { req, user: req.user, id: a.id, data }, a.overrideAccess);
-  const input = await authInput(c, { ...a.data, ...data }, "update", !!a.overrideAccess, original, manage);
+  const sent = { ...a.data, ...data };
+  const input = await authInput(c, sent, "update", !!a.overrideAccess, original, manage, s?.secrets);
   data = known(c, applyModifiers(c, input, original));
   if (!bypass(req, a.overrideAccess)) {
     for (const f of allFields(c)) {
@@ -86,7 +111,48 @@ async function applyUpdate(c: CollectionConfig, req: Req, a: WriteArgs & { id: s
       if (!(await f.access.update({ req, user: req.user, id: a.id, data, doc: original }))) delete data[f.name];
     }
   }
-  return await save(req, c, data, () => a.id, original);
+  return data;
+}
+
+async function planUpdate(
+  c: CollectionConfig,
+  a: WriteArgs & { id: string },
+  original: Doc,
+  s: Staged,
+): Promise<Plan | undefined> {
+  return await planFiles(a.req, c, await updateInput(c, a.req, a, original, s), () => a.id, original);
+}
+
+/** The files a write is going to store, or none when it is going to fail. */
+async function planFiles(
+  req: Req,
+  c: CollectionConfig,
+  data: Record<string, unknown>,
+  idOf: () => string,
+  original?: Doc,
+): Promise<Plan | undefined> {
+  const errs = {};
+  const named = { ...data };
+  const { uploads } = await prepareFiles(c, named, original, errs);
+  if (!uploads.length || Object.keys(errs).length) return undefined;
+  const id = idOf();
+  // Only a hook could still mend a record that does not validate; without one its files need not travel.
+  if (!c.hooks?.beforeValidate?.length && !allFields(c).some((f) => f.hooks?.beforeValidate?.length)) {
+    validate(c, { ...original, ...named }, original ? "update" : "create");
+    checkDb(req, c, named, original ? "update" : "create", id, original);
+  }
+  return { id, dir: recordDir(c, id), uploads };
+}
+
+/** The update pipeline from the read original on: hooks, validation, the write, afterChange and realtime. */
+async function applyUpdate(
+  c: CollectionConfig,
+  req: Req,
+  a: WriteArgs & { id: string },
+  original: Doc,
+  staged?: Staged,
+): Promise<Doc> {
+  return await save(req, c, await updateInput(c, req, a, original, staged), () => a.id, { original, staged });
 }
 
 /**
@@ -98,8 +164,7 @@ async function save(
   c: CollectionConfig,
   data: Record<string, unknown>,
   idOf: () => string,
-  originalDoc?: Doc,
-  checked = true,
+  { original: originalDoc, staged, checked = true }: { original?: Doc; staged?: Staged; checked?: boolean } = {},
 ): Promise<Doc> {
   const operation = originalDoc ? "update" : "create";
   const before = async (phase: "beforeValidate" | "beforeChange") => {
@@ -109,13 +174,12 @@ async function save(
   await before("beforeValidate");
   const id = idOf();
   const errs = {};
-  const files = await prepareFiles(c, data, originalDoc, errs);
+  const files = await prepareFiles(c, data, originalDoc, errs, (field, file) => staged?.take(id, field, file));
   if (checked) {
     validate(c, { ...originalDoc, ...data }, operation, errs);
     checkDb(req, c, data, operation, id, originalDoc);
   }
   await before("beforeChange");
-  // PB's FileField uploads before the row is written and deletes the new files if the save or commit fails.
   await storeFiles(req, c, id, files);
   let doc = originalDoc ? sql.update(req.db, c, id, data)! : sql.insert(req.db, c, id, data);
   doc = await runAfterChange(c, { req, collection: c, operation, data, originalDoc, doc });
@@ -259,7 +323,7 @@ async function removeRecord(a: Omit<WriteArgs, "data"> & { id: string }): Promis
         req.db,
         () =>
           void thumbsFor(storage).cancel(dir).then(() => storage.deletePrefix(dir)).catch((e) =>
-            logFileDeleteError(dir, e)
+            console.error("Failed to delete files", dir, e)
           ),
       );
     }
@@ -315,7 +379,8 @@ async function cascade(req: Req, c: CollectionConfig, id: string): Promise<void>
       }
       if (field.required && !left.length) throw stillReferenced();
       const data = { [field.name]: isMany(field) ? left : "" };
-      const clear = () => writeTx(req.db, () => save(system(), from, data, () => holder, doc, false));
+      const clear = () =>
+        writeTx(req.db, () => save(system(), from, data, () => holder, { original: doc, checked: false }));
       const run = () => guardLoop(`${from.slug}.update:${holder}`, true, clear, true);
       await traceRecord("update", from.slug, holder, run);
     }
@@ -323,28 +388,17 @@ async function cascade(req: Req, c: CollectionConfig, id: string): Promise<void>
 }
 
 /**
- * After commit the record is gone and nobody awaits the cleanup: a storage failure (S3 down, 5xx) must only be
- * logged, as PB does, since an unhandled rejection would end the process.
- */
-function logFileDeleteError(key: string, e: unknown): void {
-  console.error("Failed to delete files", key, e);
-}
-
-/**
- * PB FileField's save interceptor: uploads before the row is written, inside the tx; if the upload, the write or the
- * commit fails the newly uploaded files are deleted (a partial upload included), and dropped files go only after
- * commit.
+ * PB FileField's save interceptor: uploads before the row is written, whatever was not stored before the transaction
+ * (engine/stage.ts); if the upload, the write or the commit fails the newly uploaded files are deleted (a partial
+ * upload included), and dropped files go only after commit.
  */
 async function storeFiles(req: Req, c: CollectionConfig, id: string, files: FileChanges): Promise<void> {
   const { storage } = req.store;
   const dir = recordDir(c, id);
+  const uploads = files.uploads.filter((u) => !u.stored);
   const uploaded: string[] = [];
-  if (files.uploads.length) {
-    afterRollback(req.db, () => {
-      for (const key of uploaded) void storage.delete(key).catch((e) => logFileDeleteError(key, e));
-    });
-  }
-  for (const u of files.uploads) {
+  if (uploads.length) afterRollback(req.db, () => dropFiles(req, uploaded));
+  for (const u of uploads) {
     const key = dir + u.name;
     // Listed before the put: a put that fails midway may still have left an object behind.
     uploaded.push(key);
@@ -352,8 +406,8 @@ async function storeFiles(req: Req, c: CollectionConfig, id: string, files: File
   }
   if (files.removed.length) {
     afterCommit(req.db, () => {
+      dropFiles(req, files.removed.map((n) => dir + n));
       for (const n of files.removed) {
-        void storage.delete(dir + n).catch((e) => logFileDeleteError(dir + n, e));
         // PB's FileField deletes the file's thumbs with it; generations still running for the file are canceled and
         // awaited first, or one finishing after the sweep would leave an orphaned thumb.
         const thumbs = dir + thumbsDir(n);
