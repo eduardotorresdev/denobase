@@ -46,6 +46,9 @@ export const UNKNOWN = "outcome unknown: ";
 export const isUnknown = (row: Pick<NotificationRecord, "status" | "error">): boolean =>
   row.status === "failed" && row.error.startsWith(UNKNOWN);
 
+/** A row's error when the address is gone. */
+export const GONE = "the address no longer exists";
+
 /** Jids have an "@" too. */
 const JID = /@(s\.whatsapp\.net|c\.us|g\.us|lid)$/;
 
@@ -111,7 +114,7 @@ export async function routeMessage(
     }
     let row: NotificationRecord;
     try {
-      row = await deps.send({ ...rest, provider: id, to: address }, { maxAttempts: 1, idem: keyOf(id), once: stop });
+      row = await deps.send({ ...rest, provider: id, to: address }, { maxAttempts: 1, idem: keyOf(id), once: true });
     } catch (err) {
       // The message does not fit this provider (an e-mail with no subject): nothing was sent or logged.
       if (!(err instanceof ApiError) || err.status !== 400) throw err;

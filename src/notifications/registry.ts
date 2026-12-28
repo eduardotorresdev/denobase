@@ -19,8 +19,10 @@ import {
   type ProviderStatus,
   type ReceiptStatus,
   SendOutcomeUnknown,
+  type SendResult,
 } from "./types.ts";
 import {
+  GONE,
   isUnknown,
   type RouteMessage,
   routeMessage,
@@ -98,6 +100,11 @@ export class Notifications {
     const p = this.#providers.get(id);
     if (!p) throw notFound(`Unknown notification provider "${id}".`);
     return p;
+  }
+
+  /** get() for one that may not be registered. */
+  find(id: string): Provider | undefined {
+    return this.#providers.get(id);
   }
 
   list(): { id: string; channels: readonly string[]; status: ProviderStatus }[] {
@@ -251,6 +258,7 @@ export class Notifications {
     const row = await this.store.collection(notifications).get(id);
     if (row.status !== "failed") throw badRequest("Only failed notifications can be retried.");
     if (row.channel === "email") throw badRequest("An e-mail's body is not kept; send it again.");
+    if (row.channel === "push") throw badRequest("A push's title and link are not kept; send it again.");
     const media = row.media as NotificationMessage["media"] | null;
     if (NOT_KEPT.has(String(media?.kind))) throw badRequest("The message's content is not kept; send it again.");
     if (media && !media.url) throw badRequest("Media sent inline is not kept; send it again.");
@@ -309,9 +317,9 @@ export class Notifications {
         // A hold lost while frozen (or in the backoff): the serve that took it sends; this one must not send again.
         const cur = await this.store.collection(notifications).get(row.id).catch(() => null);
         if (!cur || cur.sender !== this.#token) return (cur ?? row) as NotificationRecord;
-        let externalId: string | undefined;
+        let sent: SendResult;
         try {
-          ({ externalId } = await traced("notification.send", {
+          sent = await traced("notification.send", {
             kind: SpanKind.client,
             attributes: {
               "notification.provider": p.id,
@@ -324,7 +332,7 @@ export class Notifications {
             } catch (err) {
               throw masked(err, msg.secrets);
             }
-          }));
+          });
         } catch (err) {
           error = err instanceof Error ? err.message : String(err);
           if (!(err instanceof SendOutcomeUnknown)) continue;
@@ -337,10 +345,19 @@ export class Notifications {
             sendUntil: 0,
           });
         }
+        if (sent.gone) {
+          return await this.#record(row.id, {
+            status: "failed",
+            attempts: done + n,
+            error: GONE,
+            sender: "",
+            sendUntil: 0,
+          });
+        }
         return await this.#record(row.id, {
           status: "sent",
           attempts: done + n,
-          externalId: externalId ?? "",
+          externalId: sent.externalId ?? "",
           error: "",
           sender: "",
           sendUntil: 0,

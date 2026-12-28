@@ -1,7 +1,8 @@
 import { z } from "zod";
+import type { AuthUser } from "../core/types.ts";
 
 /** A delivery medium a provider serves. */
-export type Channel = "whatsapp" | "email";
+export type Channel = "whatsapp" | "email" | "push";
 
 /** A media attachment: exactly one of a base64 payload (data) or a url the provider fetches itself. */
 export interface Media {
@@ -35,10 +36,13 @@ export interface MessageTemplate {
 /** A message to send: text, media or both, optionally quoting an earlier one and mentioning jids. */
 export interface NotificationMessage {
   provider: string;
-  /** Provider address: a phone number ("5511999999999"), a WhatsApp jid (user or group) or an e-mail address. */
+  /**
+   * Provider address: a phone number ("5511999999999"), a WhatsApp jid (user or group), an e-mail address, or the id
+   * of a `_devices` record (push).
+   */
   to: string;
   text?: string;
-  /** E-mail only: the subject (required there), the HTML body and the Reply-To address. */
+  /** The subject of an e-mail (required there) or the title of a push. E-mail only: the HTML body and the Reply-To address. */
   subject?: string;
   html?: string;
   replyTo?: string;
@@ -49,6 +53,9 @@ export interface NotificationMessage {
   mentions?: string[];
   /** Sent instead of the text by a provider with templates; the others send the text. */
   template?: MessageTemplate;
+  /** Push only: what a tap opens, and a tag under which a repeated message replaces the first on the device. */
+  url?: string;
+  tag?: string;
   /** Values that must never be stored (a login code): the log keeps no content, and errors have them masked. */
   secrets?: string[];
 }
@@ -79,6 +86,8 @@ export const messageSchema: z.ZodType<NotificationMessage> = z.object({
     body: z.array(z.string()).optional(),
     code: z.string().optional(),
   }).optional(),
+  url: z.string().optional(),
+  tag: z.string().optional(),
   secrets: z.array(z.string()).optional(),
 }).refine((m) => !!m.text || !!m.media || !!m.html || !!m.template, {
   message: "message needs text or media (or html, by e-mail)",
@@ -87,6 +96,14 @@ export const messageSchema: z.ZodType<NotificationMessage> = z.object({
 export interface SendResult {
   /** The provider's id of the sent message; receipts refer back to it. */
   externalId?: string;
+  /** The address no longer exists (an uninstalled app): not sent, never tried again, and the provider dropped it. */
+  gone?: boolean;
+}
+
+/** What a client registers to be reached by push: the token or endpoint, and the keys that go with it. */
+export interface DeviceInput {
+  token: string;
+  keys?: Record<string, string>;
 }
 
 /**
@@ -138,6 +155,12 @@ export interface Provider {
   readonly channels: readonly Channel[];
   /** It sends `template`; without it a message needs text (or html). */
   readonly templates?: boolean;
+  /** Where it reaches a person, when that is not on the account: the ids of their devices (push). */
+  addresses?(user: AuthUser): string[] | Promise<string[]>;
+  /** Push: reads what a client sent to register its device; refuses what it could not send to with a 400. */
+  device?(body: Record<string, unknown>): DeviceInput | Promise<DeviceInput>;
+  /** Push: what a client needs before it can subscribe; public. */
+  clientConfig?(): Record<string, unknown>;
   send(msg: NotificationMessage): Promise<SendResult>;
   status(): ProviderStatus;
   /** Called once by the registry before any send. */
