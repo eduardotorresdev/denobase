@@ -3,12 +3,13 @@ import { traced } from "../telemetry/instrument/child.ts";
 import { SpanKind } from "../telemetry/span.ts";
 import type { AuthUser, Doc, Req } from "../core/types.ts";
 import { afterCommit, tx } from "../core/db.ts";
-import { reinsertRow } from "../store/sqlite.ts";
+import { reinsertRow, selectRow } from "../store/sqlite.ts";
 
 import type { Services } from "../http/services.ts";
 import { onRecordEvent, type RecordEvent } from "../engine/events.ts";
 import { collectionId } from "../core/registry.ts";
 import type { Store } from "../store/mod.ts";
+import { ruledOut } from "./rule.ts";
 import { changeData, type RecordChange, Waiting } from "./waiting.ts";
 
 /** PB realtime: 5 min without a message closes the stream; 30 min caps any connection. */
@@ -367,13 +368,39 @@ export class Realtime {
       n,
     ) => [`${n}/${e.id}?`, `${n}/*?`, `${n}?`]);
     const out: Message[] = [];
+    // Read once, before the first await: as this write left it. A later write has an event of its own.
+    let seen: { row?: Record<string, unknown> } | undefined;
+    // Guests are all the same reader: one read per options serves every one of them.
+    const guests = new Map<string, string | null>();
     for (const c of this.clients.values()) {
-      for (const [sub, opts] of this.matching(c, prefixes)) {
-        const record = await this.render(e, c, opts);
-        if (record) out.push([c, sub, { id: e.id, action: e.action, record: JSON.stringify(record) }]);
+      const subs = this.matching(c, prefixes);
+      if (!subs.length) continue;
+      seen ??= this.stored(e);
+      const auth = c.auth;
+      // Most clients cannot see a record that is someone else's: the rule says so without a query for each. One whose
+      // auth changed meanwhile is asked again by the query.
+      if (await ruledOut(this.s.makeReq(this.store, auth), e.collection, seen.row) && c.auth === auth) continue;
+      for (const [sub, opts] of subs) {
+        const key = c.auth ? undefined : JSON.stringify(opts);
+        let record = key === undefined ? undefined : guests.get(key);
+        if (record === undefined) {
+          const doc = await this.render(e, c, opts);
+          record = doc && JSON.stringify(doc);
+          if (key !== undefined && !c.auth) guests.set(key, record);
+        }
+        if (record !== null) out.push([c, sub, { id: e.id, action: e.action, record }]);
       }
     }
     return out;
+  }
+
+  /** The event's row in raw columns; none when it cannot be read, which leaves every client to the query. */
+  private stored(e: RecordEvent): { row?: Record<string, unknown> } {
+    try {
+      return { row: selectRow(this.db, e.collection.slug, e.id) };
+    } catch {
+      return {};
+    }
   }
 
   /** The last event whose messages have not all left yet. */

@@ -334,6 +334,58 @@ Deno.test("a disconnect hook runs once when the stream closes, with the client's
 const fall = (t: Awaited<ReturnType<typeof setup>>) =>
   t.realtime.publish("cheio", "x".repeat(300 * 1024), { access: "everyone" });
 
+Deno.test("a record that moves between users reaches each of them only while it is theirs", async () => {
+  const t = await setup();
+  const [anaC, biaC] = [await t.connect(), await t.connect()];
+  for (const [c, u] of [[anaC, t.ana], [biaC, t.bia]] as const) {
+    await t.call("POST", "/api/realtime", { clientId: c.clientId, subscriptions: ["rt_notas/*"] }, await t.token(u));
+  }
+  const notas = t.store.collection(rt_notas);
+  // Each event reads the record when it is delivered, which the write does not wait for.
+  const settle = () => new Promise((r) => setTimeout(r, 20));
+  const n = await notas.create({ texto: "1", dono: t.ana.id });
+  await settle();
+  await notas.update(n.id, { texto: "2", dono: t.bia.id });
+  await settle();
+  await notas.update(n.id, { texto: "3", dono: t.ana.id });
+  await settle();
+  await notas.delete(n.id);
+  const seen = async (c: typeof anaC) => {
+    const out: string[] = [];
+    for (let m = await c.sse.next(200); m; m = await c.sse.next(200)) {
+      const d = m.data as { action: string; record: Doc };
+      out.push(`${d.action} ${d.record.texto}`);
+    }
+    return out;
+  };
+  assertEquals(await seen(anaC), ["create 1", "update 3", "delete 3"]);
+  assertEquals(await seen(biaC), ["update 2"]);
+  await anaC.sse.cancel();
+  await biaC.sse.cancel();
+});
+
+Deno.test("guests with the same options share one read; other options and signed-in clients have their own", async () => {
+  const t = await setup();
+  reads = 0;
+  await t.store.collection(rt_avisos).create({ texto: "sem ninguém ouvindo" });
+  const own = reads;
+  const all = [await t.connect(), await t.connect(), await t.connect(), await t.connect()];
+  const fields = `rt_avisos/*?options=${encodeURIComponent(JSON.stringify({ query: { fields: "texto" } }))}`;
+  const subs = ["rt_avisos/*", "rt_avisos/*", fields, "rt_avisos/*"];
+  for (const [i, c] of all.entries()) {
+    const token = i === 3 ? await t.token(t.ana) : undefined;
+    await t.call("POST", "/api/realtime", { clientId: c.clientId, subscriptions: [subs[i]] }, token);
+  }
+  reads = 0;
+  const a = await t.store.collection(rt_avisos).create({ texto: "oi" });
+  const got = [];
+  for (const c of all) got.push(((await c.sse.next())!.data as { record: unknown }).record);
+  assertEquals(got, [{ ...a }, { ...a }, { texto: "oi" }, { ...a }]);
+  // Two guests with the same options, one with others, ana: three reads besides the write's own.
+  assertEquals(reads, own + 3);
+  for (const c of all) await c.sse.cancel();
+});
+
 Deno.test("an event that is quick to build does not overtake an earlier one", async () => {
   const t = await setup();
   const c = await t.connect();
