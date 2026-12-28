@@ -326,41 +326,44 @@ export function remove(a: Omit<WriteArgs, "data"> & { id: string }): Promise<voi
 async function removeRecord(a: Omit<WriteArgs, "data"> & { id: string }): Promise<void> {
   const c = coll(a.collection);
   writable(c);
-  const req = a.req;
-  return await writeTx(req.db, async () => {
-    const doc = await guarded(req, c, "delete", a.id, a.overrideAccess);
-    const before = c.hooks?.beforeDelete ?? [];
-    await traceHook(c, "beforeDelete", before.length, async () => {
-      for (const h of before) await h({ req, collection: c, id: a.id, doc });
-    });
-    const announce = await notifyDeleting({ db: req.db, collection: c, id: a.id, action: "delete" });
-    await cascade(req, c, a.id);
-    try {
-      sql.remove(req.db, c, a.id);
-    } catch (e) {
-      // Something the collections do not declare still points here: a table of the consumer's own, a hook's new row.
-      if (e instanceof Error && e.message.includes("FOREIGN KEY")) throw stillReferenced();
-      throw e;
-    }
-    announce();
-    forgetFoundRelations(req);
-    // PB deletes a record's files only once the delete is committed.
-    if (fileNames(c, doc).length) {
-      const dir = recordDir(c, a.id);
-      const { storage } = req.store;
-      // In-flight thumb generations of this record are canceled and awaited first, so none lands after the sweep.
-      afterCommit(
-        req.db,
-        () =>
-          void thumbsFor(storage).cancel(dir).then(() => storage.deletePrefix(dir)).catch((e) =>
-            console.error("Failed to delete files", dir, e)
-          ),
-      );
-    }
-    const after = c.hooks?.afterDelete ?? [];
-    await traceHook(c, "afterDelete", after.length, async () => {
-      for (const h of after) await h({ req, collection: c, id: a.id, doc });
-    });
+  const { req } = a;
+  await writeTx(req.db, async () => applyRemove(c, req, await guarded(req, c, "delete", a.id, a.overrideAccess)));
+}
+
+/** The delete pipeline from the read record on: hooks, what points at it, the row, its files after the commit. */
+export async function applyRemove(c: CollectionConfig, req: Req, doc: Doc): Promise<void> {
+  const { id } = doc;
+  const before = c.hooks?.beforeDelete ?? [];
+  await traceHook(c, "beforeDelete", before.length, async () => {
+    for (const h of before) await h({ req, collection: c, id, doc });
+  });
+  const announce = await notifyDeleting({ db: req.db, collection: c, id, action: "delete" });
+  await cascade(req, c, id);
+  try {
+    sql.remove(req.db, c, id);
+  } catch (e) {
+    // Something the collections do not declare still points here: a table of the consumer's own, a hook's new row.
+    if (e instanceof Error && e.message.includes("FOREIGN KEY")) throw stillReferenced();
+    throw e;
+  }
+  announce();
+  forgetFoundRelations(req);
+  // PB deletes a record's files only once the delete is committed.
+  if (fileNames(c, doc).length) {
+    const dir = recordDir(c, id);
+    const { storage } = req.store;
+    // In-flight thumb generations of this record are canceled and awaited first, so none lands after the sweep.
+    afterCommit(
+      req.db,
+      () =>
+        void thumbsFor(storage).cancel(dir).then(() => storage.deletePrefix(dir)).catch((e) =>
+          console.error("Failed to delete files", dir, e)
+        ),
+    );
+  }
+  const after = c.hooks?.afterDelete ?? [];
+  await traceHook(c, "afterDelete", after.length, async () => {
+    for (const h of after) await h({ req, collection: c, id, doc });
   });
 }
 

@@ -48,6 +48,22 @@ export interface UpsertArgs extends WriteArgs {
   by: string;
 }
 
+/** What updateWhere and removeWhere act on: a filter or a where that says something, and at most limit records. */
+export interface ManyArgs extends Pick<FindArgs, "collection" | "req" | "where" | "filter" | "requestInfo"> {
+  overrideAccess?: boolean;
+  /** Up to 1000, the default. */
+  limit?: number;
+}
+/** hasMore: others the caller may write still matched when the limit was reached. */
+export interface UpdatedMany {
+  updated: number;
+  hasMore: boolean;
+}
+export interface DeletedMany {
+  deleted: number;
+  hasMore: boolean;
+}
+
 export type ByIdArgs = Omit<FindArgs, "where" | "filter" | "sort" | "page" | "perPage" | "requestInfo"> & {
   id: string;
 };

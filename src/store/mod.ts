@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { AuthUser, CollectionConfig, Doc } from "../core/types.ts";
+import type { AuthUser, CollectionConfig, Doc, Where } from "../core/types.ts";
 import type { InferInput, InferRecord } from "../core/infer.ts";
 import { notFound } from "../core/errors.ts";
 import { ensureMathFunctions } from "../core/db.ts";
@@ -35,6 +35,13 @@ export interface CollectionStore<R, I = Partial<R>> {
    */
   updateMany(items: readonly { id: string; data: Partial<I> }[]): Promise<void>;
   delete(id: string): Promise<void>;
+  /**
+   * One update for every record matching where, up to limit (1000, also the most), in one transaction and each through
+   * the full pipeline. While hasMore, call it again: where should not match what the update leaves.
+   */
+  updateWhere(where: Where, data: Partial<I>, opts?: { limit?: number }): Promise<engine.UpdatedMany>;
+  /** Deletes every record matching where, up to limit (1000, also the most), like updateWhere. */
+  deleteWhere(where: Where, opts?: { limit?: number }): Promise<engine.DeletedMany>;
 }
 
 /** The app's record store: created once at the root and injected (req.store, createApp, beforeServe, factories). */
@@ -83,6 +90,10 @@ function bind(root: Store, db: DatabaseSync, storage: BlobStore, user: AuthUser 
       upsert: (by, data) => engine.upsert({ collection: slug, req: req(), by, data, ...opts }),
       updateMany: (items) => engine.updateMany({ collection: slug, req: req(), items, ...opts }),
       delete: (id) => engine.remove({ collection: slug, req: req(), id, overrideAccess: system }),
+      updateWhere: (where, data, { limit } = {}) =>
+        engine.updateWhere({ collection: slug, req: req(), where, data, limit, overrideAccess: system }),
+      deleteWhere: (where, { limit } = {}) =>
+        engine.removeWhere({ collection: slug, req: req(), where, limit, overrideAccess: system }),
     };
   };
   return {

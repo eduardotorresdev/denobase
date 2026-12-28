@@ -112,6 +112,19 @@ export function findMany(db: DatabaseSync, c: CollectionConfig, q: Query = {}, p
   return out;
 }
 
+/** The ids of up to limit rows matching the query. */
+export function matchingIds(
+  db: DatabaseSync,
+  c: CollectionConfig,
+  where: Where | undefined,
+  pb: CompiledQuery | undefined,
+  limit: number,
+): string[] {
+  const b = body(c, where, pb);
+  const sql = `SELECT ${b.distinct ? "DISTINCT " : ""}${table(c)}."id" AS id ${b.sql} LIMIT ?`;
+  return query(db, c.slug, sql, [...b.params, limit]).map((r) => String(r.id));
+}
+
 /** PB's cap on the records one back-relation expand brings. */
 const MAX_POINTING = 1000;
 
