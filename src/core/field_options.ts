@@ -1,6 +1,7 @@
 import type { CollectionConfig } from "./types.ts";
 import { ApiError, type ErrorData, type FieldError } from "./errors.ts";
 import { THUMB_SIZE_RE } from "../files/thumb_size.ts";
+import { THUMB_FORMATS } from "../files/thumb_format.ts";
 
 /** Every thumb size PB's NotIn refuses: both sides zero leaves nothing to render. */
 const ZERO_SIZES = ["0x0", "0x0t", "0x0b", "0x0f"];
@@ -73,6 +74,10 @@ export function assertCollectionOptions(c: CollectionConfig): void {
   const parts: string[] = [];
   for (const f of c.fields ?? []) {
     if (f.type !== "file") continue;
+    const formats = (f.thumbFormats ?? []).filter((x) => !THUMB_FORMATS.includes(x));
+    if (formats.length) {
+      parts.push(`field "${f.name}" thumbFormats: ${JSON.stringify(formats[0])} Must be one of: webp, avif.`);
+    }
     const e = thumbsErrors(f.thumbs);
     if (!e) continue;
     const detail = "code" in e

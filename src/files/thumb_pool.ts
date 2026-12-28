@@ -3,11 +3,14 @@
  * one that passes the timeout is terminated (the only way to stop a runaway decode) and a fresh one takes its seat.
  */
 
+import type { ThumbFormat } from "./thumb_format.ts";
+
 export interface ThumbJob {
   id: number;
   bytes: Uint8Array;
   type: string;
   size: string;
+  format?: ThumbFormat;
 }
 export type ThumbResult = { id: number; ok: true; bytes: Uint8Array; type: string } | {
   id: number;
@@ -52,10 +55,16 @@ export class ThumbPool {
    * a queued job, and for a running one terminates its worker: the seat frees at once, so a caller's semaphore that
    * releases on the rejection never counts a seat the pool still holds.
    */
-  async render(bytes: Uint8Array, type: string, size: string, signal?: AbortSignal): Promise<Thumb> {
+  async render(
+    bytes: Uint8Array,
+    type: string,
+    size: string,
+    signal?: AbortSignal,
+    format?: ThumbFormat,
+  ): Promise<Thumb> {
     const canceled = () => new Error("thumb generation canceled");
     if (signal?.aborted) throw canceled();
-    const p: Pending = { job: { id: this.#nextId++, bytes, type, size }, ...Promise.withResolvers<Thumb>() };
+    const p: Pending = { job: { id: this.#nextId++, bytes, type, size, format }, ...Promise.withResolvers<Thumb>() };
     const onAbort = () => {
       const q = this.#queue.indexOf(p);
       if (q >= 0) {

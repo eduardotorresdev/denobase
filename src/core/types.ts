@@ -110,6 +110,13 @@ export type Field =
     mimeTypes?: string[];
     /** Extra thumb sizes ("WxH") clients may ask for, besides PB's 100x100. */
     thumbs?: string[];
+    /** Formats the field's thumbs may also be served in, by the request's Accept; on a tie the first listed wins. */
+    thumbFormats?: ("webp" | "avif")[];
+    /**
+     * Lets clients send the file straight to S3 (POST /api/collections/:c/records/upload-url) and give the write a
+     * ticket in its place. Needs settings.s3, and CORS for PUT on the bucket.
+     */
+    directUpload?: boolean;
     /** Downloads need a file token and pass the collection's read access. */
     protected?: boolean;
   });

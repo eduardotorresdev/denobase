@@ -1,6 +1,7 @@
 import type { BlobStore } from "./storage.ts";
 import { readAll } from "./storage.ts";
 import { type ThumbPool, thumbPool } from "./thumb_pool.ts";
+import { defaultThumbType, type ThumbFormat } from "./thumb_format.ts";
 
 /**
  * PB's thumbs (apis/file.go + filesystem.CreateThumb): generated lazily on the first `?thumb=` request, stored next
@@ -17,13 +18,20 @@ export const THUMB_CONTENT_TYPES = ["image/png", "image/jpg", "image/jpeg", "ima
 
 /** "thumbs_<filename>/" relative to the record dir: every thumb of one file, removed with it. */
 export const thumbsDir = (filename: string) => `thumbs_${filename}/`;
-export const thumbName = (size: string, filename: string) => `${size}_${filename}`;
+/** A thumb in one of the field's thumbFormats is a file of its own, beside PB's. */
+export const thumbName = (size: string, filename: string, format?: ThumbFormat) =>
+  `${size}_${filename}${format ? `.${format}` : ""}`;
 
-/** Renders a thumb of `original` at `size` (PB's CreateThumb, image half). Returns the bytes and their type. */
+/**
+ * Renders a thumb of `original` at `size` (PB's CreateThumb, image half). Returns the bytes and their type. With
+ * `format` it is that format's thumb, unless PB's own is no larger or the original is an animated GIF: then PB's is
+ * returned, so what is stored under the format's name is always the one to serve, and its type says which it is.
+ */
 export async function renderThumb(
   original: Uint8Array,
   originalType: string,
   size: string,
+  format?: ThumbFormat,
 ): Promise<{ bytes: Uint8Array; type: string }> {
   const m = THUMB_SIZE_RE.exec(size);
   if (!m) throw new Error("thumb size must be in WxH, WxHt, WxHb or WxHf format");
@@ -31,7 +39,9 @@ export async function renderThumb(
   if (w === 0 && h === 0) throw new Error("thumb width and height cannot be zero at the same time");
   // The codecs load with the first image: the serve only imports this module for the names and the pool, whose workers
   // are the ones that render.
-  const { decodeImage, encodeImage, fill, fit, MAX_THUMB_SIDE, resize } = await import("./image.ts");
+  const { decodeImage, encodeImage, encodeModern, fill, fit, isAnimatedGif, MAX_THUMB_SIDE, resize } = await import(
+    "./image.ts"
+  );
   if (w > MAX_THUMB_SIDE || h > MAX_THUMB_SIDE) throw new Error(`thumb sides are capped at ${MAX_THUMB_SIDE}`);
   const img = await decodeImage(original);
   const out = w === 0 || h === 0
@@ -40,14 +50,11 @@ export async function renderThumb(
     ? fit(img, w, h)
     : fill(img, w, h, m[3] === "t" ? "top" : m[3] === "b" ? "bottom" : "center");
   // PB encodes by the original's stored type; anything else (webp, and "image/jpg") becomes PNG.
-  switch (originalType) {
-    case "image/jpeg":
-      return { bytes: encodeImage(out, "jpeg"), type: "image/jpeg" };
-    case "image/gif":
-      return { bytes: encodeImage(out, "gif"), type: "image/gif" };
-    default:
-      return { bytes: encodeImage(out, "png"), type: "image/png" };
-  }
+  const type = defaultThumbType(originalType);
+  const bytes = encodeImage(out, type.slice("image/".length) as "jpeg" | "gif" | "png");
+  if (!format || isAnimatedGif(original)) return { bytes, type };
+  const modern = await encodeModern(out, format);
+  return modern && modern.length < bytes.length ? { bytes: modern, type: `image/${format}` } : { bytes, type };
 }
 
 /** PB's thumbGenMaxWait default: how long a request waits for a generation slot before falling back. */
@@ -76,12 +83,18 @@ export class Thumbs {
   }
 
   /** Creates the thumb at thumbKey from originalKey; concurrent calls for one thumbKey share one generation. */
-  create(storage: BlobStore, originalKey: string, thumbKey: string, size: string): Promise<void> {
+  create(
+    storage: BlobStore,
+    originalKey: string,
+    thumbKey: string,
+    size: string,
+    format?: ThumbFormat,
+  ): Promise<void> {
     const running = this.#pending.get(thumbKey);
     if (running) return running.done;
     const abort = new AbortController();
     const g: Generation = { abort, done: Promise.resolve() };
-    g.done = this.#generate(storage, originalKey, thumbKey, size, abort.signal).finally(() => {
+    g.done = this.#generate(storage, originalKey, thumbKey, size, abort.signal, format).finally(() => {
       if (this.#pending.get(thumbKey) === g) this.#pending.delete(thumbKey);
     });
     this.#pending.set(thumbKey, g);
@@ -109,6 +122,7 @@ export class Thumbs {
     thumbKey: string,
     size: string,
     signal: AbortSignal,
+    format?: ThumbFormat,
   ): Promise<void> {
     await this.#acquire(signal);
     try {
@@ -116,7 +130,7 @@ export class Thumbs {
       if (!obj) throw new Error("original file not found");
       const bytes = await readAll(obj.body);
       signal.throwIfAborted();
-      const thumb = await this.pool.render(bytes, obj.type.split(";")[0].trim(), size, signal);
+      const thumb = await this.pool.render(bytes, obj.type.split(";")[0].trim(), size, signal, format);
       signal.throwIfAborted();
       await storage.put(thumbKey, thumb.bytes, { type: thumb.type });
       // Canceled during the put, or the original went without a cancel (another process): undo it.

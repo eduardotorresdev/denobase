@@ -10,6 +10,7 @@ import { truthy } from "./form.ts";
 import { findCollection } from "./guards.ts";
 import { serveContent } from "./serve_content.ts";
 import { DEFAULT_THUMB_SIZES, THUMB_CONTENT_TYPES, thumbName, thumbsDir, thumbsFor } from "../files/thumbs.ts";
+import { defaultThumbType, pickThumbFormat, type ThumbFormat } from "../files/thumb_format.ts";
 
 /** PB file routes: POST /api/files/token and GET /api/files/{collection}/{recordId}/{filename}. */
 
@@ -105,33 +106,50 @@ export function fileRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
     const storage = ctx.store.storage;
     let servedKey = originalKey;
     let servedName = filename;
+    let negotiated = false;
     let info = await storage.stat(originalKey);
     if (!info) throw notFound();
     // PB: only a default or field-listed size, and only for an image original; otherwise the original is served.
     const size = c.req.query("thumb") ?? "";
     if (size && (DEFAULT_THUMB_SIZES.includes(size) || (field.thumbs ?? []).includes(size))) {
-      if (THUMB_CONTENT_TYPES.includes(info.type.split(";")[0].trim())) {
-        const thumbKey = dir + thumbsDir(filename) + thumbName(size, filename);
-        let thumb = await storage.stat(thumbKey);
-        if (!thumb) {
-          try {
-            await thumbsFor(storage).create(storage, originalKey, thumbKey, size);
-            thumb = await storage.stat(thumbKey);
-          } catch (e) {
-            console.warn(`Fallback to original - failed to create thumb ${thumbName(size, filename)}`, e);
+      const originalType = info.type.split(";")[0].trim();
+      if (THUMB_CONTENT_TYPES.includes(originalType)) {
+        const thumbOf = async (format?: ThumbFormat) => {
+          const name = thumbName(size, filename, format);
+          const key = dir + thumbsDir(filename) + name;
+          let thumb = await storage.stat(key);
+          if (!thumb) {
+            try {
+              await thumbsFor(storage).create(storage, originalKey, key, size, format);
+              thumb = await storage.stat(key);
+            } catch (e) {
+              console.warn(`Fallback to ${format ? "PB's format" : "original"} - failed to create thumb ${name}`, e);
+            }
           }
+          return thumb && { key, info: thumb };
+        };
+        const formats = field.thumbFormats ?? [];
+        negotiated = formats.length > 0;
+        const format = pickThumbFormat(c.req.header("accept"), defaultThumbType(originalType), formats);
+        const thumb = (format && await thumbOf(format)) || await thumbOf();
+        if (thumb) {
+          [servedKey, info] = [thumb.key, thumb.info];
+          // Under the format's key there may be PB's own thumb, when it was the smaller one.
+          servedName = thumbName(size, filename, info.type === `image/${format}` ? format : undefined);
         }
-        if (thumb) [servedKey, servedName, info] = [thumbKey, thumbName(size, filename), thumb];
       }
     }
     const type = contentType(servedName, info.type);
-    const disposition = !truthy(c.req.query("download")) && INLINE.has(type.split(";")[0]) ? "inline" : "attachment";
+    // PB serves no AVIF inline, but it makes no AVIF thumbs either: one of ours shows like any other thumb.
+    const inline = INLINE.has(type.split(";")[0]) || (servedKey !== originalKey && type === "image/avif");
+    const disposition = !truthy(c.req.query("download")) && inline ? "inline" : "attachment";
     const headers = new Headers({
       "Content-Disposition": `${disposition}; filename=${JSON.stringify(servedName)}`,
       "Content-Type": type,
       "Content-Security-Policy": "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; sandbox",
       "Cache-Control": "max-age=2592000, stale-while-revalidate=86400",
     });
+    if (negotiated) headers.set("Vary", "Accept");
     return await serveContent({
       request: c.req.raw,
       info,

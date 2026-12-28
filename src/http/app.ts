@@ -12,6 +12,7 @@ import type { Settings } from "../settings/mod.ts";
 import { batchRoutes } from "./batch.ts";
 import { authFlowRoutes } from "./auth_flows.ts";
 import { fileRoutes } from "./files.ts";
+import { directUploadRoutes } from "./direct_upload.ts";
 import { settingsRoutes } from "./settings.ts";
 import { activityLogger, logsRoutes } from "./logs.ts";
 import type { Logs } from "../logs/mod.ts";
@@ -160,6 +161,7 @@ export function createHttp(ctx: Ctx): Hono<AppEnv> {
   healthRoutes(app);
   batchRoutes(app, ctx);
   fileRoutes(app, ctx);
+  directUploadRoutes(app, ctx);
   settingsRoutes(app, ctx);
   logsRoutes(app, ctx);
   traceRoutes(app, ctx);

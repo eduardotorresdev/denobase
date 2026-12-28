@@ -3,7 +3,8 @@ import type { ApiError } from "../core/errors.ts";
 import { collectionId } from "../core/registry.ts";
 import { isMany } from "../schema/mod.ts";
 import { normalizeName } from "../files/name.ts";
-import { detectFile, mimeIs, type MimeType } from "../files/mimetype.ts";
+import { detectBytes, detectFile, mimeIs, type MimeType, READ_LIMIT } from "../files/mimetype.ts";
+import { DirectUpload, INVALID_TICKET, isTicket } from "../files/direct.ts";
 import { allFields } from "./fields.ts";
 import { fileList, fromList } from "./values.ts";
 
@@ -50,7 +51,7 @@ export async function prepareFiles(
     const kept = isMany(f) ? items : items.slice(-1);
     const added = kept.filter((x): x is string => typeof x === "string" && !before.includes(x));
     if (added.length) {
-      errs[f.name] = {
+      errs[f.name] = f.directUpload && added.some(isTicket) ? INVALID_TICKET : {
         code: "validation_invalid_file",
         message: `Invalid new files: [${added.map((x) => x.slice(0, 250)).join(" ")}].`,
       };
@@ -66,7 +67,13 @@ export async function prepareFiles(
         names.push(item);
         continue;
       }
-      const mt = await detectFile(item);
+      // Direct upload hook (src/files/direct.ts): its first bytes come from the bucket, where it must already be.
+      const direct = item instanceof DirectUpload ? await item.open(READ_LIMIT) : null;
+      if (direct && "code" in direct) {
+        errs[f.name] = direct;
+        break;
+      }
+      const mt = direct ? detectBytes(direct) : await detectFile(item);
       const error = checkUpload(f, item, mt);
       if (error) {
         errs[f.name] = error;
@@ -83,7 +90,12 @@ export async function prepareFiles(
   return changes;
 }
 
-function checkUpload(f: FileField, file: File, mt: MimeType): { code: string; message: string } | null {
+/** A file field's size and type limits. */
+export function checkUpload(
+  f: FileField,
+  file: Pick<File, "name" | "size">,
+  mt: MimeType,
+): { code: string; message: string } | null {
   const original = file.name.slice(0, 300);
   const max = f.maxSize && f.maxSize > 0 ? f.maxSize : DEFAULT_MAX_SIZE;
   if (file.size > max) {
