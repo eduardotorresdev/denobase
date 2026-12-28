@@ -1,16 +1,22 @@
 import type { CollectionConfig, Doc, Field, Req } from "../core/types.ts";
-import { collectionId, getCollection } from "../core/registry.ts";
+import { ApiError } from "../core/errors.ts";
+import { collectionId } from "../core/registry.ts";
 import { allFields, SECRET_FIELDS } from "./fields.ts";
 import { bypass } from "./access.ts";
 import type { FindArgs } from "./args.ts";
 import { findById, findByIds } from "./read.ts";
-import { collectionToTable, isMany } from "../schema/mod.ts";
+import { isMany } from "../schema/mod.ts";
 import * as sql from "../store/sqlite.ts";
+import { currentSpan } from "../telemetry/context.ts";
+import { failSpan } from "../telemetry/tracer.ts";
+import { type FieldsTree, parsePick, pickFields } from "./pick.ts";
+import { type AddCounts, planCounts } from "./counts.ts";
+import { backRelation, type RelationField } from "./relations.ts";
 
 /** The read pipeline a record goes through before leaving: hooks, field access, hidden/email strip, expand, fields. */
 
 /** What every read and write takes about the record it gives back. */
-export type PresentArgs = Pick<FindArgs, "req" | "overrideAccess" | "showHidden" | "expand" | "fields">;
+export type PresentArgs = Pick<FindArgs, "req" | "overrideAccess" | "showHidden" | "expand" | "fields" | "count">;
 
 /** One record through the read pipeline. */
 export async function present(c: CollectionConfig, raw: Doc, opts: PresentArgs): Promise<Doc> {
@@ -37,7 +43,13 @@ async function readHooks(req: Req, c: CollectionConfig, raw: Doc): Promise<Doc> 
 }
 
 /** Field read access and hidden/email strip on the docs the hooks left, then the one sorted output object. */
-async function finish(c: CollectionConfig, doc: Doc, opts: PresentArgs, plan: ExpandStep[]): Promise<Doc> {
+async function finish(
+  c: CollectionConfig,
+  doc: Doc,
+  opts: PresentArgs,
+  id: string,
+  { plan, fields, counts }: { plan: ExpandStep[]; fields?: FieldsTree; counts?: AddCounts },
+): Promise<Doc> {
   const { req } = opts;
   const checkAccess = !bypass(req, opts.overrideAccess);
   let dropped: string[] | undefined;
@@ -57,18 +69,24 @@ async function finish(c: CollectionConfig, doc: Doc, opts: PresentArgs, plan: Ex
   }
   const out = sortedRecord(c, doc, dropped);
   if (plan.length) await expandDoc(out, plan);
-  // expand (asked for or set by a hook) and fields reshape the record: re-sort, as PB serializes maps.
-  return opts.expand || opts.fields || "expand" in out
-    ? sortKeys(opts.fields ? pickFields(out, opts.fields) : out)
-    : out;
+  counts?.(out, id);
+  // expand (asked for or set by a hook), count and fields reshape the record: re-sort, as PB serializes maps.
+  return opts.expand || fields || counts || "expand" in out ? sortKeys(fields ? pickFields(out, fields) : out) : out;
 }
 
 /** present() over a page. Its expands cost one read per relation of the tree, however many records the page holds. */
 export async function presentMany(c: CollectionConfig, raws: readonly Doc[], opts: PresentArgs): Promise<Doc[]> {
   const { req } = opts;
+  // Before the records: a bad modifier is a 400 on an empty page too.
+  const fields = opts.fields ? parsePick(opts.fields) : undefined;
   const plan = raws.length && opts.expand ? await planExpand(req, c, raws, opts.expand) : [];
+  const counts = opts.count
+    ? await planCounts(req, c, raws.map((d) => d.id), opts.count, opts.overrideAccess)
+    : undefined;
   const out: Doc[] = [];
-  for (const raw of raws) out.push(await finish(c, await readHooks(req, c, raw), opts, plan));
+  for (const raw of raws) {
+    out.push(await finish(c, await readHooks(req, c, raw), opts, raw.id, { plan, fields, counts }));
+  }
   return out;
 }
 
@@ -210,7 +228,8 @@ async function planExpand(req: Req, c: CollectionConfig, raws: readonly Doc[], e
     const read = { collection, req, expand: nested.join(",") || undefined };
     const all = [...new Set(raws.flatMap(ids))];
     // One record that fails to read (a hook that throws) must cost only itself: leave them all to the read by id.
-    const found = await findByIds({ ...read, ids: all }).catch(() => null);
+    const failed = expandFailure(c, name);
+    const found = await findByIds({ ...read, ids: all }).catch(failed);
     const memo = new Map<string, Promise<Doc | null>>();
     if (found) { for (const id of all) memo.set(id, Promise.resolve(found.get(id) ?? null)); }
     const given = new Set<string>();
@@ -219,7 +238,7 @@ async function planExpand(req: Req, c: CollectionConfig, raws: readonly Doc[], e
       many: back ? !back.unique : isMany(f!),
       ids,
       record: async (id) => {
-        const p = memo.getOrInsertComputed(id, () => findById({ ...read, id }).catch(() => null));
+        const p = memo.getOrInsertComputed(id, () => findById({ ...read, id }).catch(failed));
         const again = given.has(id);
         given.add(id);
         const doc = await p;
@@ -229,6 +248,22 @@ async function planExpand(req: Req, c: CollectionConfig, raws: readonly Doc[], e
     });
   }
   return steps;
+}
+
+/**
+ * What an expand does with a record it could not read: leaves it out, as PB does. A refusal (ApiError) is the answer;
+ * anything else is a bug, a hook's as a rule, that would pass for missing access: it is reported, once per relation.
+ */
+function expandFailure(c: CollectionConfig, name: string): (e: unknown) => null {
+  let reported = false;
+  return (e) => {
+    if (e instanceof ApiError || reported) return null;
+    reported = true;
+    console.error(`expand ${c.slug}.${name}: left out a record that failed to read:`, e);
+    const span = currentSpan();
+    if (span) failSpan(span, e);
+    return null;
+  };
 }
 
 /** A deep copy: records are mostly plain JSON, which structuredClone copies slower than SQLite reads it again. */
@@ -247,51 +282,4 @@ async function expandDoc(doc: Doc, plan: readonly ExpandStep[]): Promise<void> {
     if (docs.length) out[step.name] = step.many ? docs : docs[0];
   }
   if (Object.keys(out).length) doc.expand = out;
-}
-
-type RelationField = Extract<Field, { type: "relationship" }>;
-
-/** PB back-relation `<collection>_via_<field>`: null for an unknown collection or a field that does not point at c. */
-function backRelation(
-  c: CollectionConfig,
-  name: string,
-): { from: CollectionConfig; field: RelationField; unique: boolean } | null {
-  const m = /^(\w+)_via_(\w+)$/.exec(name);
-  if (!m) return null;
-  let from: CollectionConfig;
-  try {
-    from = getCollection(m[1]);
-  } catch {
-    return null;
-  }
-  const field = allFields(from).find((x) => x.name === m[2]);
-  if (field?.type !== "relationship" || field.relationTo !== c.slug) return null;
-  // PB: under a unique index of that one column at most one record points here, and it comes as an object.
-  const unique = collectionToTable(from).indexes.some((i) =>
-    i.unique && i.columns.length === 1 && i.columns[0] === m[2]
-  );
-  return { from, field, unique };
-}
-
-/** PB fields param: comma paths, "*" for all keys at a level, nested via dots (expand.cargo.titulo). */
-function pickFields(doc: Doc, fields: string): Doc {
-  type Tree = Map<string, Tree>;
-  const tree: Tree = new Map();
-  for (const path of fields.split(",").map((s) => s.trim()).filter(Boolean)) {
-    let node = tree;
-    for (const part of path.split(".")) {
-      if (!node.has(part)) node.set(part, new Map());
-      node = node.get(part)!;
-    }
-  }
-  const pick = (v: unknown, t: Tree): unknown => {
-    if (t.size === 0 || v === null || typeof v !== "object") return v;
-    if (Array.isArray(v)) return v.map((x) => pick(x, t));
-    const src = v as Record<string, unknown>;
-    const res: Record<string, unknown> = {};
-    if (t.has("*")) { for (const k of Object.keys(src)) res[k] = src[k]; }
-    for (const [k, sub] of t) if (k !== "*" && k in src) res[k] = pick(src[k], sub);
-    return res;
-  };
-  return pick(doc, tree) as Doc;
 }

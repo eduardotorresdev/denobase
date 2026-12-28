@@ -66,7 +66,7 @@ function mailFailed(ctx: Ctx, level: number, message: string, e: unknown, fallba
 }
 
 /** PB RequestInfo headers: lower-cased, dashes as underscores (@request.headers.x_token). */
-function requestHeaders(c: Context<AppEnv>): Record<string, string> {
+export function requestHeaders(c: Context<AppEnv>): Record<string, string> {
   const out: Record<string, string> = {};
   c.req.raw.headers.forEach((v, k) => (out[k.toLowerCase().replaceAll("-", "_")] = v));
   return out;
@@ -96,13 +96,15 @@ export function recordRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
       page: int(q.page, 1),
       perPage: Math.min(int(q.perPage, 30), 1000),
       ...shape(c),
+      count: q.count || undefined,
       requestInfo: { query: q, headers: requestHeaders(c) },
       skipTotal: truthy(q.skipTotal),
     });
     return c.json(out);
   });
   app.get(`${BASE}/records/:id`, async (c) => {
-    return c.json(await s.findById({ collection: slug(c), req: req(c), id: c.req.param("id"), ...shape(c) }));
+    const count = c.req.query("count") || undefined;
+    return c.json(await s.findById({ collection: slug(c), req: req(c), id: c.req.param("id"), ...shape(c), count }));
   });
   app.post(`${BASE}/records`, async (c) => {
     const doc = await s.create({ collection: slug(c), req: req(c), data: await body(c), ...shape(c) });

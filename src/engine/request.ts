@@ -1,5 +1,5 @@
 import { type CollectionConfig, LOCKED, type Req } from "../core/types.ts";
-import { forbidden } from "../core/errors.ts";
+import { badRequest, forbidden } from "../core/errors.ts";
 import { collectionId, getCollection } from "../core/registry.ts";
 import { type CompiledQuery, type RequestInfo, type SortField, whereToSqlAt } from "../query/mod.ts";
 import { quoteIdent } from "../schema/mod.ts";
@@ -41,6 +41,35 @@ export function checkRuleFields(req: Req, info: RequestInfo, override?: boolean)
       if (v.includes(field)) throw forbidden(`Only superusers can filter by ${field}`);
     }
   }
+}
+
+/** `{:name}` outside quoted text and comments, and not run into what follows (`{:a}.b` stays, and fails to parse). */
+const PLACEHOLDER = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\/[^\n]*|\{:(\w[\w.]*)\}(?![\w.:])/gs;
+
+/** The names a filter takes from its params. */
+export function filterParams(filter: string): string[] {
+  return [...new Set([...filter.matchAll(PLACEHOLDER)].flatMap((m) => m[1] ?? []))];
+}
+
+/**
+ * Binds the `{:name}` of a filter: each becomes an identifier of `@request.query`, which the compiler reads from the
+ * request info as a bound parameter, so no value is ever parsed as filter.
+ */
+export function bindParams(
+  filter: string,
+  params: Record<string, unknown>,
+): { filter: string; query: Record<string, unknown> } {
+  const query: Record<string, unknown> = {};
+  const names = filterParams(filter);
+  for (const [i, name] of names.entries()) {
+    const v = Object.hasOwn(params, name) ? params[name] : undefined;
+    const value = v instanceof Date ? v.toISOString().replace("T", " ") : v;
+    if (value === undefined) throw badRequest(`Missing value for {:${name}} in the filter.`);
+    if (value !== null && typeof value === "object") throw badRequest(`{:${name}} in the filter must be one value.`);
+    query[`__p${i}`] = value;
+  }
+  const text = filter.replace(PLACEHOLDER, (raw, name) => name ? `@request.query.__p${names.indexOf(name)}` : raw);
+  return { filter: text, query };
 }
 
 /**

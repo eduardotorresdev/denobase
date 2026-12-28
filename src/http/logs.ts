@@ -4,7 +4,7 @@ import { ApiError, notFound } from "../core/errors.ts";
 import { LEVEL } from "../logs/mod.ts";
 import { digits, truthy } from "./form.ts";
 import { superuser } from "./guards.ts";
-import { parseFields, pickFields } from "../query/helpers.ts";
+import { parsePick, pickFields } from "../engine/pick.ts";
 import { clientIp } from "./routes.ts";
 import { redactQuery } from "../telemetry/instrument/http.ts";
 
@@ -88,8 +88,8 @@ export function logsRoutes(app: Hono<AppEnv>, ctx: Ctx): void {
       perPage: digits(q.perPage),
       skipTotal: truthy(q.skipTotal),
     });
-    const tree = q.fields ? parseFields(q.fields) : null;
-    return c.json(tree ? { ...out, items: out.items.map((l) => pickFields(l as never, tree)) } : out);
+    const tree = q.fields ? parsePick(q.fields) : null;
+    return c.json(tree ? { ...out, items: out.items.map((l) => pickFields(l, tree)) } : out);
   });
   app.delete("/api/logs", (c) => {
     ctx.logs.truncate();

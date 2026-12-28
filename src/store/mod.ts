@@ -5,7 +5,7 @@ import { notFound } from "../core/errors.ts";
 import { ensureMathFunctions } from "../core/db.ts";
 import { SINGLETON_ID } from "../core/singleton.ts";
 import * as engine from "../engine/mod.ts";
-import { type Query, QueryBuilder } from "./query.ts";
+import { type AggregateQuery, type AggregateRow, type Query, QueryBuilder } from "./query.ts";
 import { type BlobStore, MemoryStorage } from "../files/storage.ts";
 
 export * from "./query.ts";
@@ -23,6 +23,8 @@ export interface CollectionStore<R, I = Partial<R>> {
   /** Like findOne, but a missing (or hidden by access) record is a 404 ApiError. */
   get(id: string): Promise<R>;
   count(q?: Query): Promise<number>;
+  /** Totals per group: `aggregate({ groupBy: ["status"], sum: ["total"] })`. */
+  aggregate(q: AggregateQuery<keyof R & string>): Promise<AggregateRow[]>;
   create(data: I): Promise<R>;
   update(id: string, data: Partial<I>): Promise<R>;
   /**
@@ -85,6 +87,7 @@ function bind(root: Store, db: DatabaseSync, storage: BlobStore, user: AuthUser 
         return doc;
       },
       count,
+      aggregate: (q) => engine.aggregate({ ...q, collection: slug, req: req(), overrideAccess: system }),
       create: (data) => engine.create({ collection: slug, req: req(), data, ...opts }),
       update: (id, data) => engine.update({ collection: slug, req: req(), id, data, ...opts }),
       updateMany: (items) => engine.updateMany({ collection: slug, req: req(), items, ...opts }),

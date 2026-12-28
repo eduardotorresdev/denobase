@@ -1,11 +1,11 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { CollectionConfig, Doc, Field, Where } from "../core/types.ts";
-import { andWhere, type CompiledQuery, type SqlFragment } from "../query/mod.ts";
+import { andWhere, type CompiledQuery, type SortField, type SqlFragment } from "../query/mod.ts";
 import { decoderFor, fromDb, isMany, quoteIdent } from "../schema/mod.ts";
 import { deps } from "../engine/deps.ts";
 import { perSchema, storedFields } from "../engine/fields.ts";
 import { nowStamp } from "../core/time.ts";
-import type { Query } from "./query.ts";
+import { type AggregateFields, type AggregateRow, AGGREGATES, type Query } from "./query.ts";
 import { prepared } from "../core/db.ts";
 import { traceQuery } from "../telemetry/instrument/store.ts";
 
@@ -140,6 +140,27 @@ export function idsPointingAt(
   return new Map(rows.map((r) => [String(r.to), [...new Set(JSON.parse(String(r.ids)) as string[])]]));
 }
 
+/** How many rows of c, of those where allows, point at each of `ids` through `field`: one statement, no cap. */
+export function countPointingAt(
+  db: DatabaseSync,
+  c: CollectionConfig,
+  field: Field,
+  ids: readonly string[],
+  where?: Where,
+): Map<string, number> {
+  const t = table(c), col = `${t}.${quoteIdent(field.name)}`;
+  const many = isMany(field);
+  const to = many ? `"__to"."value"` : col;
+  const f = fragment(c, where);
+  // A list may name the same id twice, and a join to a view (or a view itself) may repeat a row.
+  const n = many || f.fansOut || !uniqueId(c) ? `COUNT(DISTINCT ${t}."id")` : "COUNT(*)";
+  const from = [t, many ? `JOIN json_each(COALESCE(${col}, '[]')) "__to"` : "", ...f.joins].filter(Boolean).join(" ");
+  const sql = `SELECT ${to} AS "to", ${n} AS n FROM ${from} WHERE ${to} IN (SELECT value FROM json_each(?))` +
+    `${f.sql ? ` AND (${f.sql})` : ""} GROUP BY ${to}`;
+  const rows = query(db, c.slug, sql, [JSON.stringify(ids), ...f.params]);
+  return new Map(rows.map((r) => [String(r.to), Number(r.n)]));
+}
+
 /** Whether a view's rows cannot repeat an id: a builder view keyed by its source id, or grouped by its id column. */
 export function uniqueId(c: CollectionConfig): boolean {
   const q = c.view;
@@ -156,6 +177,57 @@ export function count(db: DatabaseSync, c: CollectionConfig, where?: Where, pb?:
   const n = b.distinct || (c.view && !uniqueId(c)) ? `COUNT(DISTINCT ${table(c)}."id")` : "COUNT(*)";
   const sql = `SELECT ${n} AS n ${b.sql}`;
   return Number(query(db, c.slug, sql, b.params)[0].n);
+}
+
+/** The rows where and pb pick, added up per group. orderBy names a group field, "count" or "<fn>.<field>". */
+export function aggregate(
+  db: DatabaseSync,
+  c: CollectionConfig,
+  q: { groupBy: Field[]; fields: AggregateFields; orderBy: SortField[]; limit: number },
+  where?: Where,
+  pb?: CompiledQuery,
+): AggregateRow[] {
+  const t = table(c);
+  const number = (f: Field) => f.type === "number" || f.type === "checkbox";
+  // A stored NULL reads as the zero value everywhere else. What never holds one keeps the bare column, and its index.
+  const value = (f: Field) => {
+    const col = `${t}.${quoteIdent(f.name)}`;
+    const never = !c.view && (f.required || f.name === "id" || f.name === "created" || f.name === "updated");
+    return never ? col : `COALESCE(${col}, ${number(f) ? "0" : "''"})`;
+  };
+  const cols: { name: string; sql: string }[] = [
+    ...q.groupBy.map((f) => ({ name: f.name, sql: value(f) })),
+    { name: "count", sql: "COUNT(*)" },
+    ...AGGREGATES.flatMap((fn) =>
+      q.fields[fn].map((f) => {
+        const v = number(f) ? value(f) : `NULLIF(${value(f)}, '')`;
+        // TOTAL adds in floating point, what the answer is anyway: SUM fails on an integer overflow.
+        return { name: `${fn}.${f.name}`, sql: `${fn === "sum" ? "TOTAL" : fn.toUpperCase()}(${v})` };
+      })
+    ),
+  ];
+  // Named by position: a column's own name could be one of the table.
+  const alias = new Map(cols.map((x, i) => [x.name, `"__${i}"`]));
+  const b = body(c, where, pb);
+  // A join that repeats a row would count it twice.
+  const from = b.distinct ? `FROM ${t} WHERE ${t}."id" IN (SELECT ${t}."id" ${b.sql})` : b.sql;
+  const group = q.groupBy.length ? ` GROUP BY ${q.groupBy.map(value).join(", ")}` : "";
+  const order = q.orderBy.map((s) => `${alias.get(s.name)} ${s.direction}`).join(", ");
+  const sql = `SELECT ${cols.map((x) => `${x.sql} AS ${alias.get(x.name)}`).join(", ")} ${from}${group}` +
+    `${order ? ` ORDER BY ${order}` : ""} LIMIT ${q.limit}`;
+  const read = (r: Row, name: string) => r[alias.get(name)!.slice(1, -1)];
+  return query(db, c.slug, sql, b.params).map((r) => {
+    const out: AggregateRow = { count: Number(read(r, "count")) };
+    for (const f of q.groupBy) out[f.name] = deps.fromDb(f, read(r, f.name));
+    for (const fn of AGGREGATES) {
+      if (!q.fields[fn].length) continue;
+      out[fn] = Object.fromEntries(q.fields[fn].map((f) => {
+        const v = read(r, `${fn}.${f.name}`);
+        return [f.name, v === null || fn === "sum" || fn === "avg" ? v : deps.fromDb(f, v)];
+      })) as Record<string, number>;
+    }
+    return out;
+  });
 }
 
 /** One row by id, optionally constrained by an access Where (null when filtered out or missing). */

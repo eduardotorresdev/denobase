@@ -3,10 +3,11 @@ import { andWhere, parsePbSort } from "../query/mod.ts";
 import * as sql from "../store/sqlite.ts";
 import { access, bypass, coll, guarded, readWhere } from "./access.ts";
 import type { ByIdArgs, FindArgs, ListResult, QueryArgs } from "./args.ts";
+import { validPick } from "./pick.ts";
 import { presentMany } from "./present.ts";
 import { ensureSingleton } from "./singleton.ts";
 import { traced } from "../telemetry/instrument/child.ts";
-import { checkRuleFields, compileRead, requestInfo, sortFields } from "./request.ts";
+import { bindParams, checkRuleFields, compileRead, requestInfo, sortFields } from "./request.ts";
 
 const MAX_PER_PAGE = 1000;
 
@@ -15,7 +16,8 @@ export function find(a: FindArgs): Promise<ListResult> {
   return traced(`record.list ${a.collection}`, { attributes: { "denobase.collection": a.collection } }, () => list(a));
 }
 
-async function list(a: FindArgs): Promise<ListResult> {
+/** The rows a list may show the reader: its list rule and the caller's where, and the compiled PB filter and sort. */
+export async function listScope(a: FindArgs) {
   const c = coll(a.collection);
   // PB: a nil ListRule is 403; a rule that matches nothing is just an empty page.
   const accessWhere = await readWhere(a.req, c, a.overrideAccess);
@@ -25,8 +27,16 @@ async function list(a: FindArgs): Promise<ListResult> {
   // PB's realtime filter resolver never allows hidden fields, not even for superusers.
   const allowHidden = bypass(a.req, a.overrideAccess) && info.context !== "realtime";
   const sort = a.sort ? parsePbSort(a.sort) : undefined;
-  const pb = await compileRead(a.req, c, { filter: a.filter || undefined, sort }, info, allowHidden);
-  const where = andWhere(a.where, accessWhere);
+  // After checkRuleFields, which judges the filter as the caller wrote it.
+  const bound = a.filter && a.params ? bindParams(a.filter, a.params) : undefined;
+  const request = bound ? { ...info, query: { ...info.query, ...bound.query } } : info;
+  const filter = bound?.filter ?? (a.filter || undefined);
+  const pb = await compileRead(a.req, c, { filter, sort }, request, allowHidden);
+  return { c, where: andWhere(a.where, accessWhere), pb, info };
+}
+
+async function list(a: FindArgs): Promise<ListResult> {
+  const { c, where, pb, info } = await listScope(a);
   const perPage = Math.min(Math.max(1, Math.trunc(a.perPage ?? 30)), MAX_PER_PAGE);
   const page = Math.max(1, Math.trunc(a.page ?? 1));
   const offset = (page - 1) * perPage;
@@ -34,7 +44,9 @@ async function list(a: FindArgs): Promise<ListResult> {
   // A page that is not full is the last one: the total is already known, unless a view repeats ids.
   const last = raws.length < perPage && (raws.length > 0 || page === 1) && sql.uniqueId(c);
   const totalItems = a.skipTotal ? -1 : last ? offset + raws.length : sql.count(a.req.db, c, where, pb);
-  const items = await presentMany(c, raws, a);
+  // PB's realtime sends the whole record when fields does not parse, where a request is a 400.
+  const fields = info.context === "realtime" && a.fields && !validPick(a.fields) ? undefined : a.fields;
+  const items = await presentMany(c, raws, { ...a, fields });
   const totalPages = a.skipTotal ? -1 : Math.ceil(totalItems / perPage);
   return { page, perPage, totalItems, totalPages, items };
 }
@@ -48,7 +60,7 @@ export async function query(a: QueryArgs): Promise<Doc[]> {
   // Sorting goes through the PB compiler so relation paths join like PB sort does.
   const pb = await compileRead(a.req, c, { sort: sortFields(q) }, null, bypass(a.req, a.overrideAccess));
   const raws = sql.findMany(a.req.db, c, { ...q, where }, pb);
-  return await presentMany(c, raws, a);
+  return await presentMany(c, raws, { ...a, count: q.withCount?.join(",") });
 }
 
 export async function count(a: Omit<QueryArgs, "expand" | "showHidden">): Promise<number> {
@@ -79,7 +91,7 @@ const IDS_PER_READ = 500;
  * share one statement. Denied and missing ones are left out, as expand does.
  */
 export async function findByIds(
-  a: Omit<ByIdArgs, "id" | "fields"> & { ids: readonly string[] },
+  a: Omit<ByIdArgs, "id" | "fields" | "count"> & { ids: readonly string[] },
 ): Promise<Map<string, Doc>> {
   const c = coll(a.collection);
   const groups = new Map<string, { where: Where; ids: string[] }>();
