@@ -1,5 +1,6 @@
 import { type CollectionConfig, type Field, LOCKED } from "../core/types.ts";
 import { collectionId, collectionType, crc32, getCollection } from "../core/registry.ts";
+import { expireIndex } from "../core/expire.ts";
 import { TOKEN_TTL } from "../auth/jwt.ts";
 import { TEMPLATES } from "../auth/templates.ts";
 import { DEFAULT_MAX_SIZE } from "../engine/files.ts";
@@ -159,7 +160,7 @@ function indexes(c: CollectionConfig): string[] {
       out.push(`CREATE UNIQUE INDEX ${quote(`idx_${c.slug}_${f.name}`)} ON ${quote(c.slug)} (${quote(f.name)})`);
     }
   }
-  for (const i of c.indexes ?? []) {
+  for (const i of [...(c.indexes ?? []), ...expireIndex(c)]) {
     const name = i.name ?? `idx_${c.slug}_${i.fields.join("_")}`;
     out.push(
       `CREATE ${i.unique ? "UNIQUE " : ""}INDEX ${quote(name)} ON ${quote(c.slug)} (${

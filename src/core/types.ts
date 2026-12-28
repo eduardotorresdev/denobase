@@ -205,6 +205,23 @@ export interface CollectionConfig {
    * create (PB's empty autogeneratePattern).
    */
   id?: IdConfig;
+  /** Records older than this are deleted by the hourly cleanup job. */
+  expire?: ExpireConfig;
+}
+
+/** A whole number of minutes, hours, days or weeks: "30m", "12h", "30d", "2w". */
+export type ExpireAfter = `${number}${"m" | "h" | "d" | "w"}`;
+
+/**
+ * A record goes at the first hourly cleanup once `field` is more than `after` in the past ("0h" on a field that holds
+ * the deadline itself). An empty date never expires.
+ */
+export interface ExpireConfig {
+  /** A date field of the collection, or `created`/`updated`. */
+  field: string;
+  after: ExpireAfter;
+  /** Only the records matching this expire. */
+  where?: Where;
 }
 
 export interface IdConfig {
