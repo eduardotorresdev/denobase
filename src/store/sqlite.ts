@@ -1,7 +1,7 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { CollectionConfig, Doc, Field, Where } from "../core/types.ts";
 import { andWhere, type CompiledQuery, type SqlFragment } from "../query/mod.ts";
-import { decoderFor, fromDb, quoteIdent } from "../schema/mod.ts";
+import { decoderFor, fromDb, isMany, quoteIdent } from "../schema/mod.ts";
 import { deps } from "../engine/deps.ts";
 import { perSchema, storedFields } from "../engine/fields.ts";
 import { nowStamp } from "../core/time.ts";
@@ -110,6 +110,34 @@ export function findMany(db: DatabaseSync, c: CollectionConfig, q: Query = {}, p
   const out = new Array<Doc>(rows.length);
   for (let i = 0; i < rows.length; i++) out[i] = dec(rows[i]);
   return out;
+}
+
+/** PB's cap on the records one back-relation expand brings. */
+const MAX_POINTING = 1000;
+
+/** Which records of c point at each of `ids` through `field`: up to 1000 each, in row order, in one statement. */
+export function idsPointingAt(
+  db: DatabaseSync,
+  c: CollectionConfig,
+  field: Field,
+  ids: readonly string[],
+): Map<string, string[]> {
+  const t = table(c), f = quoteIdent(field.name);
+  // A single relation has its index: each id seeks its own rows and stops at the cap. A list has none to use, and a
+  // view no rowid: one pass over the rows answers for every id of the page. The ids come back as one row per target.
+  const many = isMany(field);
+  const inOrder = c.view ? "" : " ORDER BY x.rowid";
+  const sql = many || c.view
+    ? `SELECT "to", json_group_array("id") AS ids FROM (SELECT ${many ? "e.value" : `x.${f}`} AS "to", x."id", ` +
+      `ROW_NUMBER() OVER (PARTITION BY ${many ? "e.value" : `x.${f}`}${inOrder}) AS n ` +
+      `FROM ${t} x${many ? `, json_each(COALESCE(x.${f}, '[]')) e` : ""} ` +
+      `WHERE ${
+        many ? "e.value" : `x.${f}`
+      } IN (SELECT value FROM json_each(?))) WHERE n <= ${MAX_POINTING} GROUP BY "to"`
+    : `SELECT p.value AS "to", (SELECT json_group_array("id") FROM (SELECT x."id" FROM ${t} x WHERE x.${f} = p.value` +
+      `${inOrder} LIMIT ${MAX_POINTING})) AS ids FROM json_each(?) p`;
+  const rows = query(db, c.slug, sql, [JSON.stringify(ids)]);
+  return new Map(rows.map((r) => [String(r.to), [...new Set(JSON.parse(String(r.ids)) as string[])]]));
 }
 
 /** Whether a view's rows cannot repeat an id: a builder view keyed by its source id, or grouped by its id column. */
