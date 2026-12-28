@@ -1,4 +1,5 @@
 import type { CollectionConfig, Doc, Field, Req } from "../core/types.ts";
+import { ApiError } from "../core/errors.ts";
 import { collectionId, getCollection } from "../core/registry.ts";
 import { allFields, SECRET_FIELDS } from "./fields.ts";
 import { bypass } from "./access.ts";
@@ -6,6 +7,8 @@ import type { FindArgs } from "./args.ts";
 import { findById, findByIds } from "./read.ts";
 import { collectionToTable, isMany } from "../schema/mod.ts";
 import * as sql from "../store/sqlite.ts";
+import { currentSpan } from "../telemetry/context.ts";
+import { failSpan } from "../telemetry/tracer.ts";
 import { type FieldsTree, parsePick, pickFields } from "./pick.ts";
 
 /** The read pipeline a record goes through before leaving: hooks, field access, hidden/email strip, expand, fields. */
@@ -216,7 +219,8 @@ async function planExpand(req: Req, c: CollectionConfig, raws: readonly Doc[], e
     const read = { collection, req, expand: nested.join(",") || undefined };
     const all = [...new Set(raws.flatMap(ids))];
     // One record that fails to read (a hook that throws) must cost only itself: leave them all to the read by id.
-    const found = await findByIds({ ...read, ids: all }).catch(() => null);
+    const failed = expandFailure(c, name);
+    const found = await findByIds({ ...read, ids: all }).catch(failed);
     const memo = new Map<string, Promise<Doc | null>>();
     if (found) { for (const id of all) memo.set(id, Promise.resolve(found.get(id) ?? null)); }
     const given = new Set<string>();
@@ -225,7 +229,7 @@ async function planExpand(req: Req, c: CollectionConfig, raws: readonly Doc[], e
       many: back ? !back.unique : isMany(f!),
       ids,
       record: async (id) => {
-        const p = memo.getOrInsertComputed(id, () => findById({ ...read, id }).catch(() => null));
+        const p = memo.getOrInsertComputed(id, () => findById({ ...read, id }).catch(failed));
         const again = given.has(id);
         given.add(id);
         const doc = await p;
@@ -235,6 +239,22 @@ async function planExpand(req: Req, c: CollectionConfig, raws: readonly Doc[], e
     });
   }
   return steps;
+}
+
+/**
+ * What an expand does with a record it could not read: leaves it out, as PB does. A refusal (ApiError) is the answer;
+ * anything else is a bug, a hook's as a rule, that would pass for missing access: it is reported, once per relation.
+ */
+function expandFailure(c: CollectionConfig, name: string): (e: unknown) => null {
+  let reported = false;
+  return (e) => {
+    if (e instanceof ApiError || reported) return null;
+    reported = true;
+    console.error(`expand ${c.slug}.${name}: left out a record that failed to read:`, e);
+    const span = currentSpan();
+    if (span) failSpan(span, e);
+    return null;
+  };
 }
 
 /** A deep copy: records are mostly plain JSON, which structuredClone copies slower than SQLite reads it again. */
