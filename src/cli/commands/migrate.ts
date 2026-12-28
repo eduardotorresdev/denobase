@@ -1,25 +1,14 @@
 import { collections } from "../../core/registry.ts";
 import * as migrations from "../../migrations/mod.ts";
-import { type Command, UsageError } from "../engine.ts";
+import { UsageError } from "../engine.ts";
 import { openFileDb } from "../data.ts";
 
-export const migrateCommand: Command = {
-  name: "migrate",
-  usage: "up|status|create [--db path]",
-  description: "apply, inspect or generate migrations",
-  run: (c) => migrate(c.args[0], c.str("db")),
-};
+export async function reconcile(): Promise<void> {
+  const m = await migrations.reconcile(collections);
+  console.log(m ? `merge migration ${m.id} written` : "nothing to reconcile");
+}
 
-export const reconcileCommand: Command = {
-  name: "reconcile",
-  description: "write a merge migration for multiple heads",
-  run: async () => {
-    const m = await migrations.reconcile(collections);
-    console.log(m ? `merge migration ${m.id} written` : "nothing to reconcile");
-  },
-};
-
-async function migrate(sub: string | undefined, dbPath?: string): Promise<void> {
+export async function migrate(sub: string | undefined, dbPath?: string): Promise<void> {
   if (sub === "create") {
     const m = await migrations.create(collections);
     console.log(m ? `migration ${m.id} written` : "no changes");

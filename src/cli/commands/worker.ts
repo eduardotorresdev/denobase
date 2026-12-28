@@ -1,6 +1,6 @@
 import * as migrations from "../../migrations/mod.ts";
 import { openDb } from "../../core/db.ts";
-import { type Command, type CommandContext, UsageError } from "../engine.ts";
+import { type CommandContext, UsageError } from "../engine.ts";
 import { dbPlace, onStop } from "../data.ts";
 import { Supervisor } from "../../queue/supervisor.ts";
 import { ExecutorUnavailable, resolveLaunch } from "../../queue/launch.ts";
@@ -69,68 +69,58 @@ export async function awaitRestoreMarker(dataDir: string | undefined, dbPath: st
   }
 }
 
-/**
- * `worker`: a background node (§12). It consumes the queues it is told to, in executors of the consumer's program,
- * and nothing else (no HTTP, no long services, no scheduler). N of them run on the same db file.
- */
-export function workerCommand(opts: ServeOptions = {}): Command {
-  return {
-    name: "worker",
-    usage: "[--db path] [--queues normal,heavy] [--concurrency N] [--heavy-concurrency N] [--id name]",
-    description: "consume the job queue (normal and/or heavy) in executor subprocesses",
-    run: async (c) => {
-      const { path: dbPath, own, dir } = dbPlace(c.str("db"));
-      const concurrency = queueFlags(c) ?? DEFAULT_CONCURRENCY;
-      await awaitRestoreMarker(own, dbPath, false);
-      // Jobs never run against a schema behind the code: the serve migrates, workers wait for it.
-      const check = openDb(dbPath);
-      try {
-        migrations.ensureMigrationsTable(check);
-        const pending = migrations.status(check, await migrations.loadMigrations()).pending;
-        if (pending.length) {
-          console.error(`worker: ${pending.length} pending migration(s); run serve or migrate up first`);
-          return 1;
-        }
-      } finally {
-        check.close();
-      }
-      const setup = opts.setup === undefined ? undefined : String(opts.setup);
-      let launch;
-      try {
-        launch = resolveLaunch(setup, opts.executorFlags);
-      } catch (e) {
-        if (e instanceof ExecutorUnavailable) {
-          console.error(`worker: ${e.message}`);
-          return 1;
-        }
-        throw e;
-      }
-      const leave = Promise.withResolvers<number>();
-      const sup = new Supervisor({
-        kind: "worker",
-        nodeId: c.str("id") ?? nodeId("worker"),
-        dbPath,
-        auxPath: `${dir}/auxiliary.db`,
-        storageDir: `${dir}/storage`,
-        dataDir: own,
-        setup,
-        concurrency,
-        launch,
-        restoring: (why) => {
-          console.log(`worker: ${why}; exiting`);
-          leave.resolve(EXIT_RESTORE);
-        },
-      });
-      // Before start: the supervisor claims while it boots, and a SIGTERM before the listener would kill the process
-      // with the job still held (its lease lapses and the try is spent) instead of giving it back.
-      onStop(() => leave.resolve(0));
-      await sup.start();
-      console.log(
-        `worker: consuming ${Object.entries(concurrency).filter(([, n]) => n).map(([q, n]) => `${q}×${n}`).join(", ")}`,
-      );
-      const code = await leave.promise;
-      await sup.stop(code === EXIT_RESTORE ? 5_000 : stopGraceMs(30_000));
-      return code;
+/** The `worker` command (src/cli/commands.ts): a background node, until it is told to stop. */
+export async function runWorker(c: CommandContext, opts: ServeOptions): Promise<number> {
+  const { path: dbPath, own, dir } = dbPlace(c.str("db"));
+  const concurrency = queueFlags(c) ?? DEFAULT_CONCURRENCY;
+  await awaitRestoreMarker(own, dbPath, false);
+  // Jobs never run against a schema behind the code: the serve migrates, workers wait for it.
+  const check = openDb(dbPath);
+  try {
+    migrations.ensureMigrationsTable(check);
+    const pending = migrations.status(check, await migrations.loadMigrations()).pending;
+    if (pending.length) {
+      console.error(`worker: ${pending.length} pending migration(s); run serve or migrate up first`);
+      return 1;
+    }
+  } finally {
+    check.close();
+  }
+  const setup = opts.setup === undefined ? undefined : String(opts.setup);
+  let launch;
+  try {
+    launch = resolveLaunch(setup, opts.executorFlags);
+  } catch (e) {
+    if (e instanceof ExecutorUnavailable) {
+      console.error(`worker: ${e.message}`);
+      return 1;
+    }
+    throw e;
+  }
+  const leave = Promise.withResolvers<number>();
+  const sup = new Supervisor({
+    kind: "worker",
+    nodeId: c.str("id") ?? nodeId("worker"),
+    dbPath,
+    auxPath: `${dir}/auxiliary.db`,
+    storageDir: `${dir}/storage`,
+    dataDir: own,
+    setup,
+    concurrency,
+    launch,
+    restoring: (why) => {
+      console.log(`worker: ${why}; exiting`);
+      leave.resolve(EXIT_RESTORE);
     },
-  };
+  });
+  // Before start: the supervisor claims while it boots, and a SIGTERM before the listener would kill the process
+  // with the job still held (its lease lapses and the try is spent) instead of giving it back.
+  onStop(() => leave.resolve(0));
+  await sup.start();
+  console.log(
+    `worker: consuming ${Object.entries(concurrency).filter(([, n]) => n).map(([q, n]) => `${q}×${n}`).join(", ")}`,
+  );
+  const code = await leave.promise;
+  await sup.stop(code === EXIT_RESTORE ? 5_000 : stopGraceMs(30_000));
+  return code;
 }

@@ -1,21 +1,5 @@
 import { Buffer } from "node:buffer";
-import {
-  type AnyMessageContent,
-  Browsers,
-  DisconnectReason,
-  downloadMediaMessage,
-  fetchLatestBaileysVersion,
-  isJidGroup,
-  jidNormalizedUser,
-  makeCacheableSignalKeyStore,
-  makeWASocket,
-  proto,
-  type UserFacingSocketConfig,
-  type WAMessage,
-  type WAPresence,
-  type WASocket,
-  type WAVersion,
-} from "baileys";
+import type { AnyMessageContent, UserFacingSocketConfig, WAMessage, WAPresence, WASocket, WAVersion } from "baileys";
 import type { Store } from "../../store/mod.ts";
 import { badRequest } from "../../core/errors.ts";
 import type {
@@ -29,7 +13,7 @@ import type {
   ReceiptStatus,
   SendResult,
 } from "../types.ts";
-import { sessionRows, type StoreAuthState, useStoreAuthState } from "./auth_state.ts";
+import { loadBaileys, sessionRows, type StoreAuthState, useStoreAuthState } from "./auth_state.ts";
 import { silentLogger } from "./logger.ts";
 
 /** Row key of the address book inside the session's _whatsapp_auth rows: logout drops it with the session. */
@@ -178,9 +162,11 @@ export function toJid(to: string): string {
   return `${digits}@s.whatsapp.net`;
 }
 
+/** proto.WebMessageInfo.Status by value: receiptOf is synchronous, and reading the enum would load Baileys. */
+const S = { ERROR: 0, DELIVERY_ACK: 3, READ: 4, PLAYED: 5 };
+
 /** proto.WebMessageInfo.Status -> what the send log tracks; PENDING/SERVER_ACK are still "sent". */
 export function receiptOf(status: number | null | undefined): ReceiptStatus | undefined {
-  const S = proto.WebMessageInfo.Status;
   if (status === S.ERROR) return "failed";
   if (status === S.DELIVERY_ACK) return "delivered";
   if (status === S.READ || status === S.PLAYED) return "read";
@@ -236,6 +222,8 @@ export class WhatsAppWebProvider implements Provider {
   readonly id = WHATSAPP_WEB;
   readonly channels: readonly Channel[] = ["whatsapp"];
   #sock: WASocket | null = null;
+  /** Set before any socket exists, so whoever holds #sock may use it. */
+  #lib!: Awaited<ReturnType<typeof loadBaileys>>;
   #auth: StoreAuthState | null = null;
   #events: ProviderEvents | null = null;
   #status: ProviderStatus = { state: "disconnected" };
@@ -305,6 +293,7 @@ export class WhatsAppWebProvider implements Provider {
   me(): WhatsAppMe | undefined {
     const u = this.#sock?.user;
     if (!u?.id || this.#status.state !== "connected") return undefined;
+    const { jidNormalizedUser } = this.#lib;
     return { id: jidNormalizedUser(u.id), lid: u.lid ? jidNormalizedUser(u.lid) : undefined };
   }
 
@@ -316,6 +305,7 @@ export class WhatsAppWebProvider implements Provider {
   /** Which numbers have WhatsApp, with the jid to send to. */
   async isOnWhatsApp(numbers: string[]): Promise<{ number: string; exists: boolean; jid?: string }[]> {
     const found = (await this.#ready().onWhatsApp(...numbers.map(toJid))) ?? [];
+    const { jidNormalizedUser } = this.#lib;
     return numbers.map((number) => {
       const jid = toJid(number);
       const hit = found.find((f) => f.jid === jid || jidNormalizedUser(f.jid) === jid);
@@ -358,7 +348,7 @@ export class WhatsAppWebProvider implements Provider {
   /** Bytes of an inbound media message (InboundMessage.raw). */
   async download(raw: unknown): Promise<Uint8Array> {
     const sock = this.#ready();
-    return await downloadMediaMessage(raw as WAMessage, "buffer", {}, {
+    return await this.#lib.downloadMediaMessage(raw as WAMessage, "buffer", {}, {
       logger: silentLogger,
       reuploadRequest: sock.updateMediaMessage,
     });
@@ -392,16 +382,18 @@ export class WhatsAppWebProvider implements Provider {
 
   async #connect(): Promise<void> {
     if (this.#stopped) return;
+    const lib = this.#lib = await loadBaileys();
+    const { DisconnectReason, isJidGroup, jidNormalizedUser } = lib;
     this.#auth ??= await useStoreAuthState(this.store, this.#session);
     const auth = this.#auth;
     this.#set({ state: "connecting" });
     const version = this.opts.socket?.version ??
-      await latestVersion(this.opts.fetchVersion ?? fetchLatestBaileysVersion);
+      await latestVersion(this.opts.fetchVersion ?? lib.fetchLatestBaileysVersion);
     if (this.#stopped) return;
-    const sock = (this.opts.makeSocket ?? makeWASocket)({
-      auth: { creds: auth.state.creds, keys: makeCacheableSignalKeyStore(auth.state.keys, silentLogger) },
+    const sock = (this.opts.makeSocket ?? lib.makeWASocket)({
+      auth: { creds: auth.state.creds, keys: lib.makeCacheableSignalKeyStore(auth.state.keys, silentLogger) },
       logger: silentLogger,
-      browser: Browsers.ubuntu("Denobase"),
+      browser: lib.Browsers.ubuntu("Denobase"),
       markOnlineOnConnect: false,
       syncFullHistory: false,
       ...(version ? { version } : {}),

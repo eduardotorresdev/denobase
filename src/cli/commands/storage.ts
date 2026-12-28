@@ -1,6 +1,6 @@
 import { FsStorage } from "../../files/storage.ts";
 import { openDb } from "../../core/db.ts";
-import { type Command, type CommandContext, UsageError } from "../engine.ts";
+import { type CommandContext, UsageError } from "../engine.ts";
 import { createApp } from "../../app.ts";
 import { dbPlace, openFileDb } from "../data.ts";
 import { CurrentStorage } from "../../files/current.ts";
@@ -14,8 +14,6 @@ import {
 } from "../../files/migrate.ts";
 import type { S3Config } from "../../settings/model.ts";
 import type { ServeOptions } from "./serve.ts";
-
-const USAGE = "migrate --from local|s3 --to local|s3 [--delete-source] [--dry-run] [--db path] [--from-s3-* ...]";
 
 /** --from-s3-<field> wins over DENOBASE_FROM_S3_<FIELD>: the old bucket is never in settings any more. */
 export function fromS3(c: Pick<CommandContext, "str" | "flags">, env = Deno.env.toObject()): S3Config {
@@ -49,32 +47,25 @@ function line(s: MigrationState): string {
  * writing files where the app will not read them. A job already running (from the UI, or a CLI that died) is
  * followed, and taken over if its owner stopped renewing the lease.
  */
-export function storageCommand(opts: ServeOptions = {}): Command {
-  return {
-    name: "storage",
-    usage: USAGE,
-    description: "migrate record files between local storage and S3",
-    run: async (c) => {
-      if (c.args[0] !== "migrate") throw new UsageError();
-      const from = c.str("from"), to = c.str("to");
-      if ((from !== "local" && from !== "s3") || (to !== "local" && to !== "s3")) {
-        throw new UsageError("--from and --to must be local or s3");
-      }
-      const { path, dir } = dbPlace(c.str("db"));
-      const app = createApp({
-        db: openFileDb(path),
-        settings: opts.settings,
-        storage: new FsStorage(`${dir}/storage`),
-        auxDb: openDb(`${dir}/auxiliary.db`),
-        adminUiDir: false,
-      });
-      try {
-        return await migrate(app, c, from, to);
-      } finally {
-        await app.terminate();
-      }
-    },
-  };
+export async function runStorage(c: CommandContext, opts: ServeOptions): Promise<number> {
+  if (c.args[0] !== "migrate") throw new UsageError();
+  const from = c.str("from"), to = c.str("to");
+  if ((from !== "local" && from !== "s3") || (to !== "local" && to !== "s3")) {
+    throw new UsageError("--from and --to must be local or s3");
+  }
+  const { path, dir } = dbPlace(c.str("db"));
+  const app = createApp({
+    db: openFileDb(path),
+    settings: opts.settings,
+    storage: new FsStorage(`${dir}/storage`),
+    auxDb: openDb(`${dir}/auxiliary.db`),
+    adminUiDir: false,
+  });
+  try {
+    return await migrate(app, c, from, to);
+  } finally {
+    await app.terminate();
+  }
 }
 
 async function migrate(

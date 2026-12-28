@@ -1,9 +1,8 @@
-import { serveStdio, type ServeStdioOptions, type StdioServerHandle } from "@modelcontextprotocol/server/stdio";
+import type { ServeStdioOptions, StdioServerHandle } from "@modelcontextprotocol/server/stdio";
 import type { App } from "../app.ts";
 import type { AuthUser, Doc } from "../core/types.ts";
 import { publicAuthRecord } from "../auth/jwt.ts";
 import type { McpHost } from "./host.ts";
-import { buildServer, mcpContext } from "./server.ts";
 
 /** The implicit principal of a stdio session without --as: whoever runs the process already owns the db file. */
 export const STDIO_SUPERUSER: AuthUser = { id: "", collection: "_superusers", record: { id: "" } };
@@ -19,7 +18,8 @@ export async function principalByEmail(app: App, email: string): Promise<AuthUse
 /**
  * Serves the app's MCP over stdio (or the given transport) as `user`; one McpServer per connection from the same
  * registry and factory as HTTP. The connection follows the registry: a later app.mcp.tool(...) reaches the client
- * as list_changed.
+ * as list_changed. The SDK loads here, not with the package: the connection opens a moment after this returns, and
+ * close() waits for it.
  */
 export function serveMcpStdio(
   app: App,
@@ -27,8 +27,15 @@ export function serveMcpStdio(
   opts: { transport?: ServeStdioOptions["transport"] } = {},
 ): StdioServerHandle {
   const host = app.mcp as McpHost;
-  return serveStdio((rc) => buildServer(host, mcpContext(host, user, "stdio"), { era: rc.era, live: true }), {
-    ...(opts.transport ? { transport: opts.transport } : {}),
-    onerror: (e) => console.error("mcp stdio", e.message),
-  });
+  const opening = (async () => {
+    const [{ serveStdio }, { buildServer, mcpContext }] = await Promise.all([
+      import("@modelcontextprotocol/server/stdio"),
+      import("./server.ts"),
+    ]);
+    return serveStdio((rc) => buildServer(host, mcpContext(host, user, "stdio"), { era: rc.era, live: true }), {
+      ...(opts.transport ? { transport: opts.transport } : {}),
+      onerror: (e) => console.error("mcp stdio", e.message),
+    });
+  })();
+  return { close: async () => await (await opening).close() };
 }

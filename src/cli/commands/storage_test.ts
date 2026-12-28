@@ -1,6 +1,7 @@
 import { assertEquals, assertThrows } from "@std/assert";
 import { Cli, UsageError } from "../engine.ts";
-import { fromS3, storageCommand } from "./storage.ts";
+import { fromS3 } from "./storage.ts";
+import { storageCommand } from "../commands.ts";
 import { FsStorage } from "../../files/storage.ts";
 import { startFakeS3 } from "../../testing/mod.ts";
 import { openDb } from "../../core/db.ts";
