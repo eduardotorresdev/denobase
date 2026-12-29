@@ -101,7 +101,8 @@ export class S3Client {
     const { host: _host, ...sent } = headers;
     const res = await this.fetcher(url, {
       method: req.method,
-      headers: { ...sent, authorization },
+      // Sizes come from content-length, which a proxy that compresses (Cloudflare R2 does for text) leaves out.
+      headers: { ...sent, "accept-encoding": "identity", authorization },
       body: req.body as Uint8Array<ArrayBuffer> | undefined,
     });
     if (res.ok || allowed.includes(res.status)) return res;
